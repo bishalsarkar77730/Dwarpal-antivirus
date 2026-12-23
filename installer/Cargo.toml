@@ -1,0 +1,40 @@
+[package]
+name = "dwarpal-setup"
+version = "0.3.0"
+edition = "2021"
+description = "Dwarpal installer and uninstaller"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "dwarpal_setup"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dwarpal-setup"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+dirs = "6"
+
+[target.'cfg(windows)'.dependencies]
+dwarpal-ui = { path = "../ui" }
+tao = "0.38"
+wry = "0.58"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+flate2 = "1"

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dwarpal Setup</title>
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="setup.css">
+<script src="setup.js"></script>
+</head>
+<body>
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5.5 12.5 4 4 9-9"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4.2 20.5 19H3.5z"/><path d="M12 10v4M12 16.6v.1"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.25"/><path d="M12 11v5M12 8v.1"/></symbol>
+  <symbol id="i-min" viewBox="0 0 24 24"><path d="M6 12h12"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="m6.5 6.5 11 11M17.5 6.5l-11 11"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.25"/><path d="M3.75 12h16.5M12 3.75c2.3 2.4 3.4 5.1 3.4 8.25S14.3 17.85 12 20.25M12 3.75C9.7 6.15 8.6 8.85 8.6 12s1.1 5.85 3.4 8.25"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="m9 7-5 5 5 5M15 7l5 5-5 5"/></symbol>
+  <symbol id="i-wall" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="1.5"/><path d="M4 9.7h16M4 14.3h16M9.5 5v4.7M14.5 9.7v4.6M9.5 14.3V19"/></symbol>
+  <symbol id="i-doc" viewBox="0 0 24 24"><path d="M7 3.75h6.5L18 8.25V19a1.25 1.25 0 0 1-1.25 1.25h-9.5A1.25 1.25 0 0 1 6 19V5a1.25 1.25 0 0 1 1-1.25z"/><path d="M13.5 3.75v4.5H18"/><path d="m9.5 14 1.8 1.8 3.4-3.6"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 4v7"/><path d="M7.4 7.2a6.75 6.75 0 1 0 9.2 0"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4.5 6h15l-5.8 6.9v4.6l-3.4 1.9v-6.5z"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5.5" y="10.5" width="13" height="9" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></symbol>
+  <symbol id="i-dash" viewBox="0 0 24 24"><path d="M8 12h8"/></symbol>
+</svg>
+
+<div class="shell">
+  <header class="topbar" data-drag>
+    <div class="crest" data-drag><img src="logo.svg" alt="" width="16" height="16"><span id="caption">Dwarpal Setup</span></div>
+    <div class="win">
+      <button data-win="minimize" title="Minimize" aria-label="Minimize"><svg class="ic"><use href="#i-min"/></svg></button>
+      <button data-win="close" class="close" title="Close" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button>
+    </div>
+  </header>
+  <main id="view" class="view"></main>
+</div>
+</body>
+</html>

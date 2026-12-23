@@ -1,0 +1,15 @@
+#![forbid(unsafe_op_in_unsafe_fn)]
+#![warn(missing_debug_implementations, rust_2018_idioms)]
+
+pub mod alerts;
+pub mod config;
+pub mod detection;
+pub mod devguard;
+pub mod dns;
+pub mod firewall;
+pub mod logging;
+pub mod platform;
+pub mod protection;
+pub mod runtime;
+pub mod util;
+pub mod web;

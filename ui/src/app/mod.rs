@@ -1,0 +1,343 @@
+pub mod commands;
+mod monitor;
+mod tray;
+
+use anyhow::Result;
+use dwarpal::config::{Config, Home};
+use dwarpal::detection::SignatureFile;
+use dwarpal::util::{read_json, write_json_atomic};
+use dwarpal_ui::shell::{self, Asset, Spec, Surface};
+use dwarpal_ui::win;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tray::{Tray, TrayState};
+
+pub const WINDOW_CLASS: &str = tray::CLASS;
+
+#[derive(Debug)]
+pub enum AppEvent {
+    Open(Option<String>),
+    Ui(String),
+    Reply(u64, bool, Value),
+    Push(Value),
+    Notify { title: String, body: String, alert: bool },
+    Tray(TrayState, String),
+    TrayAdd,
+    QuickToggle,
+    Reveal,
+    Exit,
+}
+
+#[derive(Debug, Default)]
+pub struct State {
+    pub unseen: usize,
+    pub threats: usize,
+    pub healed: usize,
+    pub gaming: bool,
+    pub running: bool,
+    pub autostart: Option<bool>,
+    pub global_hooks: Option<bool>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct UiState {
+    seen_until: String,
+    #[serde(default)]
+    theme: String,
+}
+
+#[derive(Debug)]
+pub struct Shared {
+    pub home: Home,
+    proxy: Mutex<EventLoopProxy<AppEvent>>,
+    pub hwnd: AtomicIsize,
+    pub window_open: AtomicBool,
+    pub scanning: AtomicBool,
+    pub cancel: AtomicBool,
+    pub state: Mutex<State>,
+}
+
+impl Shared {
+    pub fn send(&self, event: AppEvent) {
+        if let Ok(p) = self.proxy.lock() {
+            let _ = p.send_event(event);
+        }
+    }
+
+    pub fn push(&self, value: Value) {
+        if self.window_open.load(Ordering::SeqCst) {
+            self.send(AppEvent::Push(value));
+        }
+    }
+
+    fn ui_state_path(&self) -> std::path::PathBuf {
+        self.home.root.join("ui-state.json")
+    }
+
+    pub fn load_seen(&self) -> String {
+        match read_json::<UiState>(&self.ui_state_path()) {
+            Ok(s) => s.seen_until,
+            Err(_) => {
+                let now = dwarpal::util::now();
+                let _ = write_json_atomic(
+                    &self.ui_state_path(),
+                    &UiState { seen_until: now.clone(), theme: String::new() },
+                );
+                now
+            }
+        }
+    }
+
+    fn ui_state(&self) -> UiState {
+        read_json::<UiState>(&self.ui_state_path()).unwrap_or_default()
+    }
+
+    pub fn theme(&self) -> String {
+        match self.ui_state().theme.as_str() {
+            t @ ("light" | "dark") => t.to_string(),
+            _ => "system".to_string(),
+        }
+    }
+
+    fn set_theme(&self, theme: &str) {
+        let mut st = self.ui_state();
+        st.theme = theme.to_string();
+        let _ = write_json_atomic(&self.ui_state_path(), &st);
+    }
+
+    pub fn mark_seen(&self) {
+        let mut st = self.ui_state();
+        st.seen_until = dwarpal::util::now();
+        let _ = write_json_atomic(&self.ui_state_path(), &st);
+        if let Ok(mut st) = self.state.lock() {
+            st.unseen = 0;
+        }
+    }
+
+    pub fn reset_counts(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.unseen = 0;
+            st.threats = 0;
+            st.healed = 0;
+        }
+    }
+}
+
+const ASSETS: &[Asset] = &[
+    Asset {
+        path: "/index.html",
+        mime: "text/html; charset=utf-8",
+        body: include_bytes!("../../assets/screens/index.html"),
+    },
+    Asset { path: "/app.css", mime: "text/css; charset=utf-8", body: include_bytes!("../../assets/screens/app.css") },
+    Asset {
+        path: "/app.js",
+        mime: "text/javascript; charset=utf-8",
+        body: include_bytes!("../../assets/screens/app.js"),
+    },
+    Asset { path: "/logo.svg", mime: "image/svg+xml", body: include_bytes!("../../assets/logo.svg") },
+];
+
+fn ensure_initialized(home: &Home) -> Result<()> {
+    if !home.config_path().exists() {
+        home.save_config(&Config::default())?;
+    }
+    if !home.signatures_path().exists() {
+        write_json_atomic(&home.signatures_path(), &SignatureFile::builtin())?;
+    }
+    Ok(())
+}
+
+fn open_window(
+    target: &EventLoopWindowTarget<AppEvent>,
+    surface: &mut Option<Surface>,
+    shared: &Arc<Shared>,
+    tray: &Tray,
+    route: Option<String>,
+) {
+    if let Some(s) = surface {
+        s.bring_forward();
+        if let Some(r) = route {
+            s.send(&json!({ "type": "route", "route": r }));
+        }
+        return;
+    }
+    let proxy = shared.proxy.lock().map(|p| p.clone());
+    let Ok(proxy) = proxy else { return };
+    let theme = shared.theme();
+    let dark = match theme.as_str() {
+        "light" => false,
+        "dark" => true,
+        _ => !win::system_light(),
+    };
+    let spec = Spec {
+        title: "Dwarpal",
+        width: 1120.0,
+        height: 720.0,
+        min_width: 640.0,
+        min_height: 480.0,
+        dark,
+        assets: ASSETS,
+        boot: json!({ "route": route, "version": env!("CARGO_PKG_VERSION"), "theme": theme }),
+        data_dir: shared.home.root.join("webview"),
+    };
+    match shell::open(target, spec, move |body| {
+        let _ = proxy.send_event(AppEvent::Ui(body));
+    }) {
+        Ok(s) => {
+            shared.hwnd.store(s.hwnd(), Ordering::SeqCst);
+            shared.window_open.store(true, Ordering::SeqCst);
+            *surface = Some(s);
+            let shared = Arc::clone(shared);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(2500));
+                shared.send(AppEvent::Reveal);
+            });
+        }
+        Err(e) => {
+            log::error!("could not open the window: {e:#}");
+            tray.notify("Dwarpal could not open its window", &format!("{e:#}"), true);
+        }
+    }
+}
+
+fn close_window(surface: &mut Option<Surface>, shared: &Shared) {
+    shared.window_open.store(false, Ordering::SeqCst);
+    shared.hwnd.store(0, Ordering::SeqCst);
+    *surface = None;
+}
+
+fn dispatch(shared: &Arc<Shared>, body: &str, surface: &mut Option<Surface>) {
+    let Ok(msg) = serde_json::from_str::<Value>(body) else { return };
+    let cmd = msg["cmd"].as_str().unwrap_or_default().to_string();
+    match cmd.as_str() {
+        "win.drag" => {
+            if let Some(s) = surface {
+                s.drag();
+            }
+        }
+        "win.minimize" => {
+            if let Some(s) = surface {
+                s.minimize();
+            }
+        }
+        "win.close" => close_window(surface, shared),
+        "win.ready" => {
+            if let Some(s) = surface {
+                s.reveal();
+            }
+        }
+        "win.maximize" => {
+            if let Some(s) = surface {
+                let maximized = s.toggle_maximize();
+                s.send(&json!({ "type": "win", "maximized": maximized }));
+            }
+        }
+        "win.resize" => {
+            if let Some(s) = surface {
+                s.resize(msg["edge"].as_str().unwrap_or_default());
+            }
+        }
+        "win.theme" => {
+            let theme = match msg["theme"].as_str() {
+                Some(t @ ("light" | "dark" | "system")) => t,
+                _ => return,
+            };
+            shared.set_theme(theme);
+            if let Some(s) = surface {
+                s.set_dark(msg["dark"].as_bool().unwrap_or(true));
+            }
+        }
+        _ => {
+            let id = msg["id"].as_u64().unwrap_or(0);
+            let args = msg["args"].clone();
+            let shared = Arc::clone(shared);
+            thread::spawn(move || {
+                let (ok, data) = match commands::handle(&shared, &cmd, &args) {
+                    Ok(v) => (true, v),
+                    Err(e) => (false, json!(format!("{e:#}"))),
+                };
+                shared.send(AppEvent::Reply(id, ok, data));
+            });
+        }
+    }
+}
+
+pub fn run(tray_only: bool, route: Option<String>) -> Result<()> {
+    let home = Home::resolve(None)?;
+    ensure_initialized(&home)?;
+    win::dark_menus();
+    let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let shared = Arc::new(Shared {
+        home,
+        proxy: Mutex::new(proxy.clone()),
+        hwnd: AtomicIsize::new(0),
+        window_open: AtomicBool::new(false),
+        scanning: AtomicBool::new(false),
+        cancel: AtomicBool::new(false),
+        state: Mutex::new(State::default()),
+    });
+    let mut tray = Tray::create(proxy)?;
+    monitor::start(Arc::clone(&shared), if tray_only { Duration::from_secs(15) } else { Duration::ZERO });
+    let mut surface: Option<Surface> = None;
+    let mut first_route = (!tray_only).then(|| route.unwrap_or_default());
+    let mut maximized = false;
+
+    event_loop.run(move |event, target, flow| {
+        *flow = ControlFlow::Wait;
+        match event {
+            Event::NewEvents(StartCause::Init) => {
+                if let Some(r) = first_route.take() {
+                    let r = (!r.is_empty()).then_some(r);
+                    open_window(target, &mut surface, &shared, &tray, r);
+                }
+            }
+            Event::UserEvent(ev) => match ev {
+                AppEvent::Open(route) => open_window(target, &mut surface, &shared, &tray, route),
+                AppEvent::Ui(body) => dispatch(&shared, &body, &mut surface),
+                AppEvent::Reply(id, ok, data) => {
+                    if let Some(s) = &surface {
+                        s.send(&json!({ "type": "reply", "id": id, "ok": ok, "data": data }));
+                    }
+                }
+                AppEvent::Push(v) => {
+                    if let Some(s) = &surface {
+                        s.send(&v);
+                    }
+                }
+                AppEvent::Notify { title, body, alert } => tray.notify(&title, &body, alert),
+                AppEvent::Tray(state, tip) => tray.set(state, &tip),
+                AppEvent::TrayAdd => tray.add(),
+                AppEvent::QuickToggle => commands::quick_toggle(&shared),
+                AppEvent::Reveal => {
+                    if let Some(s) = &surface {
+                        s.reveal();
+                    }
+                }
+                AppEvent::Exit => {
+                    close_window(&mut surface, &shared);
+                    tray.remove();
+                    *flow = ControlFlow::Exit;
+                }
+            },
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => close_window(&mut surface, &shared),
+            Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
+                if let Some(s) = &surface {
+                    let now = s.is_maximized();
+                    if now != maximized {
+                        maximized = now;
+                        s.send(&json!({ "type": "win", "maximized": now }));
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
+}

@@ -1,0 +1,433 @@
+use super::args::{Cli, Command, DevCmd, ProtectCmd, QuarantineCmd, SigCmd, WatchCmd};
+use super::{db, dev, dns, persistence, secrets, service, system, tripwire, usb, web};
+use anyhow::{bail, Result};
+use dwarpal::alerts;
+use dwarpal::config::{Config, Home};
+use dwarpal::detection::signatures::{HashSig, PatternSig};
+use dwarpal::detection::{Scanner, SignatureFile, Verdict};
+use dwarpal::firewall::FirewallState;
+use dwarpal::logging;
+use dwarpal::platform::{autostart, process_alive, spawn_background};
+use dwarpal::protection::{Quarantine, Vault};
+use dwarpal::runtime::engine;
+use dwarpal::runtime::guardian::{self, Integrity};
+use dwarpal::util::{normalize, read_pid, sha256_file, write_json_atomic};
+use rayon::prelude::*;
+use std::fs;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_FAILURE: i32 = 1;
+pub const EXIT_THREATS: i32 = 2;
+
+pub fn run(cli: Cli) -> Result<i32> {
+    let command = match cli.command {
+        Command::Dev(DevCmd::HookRun { kind, args }) => return Ok(dev::hook_run(cli.home, &kind, &args)),
+        other => other,
+    };
+    let home = Home::resolve(cli.home)?;
+    match command {
+        Command::Engine { supervised } => {
+            logging::init(&home, "engine", !supervised);
+            stop_on_ctrl_c(&home);
+            engine::run(&home, supervised)?;
+            Ok(EXIT_OK)
+        }
+        Command::Guardian { adopt } => {
+            logging::init(&home, "guardian", false);
+            guardian::run(&home, adopt)?;
+            Ok(EXIT_OK)
+        }
+        Command::Start { background } => start(&home, background),
+        command => {
+            logging::init(&home, "cli", true);
+            match command {
+                Command::Init => init(&home),
+                Command::Scan { paths, quarantine } => scan(&home, &paths, quarantine),
+                Command::Protect(cmd) => protect(&home, cmd),
+                Command::Heal => heal(&home),
+                Command::Quarantine(cmd) => quarantine(&home, cmd),
+                Command::Watch(cmd) => watch(&home, cmd),
+                Command::Sig(cmd) => sig(&home, cmd),
+                Command::Dev(cmd) => dev::run(&home, cmd),
+                Command::Firewall(cmd) => system::firewall(&home, cmd),
+                Command::Dns(cmd) => dns::dns(&home, cmd),
+                Command::Web(cmd) => web::web(&home, cmd),
+                Command::Autostart(cmd) => system::autostart(&home, cmd),
+                Command::Db(cmd) => db::run(&home, cmd),
+                Command::Tripwire(cmd) => tripwire::run(&home, cmd),
+                Command::Persistence(cmd) => persistence::run(&home, cmd),
+                Command::Usb(cmd) => usb::run(&home, cmd),
+                Command::Secrets(cmd) => secrets::run(&home, cmd),
+                Command::Service(cmd) => service::run(&home, cmd),
+                Command::Alerts { limit, clear } => show_alerts(&home, limit, clear),
+                Command::Install => install(&home),
+                Command::Stop => stop(&home),
+                Command::Status => status(&home),
+                Command::Engine { .. } | Command::Guardian { .. } | Command::Start { .. } => unreachable!(),
+            }
+        }
+    }
+}
+
+fn stop_on_ctrl_c(home: &Home) {
+    let flag = home.stop_flag();
+    let _ = ctrlc::set_handler(move || {
+        let _ = fs::write(&flag, b"ctrl-c");
+    });
+}
+
+fn init(home: &Home) -> Result<i32> {
+    if !home.config_path().exists() {
+        home.save_config(&Config::default())?;
+    }
+    if !home.signatures_path().exists() {
+        write_json_atomic(&home.signatures_path(), &SignatureFile::builtin())?;
+    }
+    println!("Dwarpal home   : {}", home.root.display());
+    println!("Config       : {}", home.config_path().display());
+    println!("Signatures   : {}", home.signatures_path().display());
+    println!("\nNext: `dwarpal protect add <folder>`, `dwarpal install`, `dwarpal start --background`");
+    Ok(EXIT_OK)
+}
+
+fn scan(home: &Home, paths: &[PathBuf], quarantine: bool) -> Result<i32> {
+    let cfg = home.load_config()?;
+    let scanner = Scanner::new(home, &cfg)?;
+    let started = Instant::now();
+
+    let mut files = Vec::new();
+    for p in paths {
+        if !p.exists() {
+            eprintln!("warning: {} does not exist", p.display());
+            continue;
+        }
+        files.extend(scanner.files_under(&normalize(p)));
+    }
+
+    let results: Vec<_> = files
+        .into_par_iter()
+        .map(|f| {
+            let verdict = scanner.scan_file(&f);
+            (f, verdict)
+        })
+        .collect();
+
+    let vault = Quarantine::new(home);
+    let (mut threats, mut suspicious, mut unreadable) = (0, 0, 0);
+    for (path, result) in &results {
+        match result {
+            Ok(Verdict::Malicious { threat }) => {
+                threats += 1;
+                println!("[MALICIOUS]   {}  ->  {threat}", path.display());
+                if quarantine {
+                    match vault.isolate(path, threat) {
+                        Ok(q) => println!("              quarantined as {}", q.id),
+                        Err(e) => println!("              quarantine FAILED: {e:#}"),
+                    }
+                }
+            }
+            Ok(Verdict::Suspicious { score, reasons }) => {
+                suspicious += 1;
+                println!("[SUSPICIOUS]  {}  ->  score {score}: {}", path.display(), reasons.join(", "));
+            }
+            Ok(Verdict::Clean) => {}
+            Err(_) => unreadable += 1,
+        }
+    }
+    println!(
+        "\nScanned {} files in {:.2}s: {threats} malicious, {suspicious} suspicious, {unreadable} unreadable",
+        results.len(),
+        started.elapsed().as_secs_f64()
+    );
+    if threats > 0 && !quarantine {
+        println!("Re-run with --quarantine to isolate the malicious files.");
+    }
+    Ok(if threats > 0 { EXIT_THREATS } else { EXIT_OK })
+}
+
+fn protect(home: &Home, cmd: ProtectCmd) -> Result<i32> {
+    let cfg = home.load_config()?;
+    let vault = Vault::new(home, &cfg);
+    match cmd {
+        ProtectCmd::Add { dir } => {
+            let scanner = Scanner::new(home, &cfg)?;
+            let rep = vault.protect(&dir, &scanner)?;
+            println!(
+                "Protected {} ({} files, {:.1} MiB)",
+                normalize(&dir).display(),
+                rep.files,
+                rep.bytes as f64 / 1_048_576.0
+            );
+            print_protect_warnings(&rep);
+        }
+        ProtectCmd::Remove { dir } => {
+            let n = vault.unprotect(&dir)?;
+            println!("No longer protecting {} ({n} files released)", normalize(&dir).display());
+        }
+        ProtectCmd::List => {
+            let m = vault.load()?;
+            if m.roots.is_empty() {
+                println!("No protected folders. Add one with `dwarpal protect add <dir>`.");
+            }
+            for root in &m.roots {
+                let n = m.files.keys().filter(|p| p.starts_with(root)).count();
+                println!("{}  ({n} files)", root.display());
+            }
+        }
+        ProtectCmd::Rebaseline => {
+            let scanner = Scanner::new(home, &cfg)?;
+            for root in vault.load()?.roots {
+                let rep = vault.protect(&root, &scanner)?;
+                println!("Re-baselined {} ({} files)", root.display(), rep.files);
+                print_protect_warnings(&rep);
+            }
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn print_protect_warnings(rep: &dwarpal::protection::ProtectReport) {
+    for (path, threat) in &rep.refused {
+        println!("  NOT protected (malicious: {threat}): {}", path.display());
+    }
+    if rep.skipped_large > 0 {
+        println!("  {} files skipped (larger than max_protect_bytes)", rep.skipped_large);
+    }
+    for e in &rep.errors {
+        println!("  error: {e}");
+    }
+}
+
+fn heal(home: &Home) -> Result<i32> {
+    let vault = Vault::new(home, &home.load_config()?);
+    let rep = vault.heal_all(&vault.load()?);
+    for (path, why) in &rep.restored {
+        println!("HEALED  {} (was {why})", path.display());
+    }
+    for (path, e) in &rep.failed {
+        println!("FAILED  {}: {e}", path.display());
+    }
+    println!("{} files checked, {} healed, {} failed", rep.checked, rep.restored.len(), rep.failed.len());
+    Ok(if rep.failed.is_empty() { EXIT_OK } else { EXIT_FAILURE })
+}
+
+fn quarantine(home: &Home, cmd: QuarantineCmd) -> Result<i32> {
+    let q = Quarantine::new(home);
+    match cmd {
+        QuarantineCmd::List => {
+            let entries = q.list()?;
+            if entries.is_empty() {
+                println!("Quarantine is empty.");
+            }
+            for e in entries {
+                println!("{}  {}  {}  {}", e.id, e.quarantined_at, e.threat, e.original_path.display());
+            }
+        }
+        QuarantineCmd::Restore { id, force, trust } => {
+            if trust {
+                let sha = q.list()?.into_iter().find(|e| e.id == id).map(|e| e.sha256);
+                if let Some(sha) = sha {
+                    home.trust(&sha)?;
+                }
+            }
+            let e = q.restore(&id, force)?;
+            println!("Restored {}", e.original_path.display());
+            if trust {
+                println!("This file is now trusted and will not be detected again.");
+            } else {
+                println!("Note: real-time protection will quarantine it again if it is in a watched folder. Use --trust to allow it.");
+            }
+        }
+        QuarantineCmd::Delete { id } => {
+            let e = q.delete(&id)?;
+            println!("Permanently deleted quarantined copy of {}", e.original_path.display());
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn watch(home: &Home, cmd: WatchCmd) -> Result<i32> {
+    let mut cfg = home.load_config()?;
+    match cmd {
+        WatchCmd::Add { dir } => {
+            let dir = normalize(&dir);
+            if !dir.is_dir() {
+                bail!("{} is not a directory", dir.display());
+            }
+            if !cfg.watch_paths.iter().any(|p| normalize(p) == dir) {
+                cfg.watch_paths.push(dir.clone());
+                home.save_config(&cfg)?;
+            }
+            println!("Watching {} (a running engine picks this up at its next sweep)", dir.display());
+        }
+        WatchCmd::Remove { dir } => {
+            let dir = normalize(&dir);
+            let before = cfg.watch_paths.len();
+            cfg.watch_paths.retain(|p| normalize(p) != dir);
+            if cfg.watch_paths.len() == before {
+                bail!("{} is not being watched", dir.display());
+            }
+            home.save_config(&cfg)?;
+            println!("No longer watching {}", dir.display());
+        }
+        WatchCmd::List => {
+            for p in &cfg.watch_paths {
+                println!("{}", p.display());
+            }
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn sig(home: &Home, cmd: SigCmd) -> Result<i32> {
+    let path = home.signatures_path();
+    let mut file = SignatureFile::load_or_builtin(&path)?;
+    match cmd {
+        SigCmd::Info => {
+            println!(
+                "Database   : {}",
+                if path.exists() { path.display().to_string() } else { "built-in (run `dwarpal init`)".into() }
+            );
+            println!("Hashes     : {}", file.hashes.len());
+            println!("Patterns   : {}", file.patterns.len());
+            println!("Heuristics : {}", file.heuristics.len());
+            return Ok(EXIT_OK);
+        }
+        SigCmd::AddHash { file: target, name } => {
+            let sha256 = sha256_file(&target)?;
+            let name = name.unwrap_or_else(|| format!("Custom.{}", &sha256[..12]));
+            println!("Added hash signature {name} ({sha256})");
+            file.hashes.push(HashSig { name, sha256 });
+        }
+        SigCmd::AddPattern { text, name } => {
+            if text.len() < 8 {
+                bail!("patterns shorter than 8 bytes cause false positives");
+            }
+            println!("Added pattern signature {name}");
+            file.patterns.push(PatternSig { name, hex: hex::encode(text.as_bytes()) });
+        }
+    }
+    write_json_atomic(&path, &file)?;
+    Ok(EXIT_OK)
+}
+
+fn install(home: &Home) -> Result<i32> {
+    let target = guardian::install(home)?;
+    println!("Installed {}", target.display());
+    println!("A verified backup is kept in the vault; the guardian repairs the binary if it is modified or deleted.");
+    Ok(EXIT_OK)
+}
+
+fn running_pid(path: &std::path::Path) -> Option<u32> {
+    read_pid(path).filter(|p| process_alive(*p))
+}
+
+fn start(home: &Home, background: bool) -> Result<i32> {
+    let _ = fs::remove_file(home.stop_flag());
+    if let Some(pid) = running_pid(&home.guardian_pid_file()) {
+        println!("Dwarpal is already running (guardian pid {pid}).");
+        return Ok(EXIT_OK);
+    }
+    if background {
+        logging::init(home, "cli", true);
+        let exe = guardian::ensure_binary(home)?;
+        let child = spawn_background(&exe, &home.child_args("guardian"))?;
+        println!("Dwarpal protection started in the background (guardian pid {}).", child.id());
+        println!("Logs: {}", home.log_file().display());
+    } else {
+        logging::init(home, "guardian", true);
+        stop_on_ctrl_c(home);
+        println!("Dwarpal protection is running. Press Ctrl+C to stop.");
+        guardian::run(home, None)?;
+    }
+    Ok(EXIT_OK)
+}
+
+fn stop(home: &Home) -> Result<i32> {
+    fs::write(home.stop_flag(), b"stop")?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if running_pid(&home.guardian_pid_file()).is_none() && running_pid(&home.engine_pid_file()).is_none() {
+            println!("Dwarpal stopped.");
+            return Ok(EXIT_OK);
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    println!("Dwarpal did not stop within 15s; check {}", home.log_file().display());
+    Ok(EXIT_FAILURE)
+}
+
+fn status(home: &Home) -> Result<i32> {
+    let cfg = home.load_config()?;
+    let state = |p: Option<u32>| p.map_or("stopped".to_string(), |pid| format!("running (pid {pid})"));
+    let integrity = match guardian::integrity(home) {
+        Integrity::NotInstalled => "not installed (run `dwarpal install`)",
+        Integrity::Intact => "installed, verified",
+        Integrity::Tampered => "TAMPERED (will be repaired on next check)",
+        Integrity::Missing => "MISSING (will be repaired on next check)",
+    };
+    let scanner = Scanner::new(home, &cfg)?;
+    let (h, p, x) = scanner.db().counts();
+    let m = Vault::new(home, &cfg).load()?;
+    let quarantined = Quarantine::new(home).list()?.len();
+
+    println!("Home        : {}", home.root.display());
+    println!("Guardian    : {}", state(running_pid(&home.guardian_pid_file())));
+    println!("Engine      : {}", state(running_pid(&home.engine_pid_file())));
+    println!("Binary      : {integrity}");
+    println!("Signatures  : {h} hashes, {p} patterns, {x} heuristics");
+    println!("Protected   : {} folders, {} files", m.roots.len(), m.files.len());
+    println!(
+        "Watching    : {}",
+        cfg.watch_paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+    );
+    println!("Quarantine  : {quarantined} files");
+    println!("Dev projects: {}", cfg.dev.projects.len());
+    let fw = FirewallState::load(home);
+    println!(
+        "Firewall    : {} (layer {} {})",
+        if cfg.firewall.enabled { "enabled" } else { "disabled" },
+        fw.layer,
+        system::layer_name(fw.layer)
+    );
+    if cfg.dns.v4.is_empty() && cfg.dns.v6.is_empty() {
+        println!("DNS         : automatic (not managed by Dwarpal)");
+    } else {
+        println!(
+            "DNS         : {} [{}]{}",
+            cfg.dns.label,
+            cfg.dns.v4.join(", "),
+            if cfg.dns.locked { " locked" } else { "" }
+        );
+    }
+    println!(
+        "Web Shield  : {}",
+        if cfg.web.enabled {
+            format!("on ({} sites blocked)", dwarpal::web::load_blocklist(home).len())
+        } else {
+            "off".into()
+        }
+    );
+    println!("Autostart   : {}", if autostart::is_enabled() { "on" } else { "off" });
+    println!("Alerts      : {} in log", alerts::recent(home, usize::MAX).len());
+    Ok(EXIT_OK)
+}
+
+fn show_alerts(home: &Home, limit: usize, clear: bool) -> Result<i32> {
+    if clear {
+        alerts::clear(home)?;
+        println!("Alert log cleared.");
+        return Ok(EXIT_OK);
+    }
+    let list = alerts::recent(home, limit);
+    if list.is_empty() {
+        println!("No alerts.");
+    }
+    for a in &list {
+        println!("{}  {:<8}  {:<10}  {} - {}", a.time, a.level, a.source, a.subject, a.detail);
+    }
+    Ok(EXIT_OK)
+}

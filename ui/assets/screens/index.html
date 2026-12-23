@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dwarpal</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 10.5 12 4l8 6.5V19a1 1 0 0 1-1 1h-4.5v-5.5h-5V20H5a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-radar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.25"/><circle cx="12" cy="12" r="4.25"/><path d="M12 12 18.2 6.4"/></symbol>
+  <symbol id="i-box" viewBox="0 0 24 24"><path d="M4.5 8 12 4l7.5 4v8L12 20l-7.5-4z"/><path d="M4.5 8 12 12l7.5-4M12 12v8"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M5 7h9M18 7h1M5 17h3M12 17h7"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.25"/><path d="M3.75 12h16.5M12 3.75c2.3 2.4 3.4 5.1 3.4 8.25S14.3 17.85 12 20.25M12 3.75C9.7 6.15 8.6 8.85 8.6 12s1.1 5.85 3.4 8.25"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="m9 7-5 5 5 5M15 7l5 5-5 5"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3.5 12.5h4l2-5 4 10 2-5h5"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.5c2.2 1.3 4.7 2 7.2 2.2.2 6.3-2.3 11-7.2 14.3C7.1 16.7 4.6 12 4.8 5.7 7.3 5.5 9.8 4.8 12 3.5z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5.5 12.5 4 4 9-9"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4.2 20.5 19H3.5z"/><path d="M12 10v4M12 16.6v.1"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.75 7.5a1.5 1.5 0 0 1 1.5-1.5h4l1.8 2h7.7a1.5 1.5 0 0 1 1.5 1.5V17a1.5 1.5 0 0 1-1.5 1.5H5.25A1.5 1.5 0 0 1 3.75 17z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l.8 12h8.4L17 7"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M8 8H14a5 5 0 0 1 0 10H9"/><path d="m10.5 5-3 3 3 3"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8.5 5.5v13M15.5 5.5v13"/></symbol>
+  <symbol id="i-min" viewBox="0 0 24 24"><path d="M6 12h12"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="m6.5 6.5 11 11M17.5 6.5l-11 11"/></symbol>
+  <symbol id="i-max" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="1.5"/></symbol>
+  <symbol id="i-restore" viewBox="0 0 24 24"><rect x="5.5" y="8.5" width="10" height="10" rx="1.5"/><path d="M8.5 5.5h8.5a1.5 1.5 0 0 1 1.5 1.5v8.5"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.75v2M12 19.25v2M2.75 12h2M19.25 12h2M5.46 5.46l1.41 1.41M17.13 17.13l1.41 1.41M5.46 18.54l1.41-1.41M17.13 6.87l1.41-1.41"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5.5v13M5.5 12h13"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="m9.5 6 6 6-6 6"/></symbol>
+  <symbol id="i-game" viewBox="0 0 24 24"><path d="M7.5 8.5h9a4 4 0 0 1 3.9 4.9l-.6 2.6a2.2 2.2 0 0 1-3.8.9L14.5 15h-5L8 16.9a2.2 2.2 0 0 1-3.8-.9l-.6-2.6a4 4 0 0 1 3.9-4.9z"/><path d="M8.5 11v3M7 12.5h3M15.5 12.4h.1M17 11.2h.1"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5.5" y="10.5" width="13" height="9" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></symbol>
+  <symbol id="i-heal" viewBox="0 0 24 24"><path d="M12 19.5s-7-4.3-7-9.3A3.8 3.8 0 0 1 12 8a3.8 3.8 0 0 1 7 2.2c0 5-7 9.3-7 9.3z"/><path d="M12 11v4.5M9.75 13.25h4.5"/></symbol>
+  <symbol id="i-flame" viewBox="0 0 24 24"><path d="M12 20c-3.6 0-6-2.4-6-5.6 0-3.4 3-5.4 3.6-8.9 2.4 1.4 3.4 3.4 3.4 5 .9-.5 1.6-1.4 1.8-2.6 1.9 1.6 3.2 3.9 3.2 6.5 0 3.2-2.4 5.6-6 5.6z"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.75 12S6 5.75 12 5.75 21.25 12 21.25 12 18 18.25 12 18.25 2.75 12 2.75 12z"/><circle cx="12" cy="12" r="2.75"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 3.5 5.5 13.5H12l-1 7 7.5-10H12z"/></symbol>
+</svg>
+
+
+<div class="frame">
+  <aside class="side">
+    <div class="brand" data-drag>
+      <img src="logo.svg" alt="" width="34" height="34">
+      <div>
+        <strong>Dwarpal</strong>
+        <small id="version"></small>
+      </div>
+    </div>
+    <nav id="nav">
+      <a data-go="overview" title="Overview"><svg class="ic"><use href="#i-home"/></svg><span>Overview</span></a>
+      <a data-go="scan" title="Scan"><svg class="ic"><use href="#i-radar"/></svg><span>Scan</span></a>
+      <a data-go="quarantine" title="Quarantine"><svg class="ic"><use href="#i-box"/></svg><span>Quarantine</span><em id="nav-q"></em></a>
+      <a data-go="activity" title="Activity"><svg class="ic"><use href="#i-pulse"/></svg><span>Activity</span><em id="nav-a" class="hot"></em></a>
+      <div class="nav-sep">Shields</div>
+      <a data-go="protection" title="Protection"><svg class="ic"><use href="#i-sliders"/></svg><span>Protection</span></a>
+      <a data-go="network" title="Web &amp; Network"><svg class="ic"><use href="#i-globe"/></svg><span>Web &amp; Network</span></a>
+      <a data-go="developer" title="Developer"><svg class="ic"><use href="#i-code"/></svg><span>Developer</span></a>
+    </nav>
+    <div class="side-foot" id="side-foot"></div>
+  </aside>
+
+  <main>
+    <header class="bar" data-drag>
+      <h1 id="title" data-drag></h1>
+      <div class="win">
+        <button data-win="theme" id="theme-btn" title="Switch light or dark"><svg class="ic"><use href="#i-sun"/></svg></button>
+        <button data-win="minimize" title="Minimize"><svg class="ic"><use href="#i-min"/></svg></button>
+        <button data-win="maximize" id="max-btn" title="Maximize"><svg class="ic"><use href="#i-max"/></svg></button>
+        <button data-win="close" class="close" title="Close window (Dwarpal keeps protecting from the tray)"><svg class="ic"><use href="#i-x"/></svg></button>
+      </div>
+    </header>
+    <section id="page" class="page"></section>
+  </main>
+</div>
+
+<div class="grips" aria-hidden="true"><i data-edge="n"></i><i data-edge="s"></i><i data-edge="e"></i><i data-edge="w"></i><i data-edge="ne"></i><i data-edge="nw"></i><i data-edge="se"></i><i data-edge="sw"></i></div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<div id="modal" class="modal" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
