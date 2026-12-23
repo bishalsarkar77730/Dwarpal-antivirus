@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.3] - 2026-12-24
+
+### Changed
+- Running the setup on a PC where Dwarpal is already installed now just updates it. The program files are replaced, and settings, the Auth-Key, the database folder and the Run guard allow list are kept. `--reinstall` opens the full setup wizard instead.
+
+### Fixed
+- When abuse.ch limits downloads (HTTP 429), Dwarpal no longer shows a raw error:
+  - It loads MalwareBazaar's recent list right away and shows a short note.
+  - It waits as long as abuse.ch asks (`Retry-After`, or 3 hours if it doesn't say), then fetches the full list automatically.
+  - Clicking **Update now** before then doesn't hit the limit again.
+  - If the limit hits during a download, Dwarpal waits the requested time and resumes.
+
 ## [0.4.2] - 2026-12-24
 
 ### Fixed

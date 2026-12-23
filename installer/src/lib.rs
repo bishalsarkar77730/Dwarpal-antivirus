@@ -24,7 +24,7 @@ pub use app::run;
 mod app {
     use crate::install::{Installer, Updater};
     use crate::plan::{
-        is_relocation_dir, parse_launch, relaunch_args, same_path, InstallOptions, Launch, Layout, Mode,
+        is_relocation_dir, parse_launch, relaunch_args, same_path, settle_launch, InstallOptions, Launch, Layout, Mode,
         UninstallOptions, RELOCATION_PREFIX,
     };
     use crate::uninstall::{self, Uninstaller};
@@ -101,6 +101,7 @@ mod app {
         let temp = std::env::temp_dir();
         let _ = std::env::set_current_dir(&temp);
         let Some(layout) = Layout::detect() else { return 1 };
+        let launch = settle_launch(launch, layout.cli().is_file(), &args);
         let here = exe.parent().map(Path::to_path_buf).unwrap_or_default();
         if launch.mode == Mode::Uninstall && !launch.relocated && same_path(&here, &layout.program_dir) {
             if let Some(code) = relocate(&exe, &args) {

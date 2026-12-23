@@ -88,6 +88,8 @@ pub struct DbManifest {
     pub hashes_full_unix: u64,
     pub hash_count: usize,
     pub hash_sources: Vec<String>,
+    pub full_retry_unix: u64,
+    pub hash_notice: Option<String>,
     pub yara_unix: u64,
     pub yara_release: Option<String>,
     pub yara_rules: usize,
@@ -138,6 +140,7 @@ pub struct DbStatus {
     pub needed_bytes: u64,
     pub files: Vec<FileStatus>,
     pub hash_sources: Vec<String>,
+    pub notice: Option<String>,
     pub yara_repos: Vec<RepoInfo>,
 }
 
@@ -338,8 +341,50 @@ fn resolve_url(url: &str, key: &str) -> Option<String> {
     }
 }
 
+#[derive(Debug)]
+pub struct RateLimited {
+    pub retry_after: Option<u64>,
+}
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server is limiting downloads right now (HTTP 429)")
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+const MAX_RATE_WAIT_SECS: u64 = 120;
+const DEFAULT_FULL_RETRY_SECS: u64 = 3 * 3600;
+
+fn retry_after(resp: &ureq::Response) -> Option<u64> {
+    resp.header("Retry-After").and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn call(req: ureq::Request) -> Result<ureq::Response> {
+    match req.call() {
+        Ok(r) => Ok(r),
+        Err(ureq::Error::Status(429, r)) => Err(anyhow::Error::new(RateLimited { retry_after: retry_after(&r) })),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn rate_limited(e: &anyhow::Error) -> Option<&RateLimited> {
+    e.chain().find_map(|c| c.downcast_ref::<RateLimited>())
+}
+
+fn in_about(secs: u64) -> String {
+    let mins = secs.div_ceil(60).max(1);
+    if mins < 90 {
+        format!("in about {mins} minute{}", if mins == 1 { "" } else { "s" })
+    } else {
+        let hours = mins.div_ceil(60);
+        format!("in about {hours} hours")
+    }
+}
+
 fn download_bytes(url: &str, cap: u64) -> Result<(Vec<u8>, String)> {
-    let resp = agent().get(url).call()?;
+    let resp = call(agent().get(url))?;
     let final_url = resp.get_url().to_string();
     let mut data = Vec::new();
     resp.into_reader().take(cap + 1).read_to_end(&mut data)?;
@@ -370,15 +415,23 @@ fn download_to(url: &str, dest: &Path, cap: u64, progress: &mut dyn FnMut(&str))
                 req = req.set("If-Range", tag);
             }
         }
-        let resp = match req.call() {
+        let resp = match call(req) {
             Ok(r) => r,
-            Err(_) if done > 0 && resumes < MAX_RESUMES && stalled < MAX_STALLED_RESUMES => {
+            Err(e) if done > 0 && resumes < MAX_RESUMES && stalled < MAX_STALLED_RESUMES => {
                 resumes += 1;
                 stalled += 1;
-                std::thread::sleep(Duration::from_secs(u64::from(stalled)));
+                let wait = match rate_limited(&e) {
+                    Some(r) => match r.retry_after {
+                        Some(w) if w > MAX_RATE_WAIT_SECS => return Err(e),
+                        Some(w) => w,
+                        None => 30,
+                    },
+                    None => u64::from(stalled),
+                };
+                std::thread::sleep(Duration::from_secs(wait));
                 continue;
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         };
         let partial = resp.status() == 206;
         if done > 0 && !partial {
@@ -487,8 +540,12 @@ fn update_hashes(
     let existing: Option<Vec<Entry>> =
         verified_read(dir, manifest, HASHES_FILE).and_then(|d| hashdb::decode_entries(&d).ok());
     let had = existing.as_ref().map_or(0, Vec::len);
-    let full_due = existing.is_none()
-        || unix_now().saturating_sub(manifest.hashes_full_unix) >= cfg.full_refresh_days.max(1) * 86400;
+    let now = unix_now();
+    let full_wanted =
+        existing.is_none() || now.saturating_sub(manifest.hashes_full_unix) >= cfg.full_refresh_days.max(1) * 86400;
+    let held_back = full_wanted && manifest.full_retry_unix > now;
+    let full_due = full_wanted && !held_back;
+    manifest.hash_notice = None;
     let mut sources = Vec::new();
     let mut fresh: Vec<Entry> = Vec::new();
     let mut full = false;
@@ -514,17 +571,33 @@ fn update_hashes(
                 download_bytes(&url, MAX_SMALL_FEED)
                     .and_then(|(d, _)| bazaar::parse_any(Cursor::new(d), &mut fresh, cfg.max_hashes))
             };
+            let limited = result.as_ref().err().and_then(rate_limited).map(|r| r.retry_after);
             match result {
                 Ok(n) if n > 0 || !full_due => {
                     sources.push(format!("{shown}: {n} hashes"));
                     full = full_due;
                     got = true;
+                    if full_due {
+                        manifest.full_retry_unix = 0;
+                    }
                 }
                 Ok(_) => sources.push(format!("{shown}: no hashes found")),
+                Err(_) if full_due && limited.is_some() => {
+                    let wait = limited.flatten().unwrap_or(DEFAULT_FULL_RETRY_SECS).max(60);
+                    manifest.full_retry_unix = now + wait;
+                    fall_back_to_recent(cfg, key, wait, manifest, &mut sources, &mut fresh, &mut got, progress);
+                }
+                Err(_) if limited.is_some() => sources.push(format!(
+                    "{shown}: failed (abuse.ch is limiting downloads right now; Dwarpal tries again automatically later)"
+                )),
                 Err(e) => sources.push(format!("{shown}: failed ({})", redact(&format!("{e:#}"), key))),
             }
         }
         Some(_) => {}
+    }
+    if held_back {
+        let wait = manifest.full_retry_unix - now;
+        fall_back_to_recent(cfg, key, wait, manifest, &mut sources, &mut fresh, &mut got, progress);
     }
     for feed in &cfg.extra_hash_feeds {
         let Some(url) = resolve_url(feed, key) else { continue };
@@ -768,6 +841,7 @@ pub fn status(home: &Home, cfg: &DetectionConfig, verify: bool) -> DbStatus {
         needed_bytes: NEEDED_BYTES,
         files,
         hash_sources: manifest.hash_sources.clone(),
+        notice: manifest.hash_notice.clone(),
         yara_repos: manifest.yara_repos.clone(),
     }
 }
@@ -864,7 +938,47 @@ pub fn protect_db_dir(home: &Home, dir: &Path) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn fall_back_to_recent(
+    cfg: &DetectionConfig,
+    key: &str,
+    wait: u64,
+    manifest: &mut DbManifest,
+    sources: &mut Vec<String>,
+    fresh: &mut Vec<Entry>,
+    got: &mut bool,
+    progress: &mut dyn FnMut(&str),
+) {
+    let later = in_about(wait);
+    let Some(url) = resolve_url(&cfg.hash_recent_url, key).filter(|u| !u.is_empty()) else {
+        sources.push(format!(
+            "MalwareBazaar full list: failed (abuse.ch is limiting downloads right now; Dwarpal tries again automatically {later})"
+        ));
+        return;
+    };
+    let shown = redact(&url, key);
+    progress("  abuse.ch is limiting downloads right now; getting the recent list instead");
+    match download_bytes(&url, MAX_SMALL_FEED).and_then(|(d, _)| bazaar::parse_any(Cursor::new(d), fresh, cfg.max_hashes)) {
+        Ok(n) => {
+            sources.push(format!("{shown}: {n} hashes"));
+            *got = true;
+            manifest.hash_notice = Some(format!(
+                "abuse.ch is limiting downloads right now, so Dwarpal loaded the {n} newest malware hashes. The full list is downloaded automatically {later}."
+            ));
+        }
+        Err(e) => sources.push(match rate_limited(&e) {
+            Some(_) => format!(
+                "MalwareBazaar: failed (abuse.ch is limiting downloads right now; Dwarpal tries again automatically {later})"
+            ),
+            None => format!("{shown}: failed ({})", redact(&format!("{e:#}"), key)),
+        }),
+    }
+}
+
 fn due(manifest: &DbManifest, cfg: &DetectionConfig, now: u64) -> bool {
+    if manifest.full_retry_unix != 0 && now >= manifest.full_retry_unix {
+        return true;
+    }
     let every = cfg.update_hours.max(1) * 3600;
     let retry = if manifest.last_error.is_some() { every.min(2 * 3600) } else { every };
     now.saturating_sub(manifest.last_attempt_unix) >= retry
@@ -1088,6 +1202,64 @@ mod tests {
             }
         });
         (format!("http://{addr}/full.zip"), hits)
+    }
+
+    fn serve_limited(retry_after: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let mut s = stream;
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry_after}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        (format!("http://{addr}/full.csv.zip"), hits)
+    }
+
+    #[test]
+    fn falls_back_to_the_recent_list_when_the_full_list_is_rate_limited() {
+        let (_t, home) = home();
+        let (full, full_hits) = serve_limited("600");
+        let body = "# \"first_seen_utc\",\"sha256_hash\",\"signature\"\n\"2026-12-20\", \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"Remcos\"\n";
+        let recent = serve(body, 2);
+        let cfg = DetectionConfig { yara: false, hash_full_url: full, hash_recent_url: recent, ..Default::default() };
+        let before = unix_now();
+        let first = update(&home, &cfg, &mut |_| {}).unwrap();
+        assert_eq!(first.hashes, 1);
+        let m = DbManifest::load(&home);
+        assert!(m.last_error.is_none());
+        assert!(m.full_retry_unix >= before + 600 && m.full_retry_unix <= unix_now() + 600);
+        let notice = m.hash_notice.clone().unwrap();
+        assert!(notice.contains("limiting downloads") && notice.contains("in about 10 minutes"), "{notice}");
+        assert_eq!(m.hashes_full_unix, 0);
+        let second = update(&home, &cfg, &mut |_| {}).unwrap();
+        assert_eq!(second.hashes, 1);
+        assert_eq!(full_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!due(&m, &cfg, before + 60));
+        assert!(due(&m, &cfg, m.full_retry_unix));
+    }
+
+    #[test]
+    fn a_rate_limit_without_a_fallback_is_a_clear_message() {
+        let (_t, home) = home();
+        let (full, _) = serve_limited("7200");
+        let cfg =
+            DetectionConfig { yara: false, hash_full_url: full, hash_recent_url: String::new(), ..Default::default() };
+        let err = format!("{:#}", update(&home, &cfg, &mut |_| {}).unwrap_err());
+        assert!(err.contains("abuse.ch is limiting downloads right now") && err.contains("in about 2 hours"), "{err}");
+        assert!(!err.contains("429 Too Many"));
     }
 
     #[test]

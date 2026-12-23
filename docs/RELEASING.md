@@ -15,7 +15,7 @@ There is no Dwarpal server. Releases live on GitHub Releases, and the app finds 
 
 Two rules follow from this:
 
-- **Every release needs both assets**: `DwarpalSetup-<version>.exe` and `SHA256SUMS.txt`, with exactly those names. The version in the file name must match the tag (tag `v0.4.2` needs `DwarpalSetup-0.4.2.exe`).
+- **Every release needs both assets**: `DwarpalSetup-<version>.exe` and `SHA256SUMS.txt`, with exactly those names. The version in the file name must match the tag (tag `v0.4.3` needs `DwarpalSetup-0.4.3.exe`).
 - **Keep the same certificate subject.** Once you ship a signed build, every later build must be signed by a certificate with the same subject (the full "CN=..., O=..., L=..., C=..." line). Renewals from the same CA for the same organisation normally keep it. If it ever changes, existing users can't auto-update and must download the new installer by hand, so say so in the release notes.
 
 ## 1. Point the build at your repository
@@ -110,7 +110,7 @@ The cheapest route where it is available (the Basic tier is around USD 10 a mont
 5. Check the result on the build PC:
 
    ```powershell
-   Get-AuthenticodeSignature .\dist\DwarpalSetup-0.4.2.exe | Format-List Status, SignerCertificate
+   Get-AuthenticodeSignature .\dist\DwarpalSetup-0.4.3.exe | Format-List Status, SignerCertificate
    Get-Content .\dist\SHA256SUMS.txt
    ```
 
@@ -121,9 +121,9 @@ The cheapest route where it is available (the Basic tier is around USD 10 a mont
 With the GitHub CLI:
 
 ```powershell
-git tag v0.4.2
-git push origin v0.4.2
-gh release create v0.4.2 dist\DwarpalSetup-0.4.2.exe dist\SHA256SUMS.txt --title "Dwarpal 0.4.2" --notes-file notes.md
+git tag v0.4.3
+git push origin v0.4.3
+gh release create v0.4.3 dist\DwarpalSetup-0.4.3.exe dist\SHA256SUMS.txt --title "Dwarpal 0.4.3" --notes-file notes.md
 ```
 
 Or on github.com: **Releases > Draft a new release**, choose the tag, upload both files, and press **Publish release**.

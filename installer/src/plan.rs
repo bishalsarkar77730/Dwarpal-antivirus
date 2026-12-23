@@ -13,6 +13,7 @@ pub const RELOCATION_PREFIX: &str = "dwarpal-uninstall-";
 pub const DOCS_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 pub const DOCS_BUDGET: Duration = Duration::from_secs(2);
 pub const UPDATE_FLAG: &str = "--update";
+pub const REINSTALL_FLAG: &str = "--reinstall";
 pub const DB_NEEDED: u64 = 2 * dwarpal::detection::location::NEEDED_BYTES;
 pub const DB_SIZE: u64 = dwarpal::detection::location::STEADY_BYTES;
 pub const DB_SPARE_MIN: u64 = 2 * 1024 * 1024 * 1024;
@@ -46,6 +47,15 @@ pub fn parse_launch(exe: &Path, args: &[String]) -> Launch {
         },
         silent: has("--silent"),
         relocated: has(RELOCATED_FLAG),
+    }
+}
+
+pub fn settle_launch(launch: Launch, installed: bool, args: &[String]) -> Launch {
+    let reinstall = args.iter().any(|a| a.eq_ignore_ascii_case(REINSTALL_FLAG));
+    if launch.mode == Mode::Install && installed && !reinstall {
+        Launch { mode: Mode::Update, ..launch }
+    } else {
+        launch
     }
 }
 
@@ -1034,6 +1044,21 @@ mod tests {
         assert_eq!(parse_launch(setup, &args(&["--UPDATE"])).mode, Mode::Update);
         let un = Path::new(r"C:\Program Files\Dwarpal\uninstall.exe");
         assert_eq!(parse_launch(un, &args(&["--update"])).mode, Mode::Uninstall);
+    }
+
+    #[test]
+    fn running_setup_over_an_install_updates_it() {
+        let setup = Path::new(r"C:\Users\ana\Downloads\DwarpalSetup-0.4.3.exe");
+        let plain = parse_launch(setup, &[]);
+        assert_eq!(settle_launch(plain, true, &[]).mode, Mode::Update);
+        assert_eq!(settle_launch(plain, false, &[]).mode, Mode::Install);
+        let forced = args(&["--reinstall"]);
+        assert_eq!(settle_launch(parse_launch(setup, &forced), true, &forced).mode, Mode::Install);
+        let silent = args(&["--silent"]);
+        let s = settle_launch(parse_launch(setup, &silent), true, &silent);
+        assert_eq!((s.mode, s.silent), (Mode::Update, true));
+        let un = Path::new(r"C:\Program Files\Dwarpal\uninstall.exe");
+        assert_eq!(settle_launch(parse_launch(un, &[]), true, &[]).mode, Mode::Uninstall);
     }
 
     #[test]

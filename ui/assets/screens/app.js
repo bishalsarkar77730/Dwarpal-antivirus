@@ -1231,6 +1231,7 @@ function dbCard() {
           <button class="btn ghost" data-act="uri" data-uri="https://auth.abuse.ch/">${icon("link")}${t("db.key.get")}</button></div>`}</div></div>` : ""}
     ${row({ title: t("db.yara"), sub: t("db.yara.sub"), key: "detection.yara" })}
     <p class="faint small" style="margin-top:8px">${t("db.note")}</p>
+    ${ds.notice && !ds.last_error ? html`<div class="callout" style="margin-top:12px">${icon("info")}<div>${ds.notice}</div></div>` : ""}
     ${ds.last_error ? html`<div class="callout warn" style="margin-top:12px">${icon("alert")}<div>${ds.last_error}</div></div>` : ""}
     ${S.dbError ? html`<div class="callout warn" style="margin-top:12px">${icon("alert")}<div>${S.dbError}</div></div>` : ""}
   </div>`;
