@@ -1,7 +1,6 @@
 use crate::config::Home;
 use anyhow::{bail, Context, Result};
 use std::path::Path;
-use std::process::Command;
 
 pub const TASK_NAME: &str = "Dwarpal";
 
@@ -12,7 +11,7 @@ fn quote(p: &Path) -> String {
 #[cfg(windows)]
 pub fn enable(home: &Home, exe: &Path) -> Result<()> {
     let action = format!("{} --home {} start --background", quote(exe), quote(&home.root));
-    let out = Command::new("schtasks")
+    let out = crate::platform::hidden_command("schtasks")
         .args(["/Create", "/TN", TASK_NAME, "/SC", "ONLOGON", "/RL", "HIGHEST", "/DELAY", "0000:30", "/F", "/TR"])
         .arg(&action)
         .output()
@@ -25,8 +24,10 @@ pub fn enable(home: &Home, exe: &Path) -> Result<()> {
 
 #[cfg(windows)]
 pub fn disable() -> Result<()> {
-    let out =
-        Command::new("schtasks").args(["/Delete", "/TN", TASK_NAME, "/F"]).output().context("running schtasks")?;
+    let out = crate::platform::hidden_command("schtasks")
+        .args(["/Delete", "/TN", TASK_NAME, "/F"])
+        .output()
+        .context("running schtasks")?;
     if !out.status.success() {
         bail!("schtasks failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -35,7 +36,10 @@ pub fn disable() -> Result<()> {
 
 #[cfg(windows)]
 pub fn is_enabled() -> bool {
-    Command::new("schtasks").args(["/Query", "/TN", TASK_NAME]).output().is_ok_and(|o| o.status.success())
+    crate::platform::hidden_command("schtasks")
+        .args(["/Query", "/TN", TASK_NAME])
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 #[cfg(unix)]

@@ -46,6 +46,8 @@
   - The guardian, vault and decoy checks compare size and timestamps first, with a full hash pass every 6 hours.
 - The behaviour monitor uses about 0.03% of one core instead of 1.7%, checks half as often during games, and never opens anti-cheat processes in their normal install folders.
 - Memory is bounded: about 36 MB private when idle, down from 48 MB.
+- Fixed empty terminal windows appearing at startup and when opening pages. The engine and app now always hide the console window of the tools they run (`schtasks`, `git`, `cargo`, `go`, `powershell`).
+- Fixed a flicker the first time each page is opened. The page now appears once, with its data, instead of showing a loading state and then redrawing.
 
 ## [0.3.0] - 2026-12-23
 

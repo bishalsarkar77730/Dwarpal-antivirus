@@ -480,7 +480,7 @@ pub fn remove_entry(home: &Home, entry: &Entry) -> Result<String> {
         Category::Service => delete_service(&entry.name),
         Category::Task => {
             let name = entry.name.split('#').next().unwrap_or(&entry.name);
-            let out = std::process::Command::new("schtasks").args(["/Delete", "/TN", name, "/F"]).output()?;
+            let out = crate::platform::hidden_command("schtasks").args(["/Delete", "/TN", name, "/F"]).output()?;
             if out.status.success() {
                 Ok("deleted the scheduled task".into())
             } else {

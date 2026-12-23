@@ -26,7 +26,7 @@ impl Runner for SystemRunner {
         if crate::platform::service::in_service_mode() {
             bail!("uninstallers need a visible desktop; run `dwarpal pup remove` from your own account");
         }
-        let mut cmd = std::process::Command::new(exe);
+        let mut cmd = crate::platform::hidden_command(exe);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

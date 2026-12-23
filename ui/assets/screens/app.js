@@ -998,17 +998,29 @@ function paintTitle() {
   else h.textContent = t("nav." + S.page);
 }
 
+const NAV = { token: 0, seen: new Set(), pending: false, html: null };
 function go(route) {
   route = route || "overview";
   const [page, arg] = route.split("/");
   S.page = PAGE_KEYS.includes(page) ? page : "overview";
   S.sub = SUBS.includes(`${S.page}/${arg}`) ? arg : null;
   document.querySelectorAll("#nav a, .nav-end a").forEach(a => a.classList.toggle("on", a.dataset.go === S.page));
-  paintTitle();
-  S.lastKey = "";
-  S.enter = S.booted;
-  render();
-  load(S.page, S.sub);
+  const token = ++NAV.token;
+  const key = S.sub ? `${S.page}/${S.sub}` : S.page;
+  const first = !NAV.seen.has(key);
+  NAV.seen.add(key);
+  NAV.pending = first && S.booted;
+  const show = () => {
+    if (token !== NAV.token) return;
+    NAV.pending = false;
+    paintTitle();
+    S.lastKey = "";
+    S.enter = S.booted;
+    render();
+  };
+  const loaded = load(S.page, S.sub);
+  if (NAV.pending) Promise.race([loaded.catch(() => {}), new Promise(r => setTimeout(r, 400))]).then(show);
+  else show();
   if (S.page === "activity" && S.status && S.status.unseen) call("alerts.seen").then(() => { S.status.unseen = 0; paintChrome(); });
   if (S.page === "scan" && arg === "quick" && !(S.scan && ["walking", "scanning"].includes(S.scan.phase))) startScan(null, "quick");
   if (here("scan", "extensions") && !S.ext) runExtensions();
@@ -1041,7 +1053,7 @@ async function load(page, sub = null) {
   need(page === "scan" && (!sub || sub === "usb"), async () => { S.usb = await call("usb.status"); });
   need(page === "scan" && !sub, async () => { S.full = await call("full.status"); });
   await Promise.all(jobs);
-  if (here(page, sub)) { S.lastKey = ""; render(); }
+  if (here(page, sub)) renderIfDifferent();
   paintChrome();
 }
 
@@ -1080,12 +1092,23 @@ function paintChrome() {
 }
 
 function render() {
+  if (NAV.pending) return;
   const fn = S.sub ? SUBPAGES[`${S.page}/${S.sub}`] : PAGES[S.page];
   const page = $("#page");
   page.classList.toggle("enter", !!S.enter);
   S.enter = false;
-  page.innerHTML = fn ? fn().s : "";
+  const out = fn ? fn().s : "";
+  page.innerHTML = out;
+  NAV.html = out;
   S.lastKey = pageKey() ?? "";
+}
+function renderIfDifferent() {
+  if (NAV.pending) return;
+  const fn = S.sub ? SUBPAGES[`${S.page}/${S.sub}`] : PAGES[S.page];
+  const out = fn ? fn().s : "";
+  if (out === NAV.html) { S.lastKey = pageKey() ?? ""; return; }
+  S.lastKey = "";
+  render();
 }
 
 const loading = (text) => html`<div class="glass card stack"><div class="progress indeterminate"><i></i></div>${text ? html`<p class="faint small">${text}</p>` : ""}</div>`;

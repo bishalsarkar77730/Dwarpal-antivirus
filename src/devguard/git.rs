@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 pub const SKIP_HOOK_ENV: &str = "DWARPAL_SKIP_HOOK";
 pub const PRE_COMMIT: &str = "pre-commit";
@@ -18,7 +18,7 @@ const END: &str = "# <<< dwarpal devguard <<<";
 const HOOKS: &[&str] = &["post-merge", "post-checkout", "post-rewrite", PRE_COMMIT];
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
+    let out = crate::platform::hidden_command("git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -31,7 +31,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn git_visible(dir: &Path, args: &[&str]) -> Result<()> {
-    let status = Command::new("git").arg("-C").arg(dir).args(args).env(SKIP_HOOK_ENV, "1").status()?;
+    let status =
+        crate::platform::hidden_command("git").arg("-C").arg(dir).args(args).env(SKIP_HOOK_ENV, "1").status()?;
     if !status.success() {
         bail!("git {} failed", args.join(" "));
     }
@@ -39,7 +40,7 @@ fn git_visible(dir: &Path, args: &[&str]) -> Result<()> {
 }
 
 fn git_global(args: &[&str]) -> Result<String> {
-    let out = Command::new("git").args(args).output().context("running git")?;
+    let out = crate::platform::hidden_command("git").args(args).output().context("running git")?;
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -48,7 +49,7 @@ pub fn repo_root(dir: &Path) -> Result<PathBuf> {
 }
 
 pub fn staged_diff(repo: &Path) -> Result<String> {
-    let out = Command::new("git")
+    let out = crate::platform::hidden_command("git")
         .arg("-C")
         .arg(repo)
         .args(["-c", "core.quotePath=false", "diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"])
@@ -67,7 +68,7 @@ pub fn changed_files(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
 }
 
 fn read_blobs(repo: &Path, rev: &str, paths: &[String]) -> Result<Vec<(String, Vec<u8>)>> {
-    let mut child = Command::new("git")
+    let mut child = crate::platform::hidden_command("git")
         .arg("-C")
         .arg(repo)
         .args(["cat-file", "--batch"])

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -82,7 +82,7 @@ pub fn start(home: &Home) -> Result<()> {
 }
 
 fn powershell(script: &str) -> Result<(bool, String)> {
-    let out = Command::new("powershell")
+    let out = crate::platform::hidden_command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
         .stdin(Stdio::null())
         .output()

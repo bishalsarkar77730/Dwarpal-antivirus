@@ -7,7 +7,6 @@ use log::info;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Manager {
@@ -149,7 +148,7 @@ fn run(exe: &str, args: &[String], cwd: &Path) -> Result<()> {
 }
 
 fn run_env(exe: &str, args: &[String], cwd: &Path, envs: &[(&str, String)]) -> Result<()> {
-    let status = Command::new(exe)
+    let status = crate::platform::hidden_command(exe)
         .args(args)
         .current_dir(cwd)
         .envs(envs.iter().map(|(k, v)| (*k, v.as_str())))
@@ -366,7 +365,7 @@ fn cargo_home() -> PathBuf {
 }
 
 fn cargo_workspace_root(cwd: &Path) -> PathBuf {
-    Command::new("cargo")
+    crate::platform::hidden_command("cargo")
         .args(["locate-project", "--workspace", "--message-format", "plain"])
         .current_dir(cwd)
         .output()
@@ -725,7 +724,7 @@ fn go_env(mode: &str) -> [(&'static str, String); 2] {
 }
 
 fn go_output(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("go")
+    let out = crate::platform::hidden_command("go")
         .args(args)
         .current_dir(cwd)
         .envs(go_env("-mod=readonly").iter().map(|(k, v)| (*k, v.as_str())))

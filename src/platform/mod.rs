@@ -151,6 +151,19 @@ pub fn stop_processes_running(image: &Path) -> Vec<u32> {
     killed
 }
 
+pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Console::GetConsoleWindow;
+        if unsafe { GetConsoleWindow() }.is_null() {
+            cmd.creation_flags(0x0800_0000);
+        }
+    }
+    cmd
+}
+
 pub fn spawn_background(exe: &Path, args: &[String]) -> Result<Child> {
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
