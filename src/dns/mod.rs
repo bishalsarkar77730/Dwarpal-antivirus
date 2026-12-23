@@ -1,3 +1,4 @@
+pub mod resolver;
 #[cfg(windows)]
 mod windows;
 

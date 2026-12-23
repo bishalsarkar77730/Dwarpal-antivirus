@@ -1,6 +1,6 @@
 # Dwarpal
 
-A self-healing antivirus for Windows, written in Rust. It stops malware, catches ransomware mid-encryption and puts your files back, blocks password stealers and clipboard hijackers, cleans infected USB drives, blocks dangerous websites, protects developers from malicious packages, extensions and leaked secrets, and manages a self-healing firewall. It stays out of the way while you work or play.
+A self-healing antivirus for Windows, written in Rust. It stops malware, watches what programs do and stops attack behaviour, catches ransomware mid-encryption and puts your files back from its vault or a Windows restore copy, blocks password stealers and clipboard hijackers, cleans infected USB drives, blocks dangerous and look-alike scam websites, warns when someone controls your PC remotely, checks SMS and WhatsApp links, finds apps with known security holes, switches on Windows' hidden protections, protects developers from malicious packages, extensions and leaked secrets, and manages a self-healing firewall. It stays out of the way while you work or play.
 
 Dwarpal collects nothing. There is no account, no server and no telemetry; everything it knows lives in a folder on your PC.
 
@@ -27,7 +27,7 @@ This produces `dist\DwarpalSetup-<version>.exe`. Run it, confirm the Windows per
 
 The installer copies `dwarpal.exe`, `dwarpal-ui.exe` and `uninstall.exe` to `%ProgramFiles%\Dwarpal`, adds a Start menu entry and an entry in Settings > Apps, and starts protection. `DwarpalSetup.exe --silent` installs with the defaults and logs to `%TEMP%\dwarpal-setup.log`.
 
-To uninstall, use Settings > Apps > Dwarpal. The uninstaller stops protection and undoes everything setup did: the Windows service, firewall rules, Web Shield entries in the hosts file, the DNS lock, git hooks, ransomware decoy files, stealer-protection auditing, the startup entry and the protected data folder. You choose whether to keep the detection database.
+To uninstall, use Settings > Apps > Dwarpal. The uninstaller stops protection and undoes everything setup did: the Windows service, firewall rules, Web Shield entries in the hosts file, the DNS lock and DNS guard, git hooks, ransomware decoy files, stealer-protection auditing, the startup entry, the protected data folder and a vault you moved to another drive. You choose whether to keep the detection database. Windows protections you switched on stay on, because they are Windows' own; `dwarpal harden undo --all` puts them back first if you want.
 
 ### Updates
 
@@ -42,7 +42,8 @@ The app checks GitHub Releases once a day (switch it off under Protection > Upda
 - **Security checkup**: Windows security settings with a score, one-click fixes and undo.
 - **Activity**: every detection, repair and blocked change, filterable.
 - **Quarantine**: restore or delete isolated files; restore can also mark a file as trusted.
-- **Protection**, **Privacy**, **Web & Network**, **Developer**: every shield and setting, with plain explanations, including startup programs, camera and microphone use, the clipboard guard, the detection database and updates.
+- **Protection**, **Privacy**, **Web & Network**, **Developer**: every shield and setting, with plain explanations, including the behaviour monitor, restore points, Windows protections, startup programs, camera and microphone use, the remote-access alert, the clipboard guard, the link checker, the DNS guard, the detection database and updates.
+- **App updates** (under Scan): apps with known security holes and one-click updates.
 
 The tray icon turns red when something needs a look. The window opens only once its first screen is fully drawn. Startup cost is small: protection runs as a Windows service with delayed automatic start, and the tray app waits 15 seconds after sign-in before doing anything.
 
@@ -61,24 +62,34 @@ Damaged protected files are restored automatically, and DNS, hosts-file and fire
 | Area | What it does |
 |---|---|
 | **Detection** | SHA-256 hash signatures, MalwareBazaar hashes (needs a free abuse.ch Auth-Key), about 2,900 permissively licensed YARA rules from YARA Forge, byte-pattern signatures (Aho-Corasick, one pass), and weighted heuristics (ransomware commands, process injection, obfuscated PowerShell and JavaScript, credential dumpers, deceptive `.pdf.exe` names) in ASCII and UTF-16LE. Heuristic-only hits on validly signed programs are ignored. You choose the folder the database is stored in, and nothing is downloaded before you do. |
+| **Works offline** | Scanning never needs the internet: signatures, YARA rules, the hash list, DevGuard rules, the link checker and the Defender second opinion all run from files on your PC. The internet is only used to download updates. |
+| **Deep scan at restart** | One button restarts the PC and lets Microsoft Defender Offline scan it before Windows starts, which finds rootkits and other malware that hides from programs running inside Windows. The result appears in Activity afterwards. |
 | **Microsoft Defender second opinion** | New programs, scripts and archives are also checked locally with the Defender engine built into Windows (`MpCmdRun.exe`). Nothing is uploaded. |
 | **Real-time protection** | Watches Downloads, browser download folders (Chrome, Edge, Brave, Opera, Vivaldi, Firefox) and any folder you add. Files are scanned once they stop changing; half-finished downloads are skipped. Archives (zip, wheel, tar.gz, crate) are opened and each member is checked. |
 | **Web Shield** | Blocks around 18,000 known malware and phishing sites for every browser and app through the hosts file, using public blocklists downloaded to your PC. Files downloaded from a listed site are stopped. If malware redirects banking, Microsoft, Google, GitHub, npm or antivirus sites through the hosts file, Dwarpal removes the redirect. |
 | **Quarantine** | Scrambled storage with metadata. Restores are hash-checked. |
-| **File self-healing** | Protected folders are snapshotted into a content-addressed vault. Any file that is modified, encrypted, replaced or deleted is restored. |
+| **File self-healing** | Protected folders are snapshotted into a content-addressed vault. Any file that is modified, encrypted, replaced or deleted is restored. The vault can live on a spare drive you choose, locked so ordinary programs can only read it. |
+| **Behaviour monitor** | Watches every new program. Ransomware preparing an attack (wiping restore copies, disabling boot repair, deleting backups) is stopped at once; documents, PDFs and browsers starting script tools, encoded PowerShell with download cradles, abused Windows tools (certutil, mshta, regsvr32, rundll32, bitsadmin) and fake system processes are stopped or reported. New unsigned programs from Downloads, Temp or a USB drive are paused, scanned and only then allowed to run. Games and anti-cheat are never touched. Needs the Windows service. |
+| **Restore points** | The service takes a daily Windows shadow copy of your drives, keeps the newest seven and restores single files or folders from them. After a ransomware incident, files the vault doesn't hold are offered from the last copy taken before the attack. Turns on System Protection if it's off. |
 | **Ransomware tripwire** | Hidden decoy documents in Documents, Desktop and Pictures, plus burst detection of mass encryption. The program responsible is identified with Restart Manager and write counters, stopped and quarantined, and the damaged files are restored from the vault. |
 | **Stealer protection** | Browser passwords and cookies, crypto wallets, Telegram and Discord sessions, SSH keys and cloud and package-manager credentials are audited with Windows object-access auditing. An unknown or unsigned program reading them is stopped and you're told exactly what to change. Needs the Windows service. |
 | **Startup programs** | Run keys, Startup folders, scheduled tasks, services, Winlogon and debugger hijacks are watched. A malicious new entry is removed and its program quarantined; unknown ones are reported with their signer. |
 | **USB protection** | New pen drives and USB disks are scanned at low priority. The shortcut virus, autorun.inf launchers and disguised programs are removed, and the folders the worm hid are made visible again. |
 | **Camera and microphone** | A warning when an unknown or unsigned app starts using the camera or microphone. |
 | **Clipboard guard** | Catches malware that swaps a copied UPI ID, bank account, IFSC or crypto address, puts your original back and stops the program. Clipboard contents are never stored. |
-| **Security checkup** | 16 Windows settings checked in about a second (updates, Secure Boot, BitLocker, Memory integrity, SmartScreen, UAC, Remote Desktop, SMBv1, guest account, firewall, AutoPlay and more), each with a one-click fix you can undo. |
+| **Security checkup** | 21 Windows settings checked in about a second (updates, Secure Boot, BitLocker, Memory integrity, SmartScreen, UAC, Remote Desktop, SMBv1, guest account, firewall, AutoPlay, Defender cloud and PUA protection, attack surface reduction rules, the vulnerable driver blocklist, apps with known security holes and more), each with a one-click fix you can undo. |
+| **Windows protections** | Switches on the protections Windows ships but leaves off: attack surface reduction rules (credential theft from LSASS, vulnerable signed drivers, ransomware, script downloads, unsigned programs from USB), Defender cloud protection High, block at first sight, PUA blocking, exploit protection and the vulnerable driver blocklist, with Controlled Folder Access as an option. Each can be undone, and the service switches them back on if something turns them off. |
+| **App updates** | Finds installed apps with known exploited security holes (WinRAR, 7-Zip, AnyDesk, Zoom, Reader, Java, VLC, PuTTY and more) and every app winget can update, and updates them with one click. |
+| **Remote-access scam alert** | Warns the moment someone connects to your PC with AnyDesk, TeamViewer, Quick Assist, Remote Desktop, Chrome Remote Desktop or RustDesk, and warns loudly if a banking, UPI or payment site is opened during the session. One click disconnects. |
+| **Scam link checker** | Paste an SMS, WhatsApp message or email and every link in it is checked offline for bank and brand look-alikes, fake addresses, scam words, shorteners and `.apk` downloads, with plain reasons and what to do. Scam links you copy anywhere are flagged too. |
 | **Browser and VS Code extensions** | Installed extensions are checked against known-malicious lists, risky permissions and obfuscated code. Known-bad ones can be removed. |
 | **Adware cleanup** | Toolbars, fake optimizers, bundleware and search hijackers are found and removed through their own uninstaller; hijacked browser settings can be reset. |
 | **Idle full scan** | A weekly full scan that runs only while you're away, on mains power, with no game running, and pauses the moment you're back. |
 | **Process and binary self-healing** | Protection runs as a hardened Windows service that Windows restarts if it stops, and that ordinary programs, even admin accounts without approval, can't stop. Without the service, a guardian and the engine restart each other. The installed binary is checked against a vault copy and repaired. |
 | **DevGuard** | Scans codebases, installed packages, every git clone and every pull for supply-chain malware before the code runs, blocks fake look-alike package names, and stops commits that contain API keys or passwords. See [Developer protection](#developer-protection-devguard). |
 | **Self-healing firewall** | Manages Windows Firewall in layers, repairs tampering instantly and escalates to a stricter layer when attacked. |
+| **DNS guard** | A small resolver on your PC that blocks malware, phishing and look-alike scam domains for every app, with the real DNS kept as a fallback so the internet never breaks. Off by default. |
+| **Protection watchdog** | The tray warns and restarts protection if it stops unexpectedly, and raises an alert if Defender's real-time or tamper protection is turned off. |
 | **DNS changer** | One click or command switches every adapter to AdGuard, Cloudflare, Google, Quad9, OpenDNS or your own servers, optionally encrypted, and locks it. |
 | **Gaming friendly** | Background priority, game mode, Riot folders excluded, no kernel driver, nothing ever touches game processes. |
 
@@ -89,7 +100,7 @@ Kaspersky, Bitdefender, Quick Heal and Microsoft Defender have kernel drivers th
 Where Dwarpal is genuinely stronger:
 
 - **Developers**: it checks packages before their install scripts run, scans every git clone and pull, catches obfuscated supply-chain payloads, blocks look-alike package names, and stops secrets from being committed. Commercial suites mostly don't look at this.
-- **Everyday Indian threats**: USB shortcut-virus repair and a clipboard guard for UPI IDs and bank details.
+- **Everyday Indian threats**: USB shortcut-virus repair, a clipboard guard for UPI IDs and bank details, remote-access scam alerts during banking, and an offline SMS and WhatsApp link checker.
 - **Self-healing**: files, firewall, DNS and hosts-file changes are reverted automatically instead of only reported.
 - **Gaming**: no kernel driver, nothing that conflicts with anti-cheat, and game mode that holds back all heavy work.
 - **Privacy**: zero data collection. Commercial suites upload samples and telemetry.
@@ -102,7 +113,7 @@ The engine is also a full CLI:
 
 ```powershell
 dwarpal init
-dwarpal scan <PATH>... [--quarantine]
+dwarpal scan <PATH>... [--quarantine] | --at-restart [--yes]
 dwarpal protect add|remove|list|rebaseline
 dwarpal heal
 dwarpal quarantine list | restore <ID> [--force] [--trust] | delete <ID>
@@ -110,7 +121,7 @@ dwarpal watch add|remove|list
 dwarpal sig info | add-hash <FILE> | add-pattern <TEXT> --name <NAME>
 dwarpal dev scan [PATH] [--quarantine] [--offline] [--json]
 dwarpal dev pull [--force] [--offline]
-dwarpal dev install <npm|pnpm|yarn|pip|cargo> [--force] [--offline] [--allow-sdist] <ARGS>...
+dwarpal dev install <npm|pnpm|yarn|pip|cargo|composer|go> [--force] [--offline] [--allow-sdist] <ARGS>...
 dwarpal dev hooks install|uninstall [PATH] [--global]
 dwarpal dev project add <DIR> [--no-hooks] | remove <DIR> | list
 dwarpal web enable | disable | update | status | check <SITE>
@@ -129,6 +140,14 @@ dwarpal checkup [--json] | fix <ID> [--dry-run] | undo <ID> | ignore <ID> | list
 dwarpal extensions scan [--offline] | list | remove <ID> | update | status
 dwarpal pup scan | remove <ID> | reset-browser <BROWSER> | ignore <ID>
 dwarpal idle-scan status | run-now | reset
+dwarpal behavior status | rules [--json] | test <COMMAND LINE> | allow <RULE> <IMAGE> | log
+dwarpal runguard status | check [PATH] | allow <PATH> | forget <PATH> | log
+dwarpal snapshots status | list | create | restore <PATH> [--from ID] [--to DIR] | prune | vault-location [show|set <DIR>|reset]
+dwarpal harden status | list | apply <IDS>|--recommended | undo <IDS>|--all | exclude add|remove <PATH>
+dwarpal apps status | scan [--json] [--no-winget] | update <ID>|--all-critical | ignore <APP>
+dwarpal remote status | test | allow <TOOL> [--hours N] | forget <TOOL>
+dwarpal link check <TEXT>... [--json] | status
+dwarpal dns guard status | on | off | test <DOMAIN> | stats
 dwarpal secrets scan [PATH] [--staged] | status
 dwarpal service install | uninstall | status
 dwarpal config show | apply <FILE>
@@ -146,9 +165,10 @@ After you intentionally edit files in a protected folder, run `dwarpal protect r
 
 - **`dwarpal dev scan [PATH]`** scans a codebase, including `node_modules`, virtualenvs and vendored code. It combines the malware signatures with supply-chain rules: decoded `eval`, download piped into a shell, reverse shells, Discord and Telegram exfiltration webhooks, credential and wallet theft, miners, risky install scripts, network access in `build.rs` and `setup.py`, executable `.pth` files, and obfuscated JavaScript (string-array rotation, `_0x` identifiers, code hidden after a long run of spaces). It audits every lockfile and manifest it finds. Exit code `2` on critical findings; `--json` for CI.
 - **`dwarpal dev pull`** fetches, scans only the incoming changes straight from git objects, and merges only if nothing critical is found.
-- **`dwarpal dev install <manager> <args>`** installs with scripts disabled, verifies every new package, and only then lets install scripts run. Flagged packages are removed and manifests restored. pip installs wheels only; cargo fetches without running build scripts.
+- **`dwarpal dev install <manager> <args>`** installs with scripts disabled, verifies every new package, and only then lets install scripts run. Flagged packages are removed and manifests restored. pip installs wheels only; cargo fetches without running build scripts; composer installs with `--no-scripts --no-plugins` and runs them only after the new packages pass; go downloads modules and checks the new ones in the module cache (Go runs no package code while downloading).
 - **Git hooks** scan after every pull, merge, rebase and checkout, and scan a fresh clone in full. `--global` (the "Scan every git clone and pull" switch in the app) puts them in git's template directory, so every future clone with git, GitHub Desktop or `gh` is covered.
 - **Secret scanning**: a pre-commit hook (installed with the other hooks) blocks commits that contain API keys, tokens, private keys or passwords for 26 kinds of secret, including AWS, GitHub, OpenAI, Anthropic, Stripe and npm. Secrets are shown masked. Allow a false alarm with `dwarpal:allow-secret` on the line or in `.dwarpal-secrets-allow`, or commit with `--no-verify`. `dwarpal secrets scan [PATH] [--staged]` runs the same check by hand.
+- **Run guard**: before npm, npx, pnpm, yarn, bun, deno, node, python, pip, uv, poetry, pytest, cargo, go, java, gradle, mvn, dotnet, msbuild, php, composer, ruby, bundle, rake, make, cmake or `docker compose` runs a project's code, the process is paused, the project (nearest `.git` or manifest) is checked, and it is stopped if the project has malicious code, such as obfuscated JavaScript hidden after a long run of spaces at the end of a normal file. The first run in a project checks it once in full; after that only files whose size or time changed are scanned, so a clean, known project starts with no noticeable delay. The pause never lasts longer than `runguard.timeout_ms`; a check that takes longer keeps going and stops the program if it finds something critical. It also checks the spots that run code by themselves: VS Code `folderOpen` tasks and settings, `predev`/`prestart`/`prepare` scripts, `conftest.py` and `sitecustomize.py`, `go:generate` and `init()`, Gradle and Maven exec, composer scripts, the default Makefile target, committed git hooks, compose files that mount your home folder or the Docker socket, and `.env` code injection. `dwarpal runguard allow <PATH>` allows a project or one file as it is now, without administrator rights. Needs the behaviour monitor; games and anti-cheat are never touched, and the work runs at background priority with two threads while you play.
 - **Look-alike package names**: `dev install` and every project scan compare names with the top 10,000 npm, 8,000 PyPI and 1,000 crates.io packages, so `reqeusts` is blocked with "Did you mean `requests`?".
 - **Package intelligence**: a built-in offline blocklist and optional [OSV](https://osv.dev) lookups.
 
@@ -201,6 +221,16 @@ Tampering is repaired the moment it happens and raises the layer by one; after a
 | `secrets.enabled` / `secrets.block_commits` | `true` / `true` | Secret scanning in commits |
 | `typosquat.enabled` / `typosquat.allow` | `true` / `[]` | Look-alike package names |
 | `checkup.ignore` | `[]` | Checkup items you chose to ignore |
+| `behavior.enabled` / `behavior.launch_guard` | `true` / `true` | Behaviour monitor and pausing new unsigned programs until scanned |
+| `runguard.enabled` / `runguard.timeout_ms` | `true` / `5000` | Run guard and the longest a developer tool is paused while its project is checked |
+| `runguard.quarantine_files` / `runguard.extra_tools` / `runguard.ignore_dirs` | `false` / `[]` / `[]` | Quarantine the offending source file (off: block and alert), more tool names to guard, folder names the changed-file check skips |
+| `snapshots.enabled` / `snapshots.keep` | `true` / `7` | Daily restore points and how many to keep |
+| `snapshots.vault_dir` | empty | Vault folder on another drive |
+| `winsec.enabled` | `true` | Keep the Windows protections you chose switched on |
+| `apps.enabled` / `apps.ignore` | `true` / `[]` | Outdated and vulnerable app check |
+| `remote.enabled` | `true` | Remote-access scam alert |
+| `links.check_clipboard` | `true` | Flag scam links you copy |
+| `dns_guard.enabled` | `false` | Local DNS guard |
 
 Every section has more keys; `dwarpal config show --json` prints the full settings.
 
@@ -221,6 +251,7 @@ When the Windows service is installed, everything the service trusts lives in a 
 %LOCALAPPDATA%\Dwarpal\
 ├── alerts.jsonl  logs\dwarpal.log  heartbeats  ui-state.json
 ├── privacy.json  clipboard.json  pup-state.json  osv-cache.json
+├── runguard-index.json  runguard-allow.json  runguard-log.jsonl   Run guard file index, allowances, blocks
 ├── quarantine-user\                          Files isolated without administrator rights
 ├── vault\self\                              Dwarpal's own backup copy
 ├── git-template\hooks\                      Global git hooks
@@ -235,12 +266,12 @@ Without the service, everything stays in `%LOCALAPPDATA%\Dwarpal`. Changing prot
 src/                 Engine library and CLI (crate `dwarpal`)
 ├── cli/             Argument definitions and command handlers
 ├── detection/       Signatures, scanner, hash database, YARA, feeds, Defender second opinion
-├── protection/      Quarantine, vault, tripwire, stealer, persistence, USB, privacy, clipboard, extensions, adware, idle scan
+├── protection/      Quarantine, vault, tripwire, behaviour monitor, restore points, stealer, persistence, USB, privacy, clipboard, extensions, adware, remote-access alert, idle scan
 ├── devguard/        Code rules, lockfile audits, installs, git hooks, secrets, look-alike names, archives
-├── web/             Web Shield: blocklists, hosts file, download origin
+├── web/             Web Shield: blocklists, hosts file, download origin, scam link checker
 ├── firewall/        Self-healing layered firewall
-├── dns/             DNS changer and lock
-├── platform/        Processes, service, security checkup, safe paths, autostart, browsers, game mode, registry
+├── dns/             DNS changer, lock and local DNS guard
+├── platform/        Processes, service, security checkup, Windows protections, app updates, safe paths, autostart, browsers, game mode, registry
 └── runtime/         Real-time engine, service mode and guardian
 ui/                  Desktop app and tray (crate `dwarpal-ui`)
 ├── src/shell.rs     Native window, WebView2 surface, theme, resizing
@@ -275,7 +306,10 @@ The built-in `Dwarpal.SelfTest` signature matches a harmless marker (the words D
 - **The firewall is a policy manager**, not a packet filter. Escalation makes tampering noisy and costly, not impossible.
 - **Web Shield works by domain.** It does not inspect pages, and blocklists always trail brand-new phishing sites by hours.
 - **DevGuard is a strong filter, not a proof.** Git hooks run after git updates the working tree; use `dwarpal dev pull` to check incoming commits first.
-- **The vault is on the same disk.** It complements real backups but doesn't replace them.
+- **The vault and restore points are not backups.** Put the vault on a second drive and keep a real offline backup too.
+- **The behaviour monitor sees a process a moment after it starts.** It uses Windows event tracing, not a driver, so a fast program can run for a few milliseconds before it is paused.
+- **The DNS guard and Windows protections change system settings.** Both can be undone, and the DNS guard is off until you switch it on.
+- **Remote-session detection is best effort.** Zoom, Meet and WhatsApp screen sharing are not covered.
 
 ## License
 

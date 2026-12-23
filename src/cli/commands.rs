@@ -1,7 +1,7 @@
 use super::args::{Cli, Command, DevCmd, ProtectCmd, QuarantineCmd, SigCmd, WatchCmd};
 use super::{
-    checkup, clipboard, db, dev, dns, extensions, idlescan, link, persistence, privacy, pup, remote, secrets, stealer,
-    system, tripwire, usb, web,
+    apps, behavior, checkup, clipboard, db, dev, dns, extensions, harden, idlescan, link, persistence, privacy, pup,
+    remote, secrets, snapshots, stealer, system, tripwire, usb, web,
 };
 use anyhow::{bail, Result};
 use dwarpal::alerts;
@@ -50,7 +50,8 @@ pub fn run(cli: Cli) -> Result<i32> {
             logging::init(&home, "cli", true);
             match command {
                 Command::Init => init(&home),
-                Command::Scan { paths, quarantine } => scan(&home, &paths, quarantine),
+                Command::Scan { at_restart: true, yes, .. } => scan_at_restart(&home, yes),
+                Command::Scan { paths, quarantine, .. } => scan(&home, &paths, quarantine),
                 Command::Protect(cmd) => protect(&home, cmd),
                 Command::Heal => heal(&home),
                 Command::Quarantine(cmd) => quarantine(&home, cmd),
@@ -72,6 +73,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                 Command::Pup(cmd) => pup::run(&home, cmd),
                 Command::Remote(cmd) => remote::run(&home, cmd),
                 Command::Link(cmd) => link::run(&home, cmd),
+                Command::Harden(cmd) => harden::run(&home, cmd),
+                Command::Snapshots(cmd) => snapshots::run(&home, cmd),
+                Command::Apps(cmd) => apps::run(&home, cmd),
+                Command::Behavior(cmd) => behavior::run(&home, cmd),
+                Command::RunGuard(cmd) => super::runguard::run(&home, cmd),
                 Command::Extensions(cmd) => extensions::run(&home, cmd),
                 Command::Clipboard(cmd) => clipboard::run(&home, cmd),
                 Command::Privacy(cmd) => privacy::run(&home, cmd),
@@ -106,6 +112,17 @@ fn init(home: &Home) -> Result<i32> {
     println!("Signatures   : {}", home.signatures_path().display());
     println!("\nNext: `dwarpal protect add <folder>`, `dwarpal install`, `dwarpal start --background`");
     Ok(EXIT_OK)
+}
+
+fn scan_at_restart(home: &Home, yes: bool) -> Result<i32> {
+    if !yes {
+        println!("This restarts the PC right away. Microsoft Defender then scans it before Windows starts, which takes about 15 minutes.");
+        println!("Save your work, then run `dwarpal scan --at-restart --yes`.");
+        return Ok(1);
+    }
+    dwarpal::detection::offline::start(home)?;
+    println!("Windows will restart in a moment to run the scan. The result appears in Dwarpal's activity afterwards.");
+    Ok(0)
 }
 
 fn scan(home: &Home, paths: &[PathBuf], quarantine: bool) -> Result<i32> {
@@ -218,7 +235,7 @@ fn print_protect_warnings(rep: &dwarpal::protection::ProtectReport) {
 
 fn heal(home: &Home) -> Result<i32> {
     let vault = Vault::new(home, &home.load_config()?);
-    let rep = vault.heal_all(&vault.load()?);
+    let rep = vault.heal_all_full(&vault.load()?);
     for (path, why) in &rep.restored {
         println!("HEALED  {} (was {why})", path.display());
     }
@@ -407,7 +424,12 @@ fn stop(home: &Home) -> Result<i32> {
     if let Some(st) = &svc {
         if st.state != dwarpal::platform::service::State::Stopped {
             match dwarpal::platform::service::stop() {
-                Ok(_) => println!("The Dwarpal service stopped."),
+                Ok(stopped) => {
+                    if stopped {
+                        let _ = fs::write(home.stop_flag(), b"user");
+                    }
+                    println!("The Dwarpal service stopped.");
+                }
                 Err(e) if dwarpal::platform::service::needs_admin(&e) => {
                     eprintln!(
                         "error: Dwarpal runs as a protected Windows service, and only an administrator can stop it. \

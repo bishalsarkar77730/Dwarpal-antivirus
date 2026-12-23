@@ -1,0 +1,245 @@
+{
+  "reviewed": "2026-06",
+  "apps": [
+    {
+      "id": "winrar",
+      "name": "WinRAR",
+      "match": ["winrar"],
+      "winget": ["RARLab.WinRAR"],
+      "url": "https://www.win-rar.com/download.html",
+      "vulns": [
+        {
+          "cves": ["CVE-2023-38831"],
+          "fixed": ["6.23"],
+          "risk": "Opening a booby-trapped archive can run a hidden program instead of the file you clicked. Criminals used this widely against traders and gamers."
+        },
+        {
+          "cves": ["CVE-2025-6218"],
+          "fixed": ["7.12"],
+          "risk": "A crafted archive can drop files outside the folder you extract to, for example into your Startup folder."
+        },
+        {
+          "cves": ["CVE-2025-8088"],
+          "fixed": ["7.13"],
+          "risk": "A crafted archive can silently plant a program in your Startup folder. Attackers used this in real phishing emails before the fix."
+        }
+      ]
+    },
+    {
+      "id": "7zip",
+      "name": "7-Zip",
+      "match": ["7-zip"],
+      "winget": ["7zip.7zip"],
+      "url": "https://www.7-zip.org/download.html",
+      "vulns": [
+        {
+          "cves": ["CVE-2025-0411"],
+          "fixed": ["24.09"],
+          "risk": "Files inside a downloaded archive lose the Windows \"downloaded from the internet\" mark, so SmartScreen and Office never warn about them. Used in real attacks."
+        },
+        {
+          "cves": ["CVE-2025-11001", "CVE-2025-11002"],
+          "fixed": ["25.00"],
+          "risk": "A crafted ZIP file can write files outside the folder you extract to, which can lead to a program being planted and run."
+        }
+      ]
+    },
+    {
+      "id": "vlc",
+      "name": "VLC media player",
+      "match": ["vlc media player"],
+      "winget": ["VideoLAN.VLC"],
+      "url": "https://www.videolan.org/vlc/",
+      "vulns": [
+        {
+          "cves": ["CVE-2024-46461"],
+          "fixed": ["3.0.21"],
+          "risk": "A malicious stream or playlist can crash VLC and may let an attacker run code on your PC."
+        }
+      ]
+    },
+    {
+      "id": "notepad-plus-plus",
+      "name": "Notepad++",
+      "match": ["notepad++"],
+      "winget": ["Notepad++.Notepad++"],
+      "url": "https://notepad-plus-plus.org/downloads/",
+      "vulns": [
+        {
+          "cves": ["CVE-2025-49144"],
+          "fixed": ["8.8.2"],
+          "risk": "The installer of older versions can be tricked into giving a planted program full control of Windows."
+        }
+      ]
+    },
+    {
+      "id": "putty",
+      "name": "PuTTY",
+      "match": ["putty"],
+      "winget": ["PuTTY.PuTTY"],
+      "url": "https://www.chiark.greenend.org.uk/~sgtatham/putty/latest.html",
+      "vulns": [
+        {
+          "cves": ["CVE-2024-31497"],
+          "fixed": ["0.81"],
+          "risk": "Signatures made with a NIST P-521 key leak enough to rebuild your private key. Update, then replace any P-521 SSH key you used with it."
+        }
+      ]
+    },
+    {
+      "id": "anydesk",
+      "name": "AnyDesk",
+      "match": ["anydesk"],
+      "winget": ["AnyDesk.AnyDesk"],
+      "url": "https://anydesk.com/en/downloads/windows",
+      "vulns": [
+        {
+          "cves": [],
+          "fixed": ["7.0.15", "8.0.8"],
+          "risk": "Versions before the February 2024 breach are signed with a stolen certificate that has been revoked, so fake copies can look genuine. AnyDesk asks everyone to update."
+        }
+      ]
+    },
+    {
+      "id": "zoom",
+      "name": "Zoom",
+      "match": ["zoom workplace", "zoom"],
+      "exclude": ["plugin", "add-in", "rooms", "vdi", "outlook", "sdk"],
+      "winget": ["Zoom.Zoom", "Zoom.Zoom.EXE"],
+      "url": "https://zoom.us/download",
+      "vulns": [
+        {
+          "cves": ["CVE-2024-24691"],
+          "fixed": ["5.16.5"],
+          "risk": "A flaw in older Zoom for Windows lets an attacker on the network take over the PC with higher rights."
+        },
+        {
+          "cves": ["CVE-2025-49457"],
+          "fixed": ["6.3.10"],
+          "risk": "Zoom for Windows can load a planted file and give it higher rights. Rated critical."
+        }
+      ]
+    },
+    {
+      "id": "acrobat-reader",
+      "name": "Adobe Acrobat Reader",
+      "match": ["adobe acrobat reader", "adobe acrobat"],
+      "exclude": ["plug-in", "plugin", "browser"],
+      "winget": ["Adobe.Acrobat.Reader.64-bit", "Adobe.Acrobat.Reader.32-bit"],
+      "url": "https://get.adobe.com/reader/",
+      "vulns": [
+        {
+          "cves": ["CVE-2023-26369"],
+          "fixed": ["20.005.30524", "23.006.20320"],
+          "risk": "Opening a booby-trapped PDF can run code on your PC. Attackers used it before Adobe released the fix."
+        }
+      ]
+    },
+    {
+      "id": "java8",
+      "name": "Java 8",
+      "match": ["java 8 update"],
+      "winget": ["Oracle.JavaRuntimeEnvironment"],
+      "url": "https://www.java.com/en/download/",
+      "vulns": [
+        {
+          "cves": ["CVE-2025-30749"],
+          "fixed": ["8.0.4610"],
+          "risk": "Java 8 Update 451 and older have security holes Oracle fixed in July 2025. Old Java is a common way in for attackers; remove it if you no longer need it."
+        }
+      ]
+    },
+    {
+      "id": "teamviewer",
+      "name": "TeamViewer",
+      "match": ["teamviewer"],
+      "exclude": ["meeting", "outlook"],
+      "winget": ["TeamViewer.TeamViewer", "TeamViewer.TeamViewer.Host"],
+      "url": "https://www.teamviewer.com/en/download/windows/",
+      "vulns": [
+        {
+          "cves": ["CVE-2024-7479", "CVE-2024-7481"],
+          "fixed": ["11.0.259311", "12.0.259312", "13.2.36225", "14.7.48796", "15.58.4"],
+          "risk": "A program already on the PC can abuse TeamViewer to gain full administrator control."
+        }
+      ]
+    },
+    {
+      "id": "keepass",
+      "name": "KeePass 2",
+      "match": ["keepass password safe 2"],
+      "winget": ["DominikReichl.KeePass"],
+      "url": "https://keepass.info/download.html",
+      "vulns": [
+        {
+          "cves": ["CVE-2023-32784"],
+          "fixed": ["2.54"],
+          "risk": "Your master password can be recovered from a memory dump or page file of an older KeePass."
+        }
+      ]
+    },
+    {
+      "id": "git",
+      "name": "Git for Windows",
+      "match": ["git", "git version"],
+      "exclude": ["lfs", "extensions", "credential", "desktop", "kraken", "cola", "gui"],
+      "winget": ["Git.Git"],
+      "url": "https://git-scm.com/download/win",
+      "vulns": [
+        {
+          "cves": ["CVE-2024-32002"],
+          "fixed": ["2.45.1"],
+          "risk": "Cloning a booby-trapped repository can run the attacker's code on your PC."
+        }
+      ]
+    },
+    {
+      "id": "chrome",
+      "name": "Google Chrome",
+      "kind": "browser",
+      "match": ["google chrome"],
+      "exclude": ["beta", "dev", "canary"],
+      "winget": ["Google.Chrome", "Google.Chrome.EXE"],
+      "url": "https://www.google.com/chrome/",
+      "vulns": [
+        {
+          "cves": [],
+          "fixed": [],
+          "risk": "This browser is several versions behind. Chrome fixes security holes that are already being attacked almost every month."
+        }
+      ]
+    },
+    {
+      "id": "edge",
+      "name": "Microsoft Edge",
+      "kind": "browser",
+      "match": ["microsoft edge"],
+      "exclude": ["webview", "update", "beta", "dev", "canary"],
+      "winget": ["Microsoft.Edge"],
+      "url": "https://www.microsoft.com/edge/download",
+      "vulns": [
+        {
+          "cves": [],
+          "fixed": [],
+          "risk": "This browser is several versions behind. Edge gets the same urgent security fixes as Chrome almost every month."
+        }
+      ]
+    },
+    {
+      "id": "firefox",
+      "name": "Mozilla Firefox",
+      "kind": "browser",
+      "match": ["mozilla firefox", "firefox"],
+      "exclude": ["maintenance", "developer edition", "nightly", "beta"],
+      "winget": ["Mozilla.Firefox"],
+      "url": "https://www.mozilla.org/firefox/new/",
+      "vulns": [
+        {
+          "cves": [],
+          "fixed": [],
+          "risk": "This browser is several versions behind. Mozilla regularly fixes security holes that let a web page run code on your PC."
+        }
+      ]
+    }
+  ]
+}

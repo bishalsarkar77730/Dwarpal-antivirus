@@ -38,7 +38,17 @@ fn needs_attention(a: &Alert) -> bool {
         "warning" => {
             matches!(
                 a.kind.as_str(),
-                "persistence" | "privacy" | "usb" | "extension" | "pup" | "stealer" | "ransomware"
+                "persistence"
+                    | "privacy"
+                    | "usb"
+                    | "extension"
+                    | "pup"
+                    | "stealer"
+                    | "ransomware"
+                    | "remote"
+                    | "apps"
+                    | "behavior"
+                    | "runguard"
             )
         }
         _ => false,
@@ -46,7 +56,7 @@ fn needs_attention(a: &Alert) -> bool {
 }
 
 fn worth_notifying(a: &Alert) -> bool {
-    needs_attention(a) || is_healed(a) || matches!(a.kind.as_str(), "usb" | "scan")
+    needs_attention(a) || is_healed(a) || matches!(a.kind.as_str(), "usb" | "scan" | "link" | "offline-scan")
 }
 
 fn read_from(home: &Home, offset: u64) -> (Vec<Alert>, u64) {
@@ -95,15 +105,25 @@ fn single(a: &Alert) -> (String, String) {
         "ransomware" => (t("note.ransomware").into(), detail),
         "stealer" if critical => (t("note.stealer").into(), a.subject.clone()),
         "stealer" => (t("note.stealer.warning").into(), a.subject.clone()),
+        "behavior" if critical => (t("note.behavior").into(), detail),
+        "behavior" => (t("note.behavior.warning").into(), detail),
+        "runguard" if critical => (t("note.runguard").into(), a.subject.clone()),
+        "runguard" => (t("note.runguard.warning").into(), a.subject.clone()),
         "persistence" if critical => (t("note.persistence.critical").into(), a.subject.clone()),
         "persistence" => (t("note.persistence").into(), a.subject.clone()),
         "usb" if critical || a.level == "warning" => (t("note.usb.threat").into(), a.subject.clone()),
         "usb" => (t("note.usb").into(), a.subject.clone()),
         "privacy" => (t("note.privacy").into(), detail),
         "clipboard" => (t("note.clipboard").into(), detail),
+        "link" => (t("note.link").into(), detail),
+        "remote" if critical => (t("note.remote.critical").into(), detail),
+        "remote" => (t("note.remote").into(), detail),
         "extension" => (t("note.extension").into(), a.subject.clone()),
         "pup" => (t("note.pup").into(), a.subject.clone()),
         "scan" => (t("note.scan").into(), detail),
+        "apps" => (t("note.apps").into(), a.subject.clone()),
+        "defender" => (t("note.defender").into(), a.subject.clone()),
+        "winsec" => (t("note.winsec").into(), a.subject.clone()),
         _ => (t("note.attention").into(), detail),
     }
 }
@@ -207,7 +227,11 @@ fn run(shared: &Arc<Shared>) {
             if was_gaming {
                 body = tf("note.while_gaming", &[("body", &body)]);
             }
-            shared.send(AppEvent::Notify { title, body, alert });
+            if queued.iter().all(|a| a.kind == "apps") {
+                shared.send(AppEvent::NotifyRoute { title, body, route: "scan/apps".into() });
+            } else {
+                shared.send(AppEvent::Notify { title, body, alert });
+            }
             queued.clear();
         }
         let (state, tip) = if unseen > 0 {
@@ -306,6 +330,12 @@ mod tests {
         let (title, body, _) = summary(&[super::tests::alert("clipboard", "critical", "UPI ID swapped\nmore")]);
         assert_eq!(title, "Clipboard swap blocked");
         assert_eq!(body, "UPI ID swapped");
+        let link = super::tests::alert("link", "warning", "That link looks like a scam: sbi-kyc.in imitates SBI.");
+        assert!(worth_notifying(&link) && !needs_attention(&link));
+        let (title, body, alert) = summary(&[link]);
+        assert_eq!(title, "Scam link copied");
+        assert_eq!(body, "That link looks like a scam: sbi-kyc.in imitates SBI.");
+        assert!(!alert);
     }
 
     #[test]
@@ -314,5 +344,37 @@ mod tests {
         assert_eq!(title, "File repaired");
         assert!(!alert);
         assert!(!needs_attention(&super::tests::alert("suspicious", "warning", "x")));
+    }
+
+    #[test]
+    fn outdated_apps_and_defender_get_attention() {
+        let apps = Alert { subject: "Outdated app: WinRAR 6.22".into(), ..alert("apps", "warning", "has holes") };
+        assert!(needs_attention(&apps) && worth_notifying(&apps));
+        let (title, body, _) = summary(std::slice::from_ref(&apps));
+        assert_eq!(
+            (title.as_str(), body.as_str()),
+            ("Outdated app with known security holes", "Outdated app: WinRAR 6.22")
+        );
+        let def = Alert {
+            subject: "Microsoft Defender real-time protection is off".into(),
+            ..alert("defender", "critical", "x")
+        };
+        assert!(needs_attention(&def));
+        assert_eq!(summary(&[def]).0, "Microsoft Defender was switched off");
+        assert!(!needs_attention(&alert("watchdog", "warning", "x")));
+    }
+
+    #[test]
+    fn run_guard_alerts_need_attention() {
+        let blocked = Alert { subject: "Blocked npm run dev in my-app".into(), ..alert("runguard", "critical", "x") };
+        assert!(needs_attention(&blocked) && worth_notifying(&blocked));
+        assert_eq!(summary(std::slice::from_ref(&blocked)).0.as_str(), "Malicious project code blocked");
+        let warn = Alert { subject: "Warning for cargo run in tool".into(), ..alert("runguard", "warning", "x") };
+        assert!(needs_attention(&warn));
+        let (title, body, _) = summary(&[warn]);
+        assert_eq!(
+            (title.as_str(), body.as_str()),
+            ("Risky code in a project you ran", "Warning for cargo run in tool")
+        );
     }
 }

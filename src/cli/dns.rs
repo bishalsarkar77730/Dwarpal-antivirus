@@ -10,6 +10,7 @@ pub fn dns(home: &Home, cmd: DnsCmd) -> Result<i32> {
     match cmd {
         DnsCmd::List => list(),
         DnsCmd::Test { targets } => test(targets),
+        DnsCmd::Guard(cmd) => guard::run(home, cmd),
         other => platform::run(home, other),
     }
 }
@@ -114,7 +115,7 @@ mod platform {
                 println!("DNS lock turned off: Dwarpal will no longer undo DNS changes.");
                 Ok(EXIT_OK)
             }
-            DnsCmd::List | DnsCmd::Test { .. } => unreachable!(),
+            DnsCmd::List | DnsCmd::Test { .. } | DnsCmd::Guard(_) => unreachable!(),
         }
     }
 
@@ -260,5 +261,185 @@ mod platform {
             println!("{}: DNS back to automatic (from your router / ISP)", a.name);
         }
         Ok(EXIT_OK)
+    }
+}
+
+mod guard {
+    use super::super::args::DnsGuardCmd;
+    use super::super::commands::{EXIT_FAILURE, EXIT_NEEDS_ADMIN, EXIT_OK, EXIT_THREATS};
+    use anyhow::{bail, Result};
+    use dwarpal::config::Home;
+    use dwarpal::dns::resolver::{self, Report, Stats};
+    use dwarpal::platform::{is_elevated, service};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::{Duration, Instant};
+
+    pub fn run(home: &Home, cmd: DnsGuardCmd) -> Result<i32> {
+        match cmd {
+            DnsGuardCmd::Status { json } => status(home, json),
+            DnsGuardCmd::On => on(home),
+            DnsGuardCmd::Off => off(home),
+            DnsGuardCmd::Test { domain, json } => test(home, &domain, json),
+            DnsGuardCmd::Stats { json } => stats(home, json),
+        }
+    }
+
+    fn needs_admin(what: &str) -> i32 {
+        eprintln!(
+            "error: turning the DNS guard {what} needs administrator rights.\nRight-click Terminal or PowerShell, choose \"Run as administrator\", and run the same command again."
+        );
+        EXIT_NEEDS_ADMIN
+    }
+
+    fn on(home: &Home) -> Result<i32> {
+        if !cfg!(windows) {
+            bail!("the DNS guard is only supported on Windows");
+        }
+        if !is_elevated() {
+            return Ok(needs_admin("on"));
+        }
+        let cfg = resolver::set_enabled(home, true)?;
+        println!("DNS guard turned on.");
+        let test_port = cfg.dns_guard.port != 53;
+        if test_port {
+            println!(
+                "It answers on 127.0.0.1 port {} only, so Windows keeps its normal DNS (test mode).",
+                cfg.dns_guard.port
+            );
+        }
+        if !service::protection_running(home) {
+            println!("It starts when protection runs (the Windows service, or `dwarpal start`).");
+            return Ok(EXIT_OK);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(500));
+            let r = resolver::report(home);
+            if (test_port && r.running) || r.active {
+                println!(
+                    "Every app now looks up websites through Dwarpal (127.0.0.1), with {} kept as the backup.",
+                    r.upstream
+                );
+                return Ok(EXIT_OK);
+            }
+            if r.failed.is_some() && !r.active {
+                println!("It could not start: {}", r.error.unwrap_or_default());
+                println!("Your normal DNS stays in place. Dwarpal tries again in 15 minutes.");
+                return Ok(EXIT_FAILURE);
+            }
+        }
+        println!("Protection is running; the DNS guard takes over DNS within a few seconds.");
+        Ok(EXIT_OK)
+    }
+
+    fn off(home: &Home) -> Result<i32> {
+        if !is_elevated() {
+            return Ok(needs_admin("off"));
+        }
+        let cfg = match resolver::set_enabled(home, false) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("warning: the setting could not be saved ({e:#}); restoring DNS anyway");
+                home.load_config().unwrap_or_default()
+            }
+        };
+        let restored = resolver::release(home, &cfg)?;
+        if restored > 0 {
+            println!("DNS guard turned off. Your previous DNS is back on {restored} adapter(s).");
+        } else {
+            println!("DNS guard turned off.");
+        }
+        Ok(EXIT_OK)
+    }
+
+    fn state_line(r: &Report) -> String {
+        match (r.enabled, r.active, r.running) {
+            (false, true, _) => "off, but DNS still points at it (run `dwarpal dns guard off`)".into(),
+            (false, _, _) => "off".into(),
+            (true, true, true) => "on: every app looks up websites through 127.0.0.1".into(),
+            (true, false, true) if r.port != 53 => format!("on, test mode on port {}", r.port),
+            (true, false, true) => "on, about to switch DNS over".into(),
+            (true, true, false) => "on, but not answering right now: Windows uses the backup DNS".into(),
+            (true, false, false) => "on, waiting for protection to start".into(),
+        }
+    }
+
+    fn status(home: &Home, json: bool) -> Result<i32> {
+        let r = resolver::report(home);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            return Ok(EXIT_OK);
+        }
+        println!("DNS guard : {}", state_line(&r));
+        println!("Upstream  : {} ({})", r.upstream, r.transport);
+        println!("Blocked   : sites on the Web Shield list and fake look-alike sites get {}", r.block_mode.label());
+        if !r.adapters.is_empty() {
+            println!("Adapters  : {}", r.adapters.join(", "));
+        }
+        if let Some(since) = &r.since {
+            println!("Since     : {since}");
+        }
+        if r.running {
+            println!(
+                "Today     : {} lookups, {} blocked, {} answered from cache",
+                r.stats.queries_today, r.stats.blocked_today, r.stats.cached_today
+            );
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), r.port);
+            let ok = resolver::probe(addr, Duration::from_millis(800));
+            println!("Health    : {}", if ok { "answering" } else { "not answering from here" });
+        }
+        if let Some(when) = &r.failed {
+            println!("Problem   : {when}: {}", r.error.as_deref().unwrap_or("unknown"));
+        }
+        Ok(EXIT_OK)
+    }
+
+    fn stats(home: &Home, json: bool) -> Result<i32> {
+        let s = Stats::load(home);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&s)?);
+            return Ok(EXIT_OK);
+        }
+        if s.day.is_empty() {
+            println!("No statistics yet: the DNS guard has not run.");
+            return Ok(EXIT_OK);
+        }
+        println!("Day          : {}", s.day);
+        println!("Lookups      : {} today, {} in total", s.queries_today, s.queries_total);
+        println!("Blocked      : {} today, {} in total", s.blocked_today, s.blocked_total);
+        println!("From cache   : {} today (about {:.0} µs each)", s.cached_today, s.cached_us_avg);
+        println!("Failed       : {} today", s.failed_today);
+        if s.upstream_ms_avg > 0.0 {
+            println!(
+                "Upstream     : {} over {}, about {:.0} ms per new lookup",
+                s.upstream, s.transport, s.upstream_ms_avg
+            );
+        }
+        if !s.updated.is_empty() {
+            println!("Updated      : {}", s.updated);
+        }
+        if !s.top_today.is_empty() {
+            println!();
+            println!("Most blocked today:");
+            for t in s.top_today.iter().take(10) {
+                println!("  {:>6}  {}", t.count, t.domain);
+            }
+        }
+        Ok(EXIT_OK)
+    }
+
+    fn test(home: &Home, domain: &str, json: bool) -> Result<i32> {
+        let (name, d) = resolver::test_domain(home, domain)?;
+        let mode = home.load_config().map(|c| c.dns_guard.block_mode).unwrap_or_default();
+        if json {
+            let v = serde_json::json!({ "domain": name, "blocked": d.blocked, "kind": d.kind, "reason": d.reason });
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        } else if d.blocked {
+            println!("{name}: BLOCKED - {}", d.reason);
+            println!("Apps that look it up would get {}.", mode.label());
+        } else {
+            println!("{name}: allowed - {}", d.reason);
+        }
+        Ok(if d.blocked { EXIT_THREATS } else { EXIT_OK })
     }
 }

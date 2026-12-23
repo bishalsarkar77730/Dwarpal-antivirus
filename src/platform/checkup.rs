@@ -167,6 +167,7 @@ pub enum Step {
     Registry { hive: Hive, key: String, value: String, data: RegValue },
     GuestAccount { name: String, disabled: bool },
     Firewall { profile: FirewallProfile, on: bool },
+    WinSec { id: String, on: bool, values: Vec<crate::platform::winsec::Entry> },
 }
 
 impl Step {
@@ -179,6 +180,7 @@ impl Step {
             Step::Registry { hive, key, value, .. } => format!("{}\\{}\\{}", hive.short(), key, value).to_lowercase(),
             Step::GuestAccount { name, .. } => format!("account:{}", name.to_lowercase()),
             Step::Firewall { profile, .. } => format!("firewall:{}", profile.netsh()),
+            Step::WinSec { id, .. } => format!("winsec:{id}"),
         }
     }
 
@@ -186,7 +188,7 @@ impl Step {
         match self {
             Step::Registry { hive: Hive::LocalMachine, .. } => true,
             Step::Registry { key, .. } => key.to_lowercase().starts_with(r"software\policies"),
-            Step::GuestAccount { .. } | Step::Firewall { .. } => true,
+            Step::GuestAccount { .. } | Step::Firewall { .. } | Step::WinSec { .. } => true,
         }
     }
 
@@ -194,7 +196,7 @@ impl Step {
         match self {
             Step::Registry { data, .. } => data.to_string(),
             Step::GuestAccount { disabled, .. } => if *disabled { "off" } else { "on" }.to_string(),
-            Step::Firewall { on, .. } => if *on { "on" } else { "off" }.to_string(),
+            Step::Firewall { on, .. } | Step::WinSec { on, .. } => if *on { "on" } else { "off" }.to_string(),
         }
     }
 
@@ -217,6 +219,7 @@ impl Step {
                     profile.netsh()
                 )
             }
+            Step::WinSec { id, on, .. } => crate::platform::winsec::hooks::describe(id, *on),
         }
     }
 }
@@ -388,6 +391,25 @@ pub trait Source: Sync {
     fn last_update_install(&self) -> Option<DateTime<Utc>>;
     fn bitlocker(&self) -> Option<i64>;
     fn now(&self) -> DateTime<Utc>;
+    fn risky_apps(&self) -> Option<Vec<String>> {
+        None
+    }
+    fn dns_guard(&self) -> Option<bool> {
+        crate::dns::resolver::system_active()
+    }
+    fn readable(&self, _hive: Hive, _key: &str) -> bool {
+        true
+    }
+}
+
+#[cfg(windows)]
+pub fn read_registry(hive: Hive, key: &str, value: &str) -> Result<RegValue> {
+    sys::read_value(hive, key, value)
+}
+
+#[cfg(windows)]
+pub fn write_registry(hive: Hive, key: &str, value: &str, data: &RegValue) -> Result<()> {
+    sys::apply(&Step::reg(hive, key, value, data.clone()))
 }
 
 pub fn undo_path(home: &Home) -> PathBuf {

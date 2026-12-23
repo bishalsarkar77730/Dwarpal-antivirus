@@ -278,7 +278,7 @@ fn restores_and_alerts_even_without_a_suspect() {
 
     let mut mon = Monitor::new(&lab.home, &lab.cfg);
     mon.candidates = Some(HashSet::new());
-    let damaged = mon.damaged_decoys();
+    let damaged = mon.damaged_decoys(false);
     assert_eq!(damaged, vec![decoy_path.clone()]);
     mon.respond(Trigger::Decoy(damaged));
     assert!(lab.ransomware_alerts().is_empty(), "the alert waits until files are restored");
@@ -401,4 +401,27 @@ fn measures_the_cost_of_an_io_sample() {
     let per = start.elapsed() / rounds;
     eprintln!("io sample: {n} processes in {per:?}");
     assert!(per < Duration::from_millis(250));
+}
+
+#[test]
+fn unchanged_decoys_are_checked_by_metadata_between_full_passes() {
+    let mut lab = Lab::new("decoystamp");
+    lab.fill(2);
+    place(&lab.home, &lab.cfg).unwrap();
+    let decoys = TripwireState::load(&lab.home).decoys;
+    assert!(!decoys.is_empty());
+    for d in &decoys {
+        let f = fs::OpenOptions::new().write(true).open(&d.path).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+    }
+    let mut mon = Monitor::new(&lab.home, &lab.cfg);
+    assert!(mon.damaged_decoys(false).is_empty());
+    assert_eq!(mon.verified.len(), decoys.len());
+    assert!(mon.damaged_decoys(false).is_empty());
+    let target = decoys[0].path.clone();
+    decoy::unhide(&target);
+    fs::write(&target, vec![b'x'; decoys[0].size as usize]).unwrap();
+    assert_eq!(mon.damaged_decoys(false), vec![target.clone()]);
+    assert!(!mon.verified.contains_key(&target));
+    assert_eq!(mon.damaged_decoys(true), vec![target]);
 }

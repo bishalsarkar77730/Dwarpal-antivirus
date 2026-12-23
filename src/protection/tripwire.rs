@@ -38,6 +38,11 @@ const OLD_FILE: Duration = Duration::from_secs(30);
 const FINISH_DELAY: Duration = Duration::from_millis(800);
 const LEFTOVER_AGE: Duration = Duration::from_secs(600);
 const THREAT: &str = "Ransomware.Tripwire";
+const FULL_DECOY_CHECK: Duration = Duration::from_secs(6 * 3600);
+const IDLE_REARM: Duration = Duration::from_secs(600);
+const STAMP_SETTLE: Duration = Duration::from_secs(2);
+
+type DecoyStamp = (u64, Option<SystemTime>, Option<SystemTime>, u32);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -373,7 +378,7 @@ fn prune_backups(home: &Home, state: &TripwireState) {
 }
 
 fn purge_from_vault(home: &Home, decoys: &[PathBuf]) {
-    let path = home.manifest_path();
+    let path = crate::protection::snapshots::vaultdir::manifest_path(home);
     if decoys.is_empty() || !path.exists() {
         return;
     }
@@ -389,6 +394,22 @@ fn purge_from_vault(home: &Home, decoys: &[PathBuf]) {
 
 fn file_stamp(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn decoy_stamp(path: &Path) -> Option<DecoyStamp> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    let attrs = std::os::windows::fs::MetadataExt::file_attributes(&meta);
+    #[cfg(not(windows))]
+    let attrs = 0;
+    Some((meta.len(), meta.modified().ok(), meta.created().ok(), attrs))
+}
+
+fn settled(stamp: &DecoyStamp) -> bool {
+    stamp.1.is_some_and(|m| SystemTime::now().duration_since(m).is_ok_and(|age| age >= STAMP_SETTLE))
 }
 
 fn sample(path: &Path) -> Option<Vec<u8>> {
@@ -462,6 +483,8 @@ struct Monitor {
     response: Option<Response>,
     candidates: Option<HashSet<u32>>,
     responses: u32,
+    verified: HashMap<PathBuf, DecoyStamp>,
+    last_full_check: Option<Instant>,
 }
 
 impl Monitor {
@@ -483,7 +506,10 @@ impl Monitor {
             watch,
             decoys: HashMap::new(),
             state_stamp: None,
-            reload_stamps: (file_stamp(&home.config_path()), file_stamp(&home.manifest_path())),
+            reload_stamps: (
+                file_stamp(&home.config_path()),
+                file_stamp(&crate::protection::snapshots::vaultdir::manifest_path(home)),
+            ),
             pending: HashMap::new(),
             vanished: Recent::default(),
             incident: Recent::default(),
@@ -501,9 +527,19 @@ impl Monitor {
             response: None,
             candidates: None,
             responses: 0,
+            verified: HashMap::new(),
+            last_full_check: None,
         };
         mon.reload_state(true);
         mon
+    }
+
+    fn settings_changed(&self) -> bool {
+        let stamps = (
+            file_stamp(&self.home.config_path()),
+            file_stamp(&crate::protection::snapshots::vaultdir::manifest_path(&self.home)),
+        );
+        stamps != self.reload_stamps
     }
 
     fn reload_state(&mut self, force: bool) {
@@ -558,9 +594,10 @@ impl Monitor {
             }
             let now = Instant::now();
             if self.decoy_dirty || last_check.elapsed() >= DECOY_CHECK {
+                let force = self.decoy_dirty;
                 self.decoy_dirty = false;
                 last_check = now;
-                let damaged = self.damaged_decoys();
+                let damaged = self.damaged_decoys(force);
                 if !damaged.is_empty() {
                     self.respond(Trigger::Decoy(damaged));
                 }
@@ -583,8 +620,7 @@ impl Monitor {
             }
             if reload && last_reload.elapsed() >= RELOAD_CHECK {
                 last_reload = Instant::now();
-                let stamps = (file_stamp(&self.home.config_path()), file_stamp(&self.home.manifest_path()));
-                if stamps != self.reload_stamps {
+                if self.settings_changed() {
                     return Ok(Exit::Reload);
                 }
             }
@@ -633,17 +669,37 @@ impl Monitor {
         }
     }
 
-    fn damaged_decoys(&mut self) -> Vec<PathBuf> {
+    fn damaged_decoys(&mut self, force: bool) -> Vec<PathBuf> {
         let mut damaged = Vec::new();
+        let full = force || self.last_full_check.is_none_or(|t| t.elapsed() >= FULL_DECOY_CHECK);
+        if full {
+            self.last_full_check = Some(Instant::now());
+        }
         for d in self.decoys.values() {
+            let stamp = decoy_stamp(&d.path);
+            if !full && stamp.is_some() && self.verified.get(&d.path) == stamp.as_ref() {
+                continue;
+            }
             match check(d) {
-                DecoyHealth::Intact => {}
+                DecoyHealth::Intact => match stamp {
+                    Some(s) if settled(&s) => {
+                        self.verified.insert(d.path.clone(), s);
+                    }
+                    _ => {
+                        self.verified.remove(&d.path);
+                    }
+                },
                 DecoyHealth::Visible => {
                     decoy::hide(&d.path);
+                    self.verified.remove(&d.path);
                 }
-                _ => damaged.push(d.path.clone()),
+                _ => {
+                    self.verified.remove(&d.path);
+                    damaged.push(d.path.clone());
+                }
             }
         }
+        self.verified.retain(|p, _| self.decoys.contains_key(p));
         if damaged.is_empty() {
             return damaged;
         }
@@ -795,6 +851,7 @@ impl Monitor {
     }
 
     fn respond(&mut self, trigger: Trigger) {
+        let _boost = crate::platform::perf::Boost::urgent();
         if self.last_attempt.is_some_and(|t| t.elapsed() < RETRY_ATTRIBUTION) && !self.cooled() {
             self.restore_due = true;
             return;
@@ -847,11 +904,26 @@ impl Monitor {
         let replaced = self.replace_decoys();
         debug!("tripwire replaced {replaced} decoy(s)");
         self.report(&r.reason, &r.touched, &r.outcome, healed);
+        if self.cfg.restore {
+            self.offer_snapshot(&r.touched);
+        }
         self.burst.clear();
         self.incident.clear();
         self.restore_due = false;
         self.last_response = Some(Instant::now());
         self.responses += 1;
+    }
+
+    fn offer_snapshot(&self, touched: &[PathBuf]) {
+        let candidates: Vec<PathBuf> = touched
+            .iter()
+            .chain(self.renames.iter().map(|(from, _, _)| from))
+            .filter(|p| !self.decoys.contains_key(*p))
+            .cloned()
+            .collect();
+        let before = SystemTime::now().checked_sub(MEMORY * 2 + FINISH_DELAY).unwrap_or(SystemTime::UNIX_EPOCH);
+        let home = self.home.clone();
+        std::thread::spawn(move || crate::protection::snapshots::offer_after_incident(&home, &candidates, before));
     }
 
     fn is_junk(&self, path: &Path) -> bool {
@@ -908,7 +980,7 @@ impl Monitor {
         let cfg = self.home.load_config().unwrap_or_default();
         let vault = Vault::new(&self.home, &cfg);
         let Ok(m) = vault.load() else { return (0, 0, 0) };
-        let rep = vault.heal_all(&m);
+        let rep = vault.heal_all_full(&m);
         for (p, why) in &rep.restored {
             warn!("tripwire restored {} (was {why})", p.display());
         }
@@ -1074,7 +1146,11 @@ pub fn guard(home: Home) {
         }
         match place(&home, &cfg) {
             Ok(r) => {
-                info!("tripwire decoys: {} placed, {} kept, {} removed", r.placed, r.kept, r.removed);
+                if r.placed + r.removed > 0 {
+                    info!("tripwire decoys: {} placed, {} kept, {} removed", r.placed, r.kept, r.removed);
+                } else {
+                    debug!("tripwire decoys: {} kept", r.kept);
+                }
                 for s in &r.skipped {
                     debug!("tripwire skipped {}: {}", s.folder.display(), s.reason);
                 }
@@ -1083,8 +1159,14 @@ pub fn guard(home: Home) {
         }
         let mut mon = Monitor::new(&home, &cfg);
         if mon.watch.is_empty() && mon.decoys.is_empty() {
-            if !nap(&home, Duration::from_secs(60)) {
-                return;
+            let since = Instant::now();
+            loop {
+                if !nap(&home, Duration::from_secs(60)) {
+                    return;
+                }
+                if mon.settings_changed() || since.elapsed() >= IDLE_REARM {
+                    break;
+                }
             }
             continue;
         }

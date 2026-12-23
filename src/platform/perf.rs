@@ -1,4 +1,5 @@
 use crate::config::{Home, PerformanceConfig};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,11 +41,19 @@ fn heartbeat_fresh() -> bool {
     HEARTBEAT.get().is_some_and(|p| heartbeat_fresh_at(p, SystemTime::now()))
 }
 
+thread_local! {
+    static THREAD_BACKGROUND: Cell<u8> = const { Cell::new(0) };
+}
+
 #[cfg(windows)]
 pub fn enter_background_mode() {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, PROCESS_MODE_BACKGROUND_BEGIN};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, PROCESS_MODE_BACKGROUND_BEGIN,
+    };
     unsafe {
-        SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);
+        let me = GetCurrentProcess();
+        SetPriorityClass(me, PROCESS_MODE_BACKGROUND_BEGIN);
+        SetPriorityClass(me, BELOW_NORMAL_PRIORITY_CLASS);
     }
 }
 
@@ -54,6 +63,124 @@ pub fn enter_background_mode() {
         libc::nice(10);
     }
 }
+
+const THREAD_NORMAL: u8 = 0;
+const THREAD_MODE: u8 = 1;
+const THREAD_LOWERED: u8 = 2;
+const ERROR_PROCESS_MODE_ALREADY_BACKGROUND: u32 = 402;
+
+#[cfg(windows)]
+pub fn enter_thread_background() -> bool {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_PRIORITY_LOWEST,
+    };
+    if THREAD_BACKGROUND.with(Cell::get) != THREAD_NORMAL {
+        return true;
+    }
+    unsafe {
+        let me = GetCurrentThread();
+        if SetThreadPriority(me, THREAD_MODE_BACKGROUND_BEGIN) != 0 {
+            THREAD_BACKGROUND.with(|b| b.set(THREAD_MODE));
+            return true;
+        }
+        if GetLastError() == ERROR_PROCESS_MODE_ALREADY_BACKGROUND && SetThreadPriority(me, THREAD_PRIORITY_LOWEST) != 0
+        {
+            THREAD_BACKGROUND.with(|b| b.set(THREAD_LOWERED));
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+pub fn enter_thread_background() -> bool {
+    let _ = (THREAD_MODE, THREAD_LOWERED, ERROR_PROCESS_MODE_ALREADY_BACKGROUND);
+    false
+}
+
+pub fn thread_in_background() -> bool {
+    THREAD_BACKGROUND.with(Cell::get) != THREAD_NORMAL
+}
+
+#[derive(Debug)]
+pub struct Boost {
+    previous: i32,
+    state: u8,
+}
+
+impl Boost {
+    #[cfg(windows)]
+    pub fn urgent() -> Self {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_MODE_BACKGROUND_END, THREAD_PRIORITY_HIGHEST,
+        };
+        let state = THREAD_BACKGROUND.with(|b| b.replace(THREAD_NORMAL));
+        unsafe {
+            let me = GetCurrentThread();
+            if state == THREAD_MODE {
+                SetThreadPriority(me, THREAD_MODE_BACKGROUND_END);
+            }
+            let previous = GetThreadPriority(me);
+            SetThreadPriority(me, THREAD_PRIORITY_HIGHEST);
+            Boost { previous, state }
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn urgent() -> Self {
+        Boost { previous: 0, state: THREAD_NORMAL }
+    }
+}
+
+impl Drop for Boost {
+    #[cfg(windows)]
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        if self.previous != i32::MAX {
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), self.previous);
+            }
+        }
+        match self.state {
+            THREAD_MODE => {
+                enter_thread_background();
+            }
+            THREAD_LOWERED => THREAD_BACKGROUND.with(|b| b.set(THREAD_LOWERED)),
+            _ => {}
+        }
+    }
+
+    #[cfg(unix)]
+    fn drop(&mut self) {
+        let _ = (self.previous, self.state);
+    }
+}
+
+#[cfg(windows)]
+pub fn uptime() -> Duration {
+    Duration::from_millis(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() })
+}
+
+#[cfg(unix)]
+pub fn uptime() -> Duration {
+    fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|t| t.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()))
+        .map(Duration::from_secs_f64)
+        .unwrap_or(Duration::MAX)
+}
+
+#[cfg(windows)]
+pub fn trim_memory() {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+    unsafe {
+        HeapCompact(GetProcessHeap(), 0);
+    }
+}
+
+#[cfg(unix)]
+pub fn trim_memory() {}
 
 #[cfg(windows)]
 pub fn fullscreen_app_active() -> bool {
@@ -153,5 +280,32 @@ mod tests {
         assert!(!heartbeat_fresh_at(&path, SystemTime::now() - Duration::from_secs(60)));
         clear_heartbeat(&home);
         assert!(!path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn boost_raises_only_while_held_and_restores_background() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        std::thread::spawn(|| {
+            let current = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            assert!(enter_thread_background());
+            assert!(thread_in_background());
+            let before = current();
+            assert_ne!(before, THREAD_PRIORITY_HIGHEST);
+            {
+                let _boost = Boost::urgent();
+                assert_eq!(current(), THREAD_PRIORITY_HIGHEST);
+                assert!(!thread_in_background());
+            }
+            assert!(thread_in_background());
+            assert_eq!(current(), before);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn uptime_is_positive() {
+        assert!(uptime() > Duration::ZERO);
     }
 }

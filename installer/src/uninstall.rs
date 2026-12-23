@@ -6,15 +6,55 @@ use crate::plan::{
 use crate::{drives, sys};
 use anyhow::{anyhow, Result};
 use dwarpal::platform::service;
+use dwarpal::protection::snapshots::vaultdir;
 use dwarpal_ui::win::set_run_entry;
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
 const SHORT: Duration = Duration::from_secs(90);
 const LONG: Duration = Duration::from_secs(300);
+
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    let kind = fs::symlink_metadata(path)?.file_type();
+    if kind.is_symlink() {
+        fs::remove_dir(path).or_else(|_| fs::remove_file(path))
+    } else if kind.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+fn clear_vault(dir: &Path, parent: Option<&Path>, later: impl Fn(PathBuf)) -> Result<(), String> {
+    let mut busy = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if !vaultdir::is_vault_entry(&e.file_name().to_string_lossy()) {
+                continue;
+            }
+            let path = e.path();
+            if let Err(err) = remove_entry(&path) {
+                if path.is_dir() && !path.is_symlink() {
+                    later(path.clone());
+                }
+                busy.push(format!("{} ({err})", path.display()));
+            }
+        }
+    }
+    if fs::remove_dir(dir).is_ok() {
+        if let Some(parent) = parent {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+    if busy.is_empty() {
+        Ok(())
+    } else {
+        Err(busy.join("; "))
+    }
+}
 
 pub fn facts(layout: &Layout) -> Facts {
     let cfg = read_config(layout);
@@ -88,6 +128,17 @@ impl Uninstaller {
     }
 
     fn dns(&self) -> Outcome {
+        let guard = self.dwarpal(&["dns", "guard", "off"], LONG);
+        let outcome = self.dns_settings();
+        match guard {
+            Err(e) if matches!(outcome.state, crate::plan::State::Ok) => {
+                Outcome::warn(format!("{}; the DNS guard step reported: {e:#}", outcome.detail))
+            }
+            _ => outcome,
+        }
+    }
+
+    fn dns_settings(&self) -> Outcome {
         if self.facts.dns_managed && self.options.dns_reset {
             self.soft(&["dns", "reset"], LONG, "DNS is automatic again")
         } else {
@@ -165,6 +216,9 @@ impl Uninstaller {
                 }
             }
         }
+        if let Err(e) = self.remove_vault() {
+            busy.push(e);
+        }
         if !busy.is_empty() {
             return Outcome::fail(format!(
                 "some files were in use and will be removed in a moment: {}",
@@ -176,6 +230,15 @@ impl Uninstaller {
         } else {
             Outcome::ok("Settings, history and quarantine deleted")
         }
+    }
+
+    fn remove_vault(&self) -> Result<(), String> {
+        let Some(dir) = self.facts.vault_dir.as_deref() else { return Ok(()) };
+        if !dir.join(vaultdir::MARKER).is_file() {
+            return Ok(());
+        }
+        let parent = vaultdir::owned_parent(dir);
+        clear_vault(dir, parent.as_deref(), sys::remove_later)
     }
 
     fn files(&self) -> Outcome {
@@ -231,5 +294,75 @@ impl Uninstaller {
     pub fn run(&self, emit: &dyn Fn(Value)) -> Report {
         let steps = uninstall_steps(&self.options, &self.facts);
         run_plan(&steps, emit, |s| self.exec(s))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn scratch(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("dwarpal-setup-{name}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn vault_in(parent: &Path) -> PathBuf {
+        let dir = parent.join("vault");
+        fs::create_dir_all(dir.join("objects")).unwrap();
+        fs::create_dir_all(dir.join("self")).unwrap();
+        fs::write(dir.join("objects").join("a".repeat(64)), b"copy").unwrap();
+        fs::write(dir.join("self").join("dwarpal.bin"), b"bin").unwrap();
+        fs::write(dir.join("manifest.json"), b"{}").unwrap();
+        fs::write(dir.join("self.json"), b"{}").unwrap();
+        fs::write(dir.join(".manifest.json.dwarpal-tmp"), b"{").unwrap();
+        fs::write(dir.join(vaultdir::MARKER), b"Dwarpal vault folder\r\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_vault_with_user_files_keeps_them_and_its_folder() {
+        let base = scratch("vault-user");
+        let parent = base.join("Dwarpal");
+        let dir = vault_in(&parent);
+        fs::write(dir.join("holiday.jpg"), b"photo").unwrap();
+        fs::create_dir_all(dir.join("Taxes")).unwrap();
+        fs::write(dir.join("Taxes").join("2025.pdf"), b"pdf").unwrap();
+        let later = RefCell::new(Vec::new());
+        clear_vault(&dir, Some(&parent), |p| later.borrow_mut().push(p)).unwrap();
+        assert_eq!(fs::read(dir.join("holiday.jpg")).unwrap(), b"photo");
+        assert_eq!(fs::read(dir.join("Taxes").join("2025.pdf")).unwrap(), b"pdf");
+        for name in ["objects", "self", "manifest.json", "self.json", ".manifest.json.dwarpal-tmp", vaultdir::MARKER] {
+            assert!(!dir.join(name).exists(), "{name} is removed");
+        }
+        assert!(parent.is_dir());
+        assert!(later.borrow().is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_vault_with_only_its_own_files_goes_with_its_empty_parent() {
+        let base = scratch("vault-only");
+        let parent = base.join("Dwarpal");
+        let dir = vault_in(&parent);
+        clear_vault(&dir, Some(&parent), |_| {}).unwrap();
+        assert!(!dir.exists());
+        assert!(!parent.exists());
+        assert!(base.is_dir());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_parent_with_other_files_is_kept() {
+        let base = scratch("vault-parent");
+        let parent = base.join("Dwarpal");
+        let dir = vault_in(&parent);
+        fs::write(parent.join("notes.txt"), b"mine").unwrap();
+        clear_vault(&dir, Some(&parent), |_| {}).unwrap();
+        assert!(!dir.exists());
+        assert_eq!(fs::read(parent.join("notes.txt")).unwrap(), b"mine");
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Serialize, Deserialize)]
 struct SelfRecord {
@@ -106,6 +106,18 @@ impl EngineProc {
 }
 
 const INTEGRITY_INTERVAL: Duration = Duration::from_secs(30);
+const FULL_INTEGRITY_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+
+type ExeStamp = Option<(u64, Option<SystemTime>, Option<SystemTime>)>;
+
+fn exe_stamp(home: &Home) -> ExeStamp {
+    let meta = fs::metadata(home.installed_exe()).ok()?;
+    Some((meta.len(), meta.modified().ok(), meta.created().ok()))
+}
+
+fn still_verified(verified: Option<&(ExeStamp, Instant)>, now: &ExeStamp) -> bool {
+    verified.is_some_and(|(s, t)| now.is_some() && s == now && t.elapsed() < FULL_INTEGRITY_INTERVAL)
+}
 
 pub fn run(home: &Home, adopt: Option<u32>) -> Result<()> {
     let cfg = home.load_config().unwrap_or_default();
@@ -131,6 +143,8 @@ pub fn run(home: &Home, adopt: Option<u32>) -> Result<()> {
 
     let mut restarts: VecDeque<Instant> = VecDeque::new();
     let mut last_integrity = Instant::now();
+    let mut verified: Option<(ExeStamp, Instant)> = None;
+    let mut played = false;
 
     while !home.stop_flag().exists() {
         if !engine.alive() {
@@ -158,9 +172,21 @@ pub fn run(home: &Home, adopt: Option<u32>) -> Result<()> {
             };
         }
 
-        if last_integrity.elapsed() >= INTEGRITY_INTERVAL && !games.active() {
-            if let Err(e) = ensure_binary(home) {
-                error!("self-integrity check failed: {e:#}");
+        if last_integrity.elapsed() >= INTEGRITY_INTERVAL && games.active() {
+            played = true;
+        } else if last_integrity.elapsed() >= INTEGRITY_INTERVAL {
+            let stamp = exe_stamp(home);
+            if std::mem::take(&mut played) {
+                verified = None;
+            }
+            if !still_verified(verified.as_ref(), &stamp) {
+                match ensure_binary(home) {
+                    Ok(_) => verified = Some((exe_stamp(home), Instant::now())),
+                    Err(e) => {
+                        error!("self-integrity check failed: {e:#}");
+                        verified = None;
+                    }
+                }
             }
             last_integrity = Instant::now();
         }
@@ -194,5 +220,25 @@ fn sleep_unless_stopped(home: &Home, total: Duration) {
     let end = Instant::now() + total;
     while Instant::now() < end && !home.stop_flag().exists() {
         thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integrity_is_rehashed_only_when_the_binary_changes_or_the_proof_is_old() {
+        let t = SystemTime::now();
+        let a: ExeStamp = Some((100, Some(t), Some(t)));
+        let b: ExeStamp = Some((101, Some(t), Some(t)));
+        let now = Instant::now();
+        assert!(!still_verified(None, &a));
+        assert!(still_verified(Some(&(a, now)), &a));
+        assert!(!still_verified(Some(&(a, now)), &b));
+        assert!(!still_verified(Some(&(None, now)), &None));
+        if let Some(old) = now.checked_sub(FULL_INTEGRITY_INTERVAL + Duration::from_secs(1)) {
+            assert!(!still_verified(Some(&(a, old)), &a));
+        }
     }
 }

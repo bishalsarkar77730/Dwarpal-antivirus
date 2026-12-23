@@ -122,6 +122,10 @@ impl Source for Live {
         key_exists(hive, key)
     }
 
+    fn readable(&self, hive: Hive, key: &str) -> bool {
+        key_readable(hive, key)
+    }
+
     fn guest(&self) -> Option<Guest> {
         find_guest().map(|(name, flags)| Guest { name, disabled: flags & UF_ACCOUNTDISABLE != 0 })
     }
@@ -163,6 +167,10 @@ impl Source for Live {
 
     fn now(&self) -> DateTime<Utc> {
         Utc::now()
+    }
+
+    fn risky_apps(&self) -> Option<Vec<String>> {
+        Some(crate::platform::apps::risky_names())
     }
 }
 
@@ -318,6 +326,16 @@ pub fn key_exists(hive: Hive, key: &str) -> bool {
     rc != ERROR_FILE_NOT_FOUND && rc != ERROR_PATH_NOT_FOUND
 }
 
+pub fn key_readable(hive: Hive, key: &str) -> bool {
+    let k = wide(key);
+    let mut handle: HKEY = ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(root(hive), k.as_ptr(), 0, KEY_READ, &mut handle) };
+    if rc == ERROR_SUCCESS {
+        unsafe { RegCloseKey(handle) };
+    }
+    rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND
+}
+
 fn write_value(hive: Hive, key: &str, value: &str, data: &RegValue) -> Result<()> {
     let (k, v) = (wide(key), wide(value));
     let Some((kind, bytes)) = encode(data) else {
@@ -433,6 +451,7 @@ pub fn capture(step: &Step) -> Result<Step> {
             Step::GuestAccount { name: name.clone(), disabled: flags & UF_ACCOUNTDISABLE != 0 }
         }
         Step::Firewall { profile, .. } => Step::Firewall { profile: *profile, on: firewall_on(*profile)? },
+        Step::WinSec { id, values, .. } => crate::platform::winsec::hooks::capture(id, values)?,
     })
 }
 
@@ -441,6 +460,7 @@ pub fn apply(step: &Step) -> Result<()> {
         Step::Registry { hive, key, value, data } => write_value(*hive, key, value, data),
         Step::GuestAccount { name, disabled } => set_account_disabled(name, *disabled),
         Step::Firewall { profile, on } => set_firewall(*profile, *on),
+        Step::WinSec { id, values, .. } => crate::platform::winsec::hooks::set(id, values),
     }
 }
 

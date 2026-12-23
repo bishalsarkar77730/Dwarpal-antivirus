@@ -21,7 +21,7 @@ use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,6 +39,9 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("tripwire.enabled", "/tripwire/enabled"),
     ("stealer.enabled", "/stealer/enabled"),
     ("stealer.kill", "/stealer/kill"),
+    ("behavior.enabled", "/behavior/enabled"),
+    ("behavior.launch_guard", "/behavior/launch_guard"),
+    ("runguard.enabled", "/runguard/enabled"),
     ("persistence.enabled", "/persistence/enabled"),
     ("usb.enabled", "/usb/enabled"),
     ("usb.scan_on_insert", "/usb/scan_on_insert"),
@@ -47,15 +50,20 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("privacy.alert_on", "/privacy/alert_on"),
     ("clipboard.enabled", "/clipboard/enabled"),
     ("clipboard.kill", "/clipboard/kill"),
+    ("remote.enabled", "/remote/enabled"),
+    ("remote.alert_on_session", "/remote/alert_on_session"),
+    ("remote.banking_alert", "/remote/banking_alert"),
     ("extensions.enabled", "/extensions/enabled"),
     ("pup.enabled", "/pup/enabled"),
     ("idle_scan.enabled", "/idle_scan/enabled"),
     ("idle_scan.require_ac_power", "/idle_scan/require_ac_power"),
+    ("snapshots.enabled", "/snapshots/enabled"),
     ("secrets.enabled", "/secrets/enabled"),
     ("secrets.block_commits", "/secrets/block_commits"),
     ("typosquat.enabled", "/typosquat/enabled"),
     ("detection.hashes", "/detection/hashes"),
     ("detection.yara", "/detection/yara"),
+    ("links.check_clipboard", "/links/check_clipboard"),
 ];
 
 const ENGINE_SETTINGS: &[&str] = &["auto_quarantine", "defender_check", "game_mode", "background_priority"];
@@ -146,6 +154,7 @@ pub fn handle(shared: &Arc<Shared>, cmd: &str, args: &Value) -> Result<Value> {
             let on = args["on"].as_bool().unwrap_or(false);
             let verb = if on { "install" } else { "uninstall" };
             let out = run_cli(shared, &["dev", "hooks", verb, "--global"])?;
+            slow_status_changed();
             if let Ok(mut st) = shared.state.lock() {
                 st.global_hooks = Some(on);
             }
@@ -174,6 +183,8 @@ pub fn handle(shared: &Arc<Shared>, cmd: &str, args: &Value) -> Result<Value> {
         "db.pick" => Ok(db_pick(home)),
         "db.setLocation" => db_set_location(shared, Path::new(str_arg(args, "path")?)),
         "db.confirm" => db_confirm(shared, args["path"].as_str().map(PathBuf::from)),
+        c if c.starts_with("remote.") => super::remote::handle(shared, c, args),
+        c if c.starts_with("links.") => super::links::handle(shared, c, args),
         _ => features::handle(shared, cmd, args),
     }
 }
@@ -207,6 +218,62 @@ pub fn settings_of(cfg: &Config) -> Value {
     Value::Object(map)
 }
 
+static SLOW_GENERATION: AtomicUsize = AtomicUsize::new(0);
+static SLOW_REFRESH: AtomicBool = AtomicBool::new(false);
+
+pub fn slow_status_changed() {
+    SLOW_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+fn store_slow_status(shared: &Shared) {
+    let generation = SLOW_GENERATION.load(Ordering::Acquire);
+    let (on, hooks) = thread::scope(|scope| {
+        let hooks = scope.spawn(git::global_hooks_installed);
+        (autostart_on(), hooks.join().unwrap_or(false))
+    });
+    if SLOW_GENERATION.load(Ordering::Acquire) != generation {
+        return;
+    }
+    if let Ok(mut st) = shared.state.lock() {
+        st.autostart = Some(on);
+        st.global_hooks = Some(hooks);
+    }
+}
+
+struct RefreshDone;
+
+impl Drop for RefreshDone {
+    fn drop(&mut self) {
+        SLOW_REFRESH.store(false, Ordering::Release);
+    }
+}
+
+fn refresh_slow_status(shared: &Arc<Shared>) {
+    if SLOW_REFRESH.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let shared = Arc::clone(shared);
+    let spawned = thread::Builder::new().spawn(move || {
+        let _done = RefreshDone;
+        background_thread();
+        store_slow_status(&shared);
+    });
+    if spawned.is_err() {
+        SLOW_REFRESH.store(false, Ordering::Release);
+    }
+}
+
+pub fn warm_status(shared: &Arc<Shared>, delay: Duration) {
+    let shared = Arc::clone(shared);
+    thread::spawn(move || {
+        if !delay.is_zero() {
+            background_thread();
+            thread::sleep(delay);
+        }
+        store_slow_status(&shared);
+    });
+}
+
 pub fn service_info() -> Value {
     match service::query() {
         Some(s) => json!({
@@ -222,18 +289,18 @@ pub fn service_info() -> Value {
     }
 }
 
-pub fn status(shared: &Shared, full: bool) -> Value {
+pub fn status(shared: &Arc<Shared>, full: bool) -> Value {
     let home = &shared.home;
     let cfg = home.load_config().unwrap_or_default();
     let running = service::protection_running(home);
     let svc = service_info();
     let fw = FirewallState::load(home);
     if full {
-        let on = autostart_on();
-        let hooks = git::global_hooks_installed();
-        if let Ok(mut st) = shared.state.lock() {
-            st.autostart = Some(on);
-            st.global_hooks = Some(hooks);
+        let cached = shared.state.lock().map(|s| s.autostart.is_some() && s.global_hooks.is_some()).unwrap_or(false);
+        if cached {
+            refresh_slow_status(shared);
+        } else {
+            store_slow_status(shared);
         }
     }
     let (unseen, threats, healed, gaming, autostart, global_hooks) = shared
@@ -279,6 +346,7 @@ pub fn status(shared: &Shared, full: bool) -> Value {
             "repairs": web_state.repairs,
         },
     });
+    v["remote"] = dwarpal::protection::remote::summary(home);
     if full {
         let (roots, files) = Vault::new(home, &cfg).load().map(|m| (m.roots, m.files.len())).unwrap_or_default();
         v["protected"] = json!({ "roots": roots, "files": files });
@@ -507,6 +575,7 @@ fn set_autostart(shared: &Shared, on: bool) -> Result<Value> {
         }
         set_run_entry(RUN_ENTRY, None)?;
     }
+    slow_status_changed();
     if let Ok(mut st) = shared.state.lock() {
         st.autostart = Some(on);
     }

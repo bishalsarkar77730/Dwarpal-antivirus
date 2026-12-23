@@ -1,0 +1,17 @@
+Name                                                         Id                              Version           Available       Source
+-------------------------------------------------------------------------------------------------------------------------------------
+AnyDesk                                                      AnyDesk.AnyDesk                 ad 9.7.15         9.8.6           winget
+Microsoft .NET Framework 4.8.1 Targeting Pack                Microsoft.WindowsSDK.10.0.28000 < 10.0.28000.1721 10.0.28000.3231 winget
+Microsoft Visual C++ 2013 Redistributable (x64) - 12.0.40649 Microsoft.VCRedist.2013.x64     12.0.40649.5      12.0.40664.0    winget
+Google Chrome                                                Google.Chrome                   128.0.6613.120    131.0.6778.86   winget
+7-Zip 24.08 (x64)                                            7zip.7zip                       24.08             24.09           winget
+PostgreSQL 18                                                PostgreSQL.PostgreSQL.18        18.3-2            18.7-4          winget
+WinRAR 7.20 (64-bit)                                         RARLab.WinRAR                   7.20.0            7.30.0          winget
+7 upgrades available.
+
+The following packages have an upgrade available, but require explicit targeting for upgrade:
+Name           Id                   Version Available  Source
+-------------------------------------------------------------
+Android Studio Google.AndroidStudio 2026.1  2026.2.3.7 winget
+
+2 packages have version numbers that cannot be determined. Use --include-unknown to see all results.

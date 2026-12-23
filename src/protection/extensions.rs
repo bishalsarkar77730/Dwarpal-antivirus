@@ -5,14 +5,16 @@ pub mod risk;
 use crate::alerts;
 use crate::config::{Config, Home};
 use crate::detection::Scanner;
+use crate::protection::idlescan::{self, Blocker, IdleScanConfig, Inputs, Probe};
 use crate::protection::Quarantine;
 use crate::util::{read_json, write_json_atomic};
 use anyhow::{bail, Context, Result};
-use log::{info, warn};
+use log::{debug, info, warn};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
@@ -23,6 +25,13 @@ pub use lists::KnownBad;
 pub const ALERT_KIND: &str = "extension";
 const STATE_FILE: &str = "extensions-state.json";
 const CACHE_FILE: &str = "extensions-cache.json";
+const START_DELAY: Duration = Duration::from_secs(600);
+const DUE_CHECK: Duration = Duration::from_secs(1800);
+const WAIT_CHECK: Duration = Duration::from_secs(60);
+const PAUSE_POLL: Duration = Duration::from_secs(5);
+const IDLE_MINUTES: u64 = 5;
+const MIN_CPU_PERCENT: u32 = 25;
+const OVERDUE_GRACE_SECS: u64 = 24 * 3600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -289,38 +298,74 @@ pub fn list_info(kb: &KnownBad) -> ListInfo {
     }
 }
 
+fn sort_findings(findings: &mut [ExtFinding]) {
+    findings.sort_by(|a, b| b.level.cmp(&a.level).then(b.score.cmp(&a.score)).then(a.name.cmp(&b.name)));
+}
+
 pub fn assess_all(exts: &[Extension], kb: &KnownBad, engine: &risk::Engine, cfg: &ExtensionsConfig) -> Vec<ExtFinding> {
     let mut findings: Vec<ExtFinding> = exts.par_iter().filter_map(|e| engine.assess(e, kb, cfg)).collect();
-    findings.sort_by(|a, b| b.level.cmp(&a.level).then(b.score.cmp(&a.score)).then(a.name.cmp(&b.name)));
+    sort_findings(&mut findings);
     findings
 }
 
+pub fn assess_gated(
+    exts: &[Extension],
+    kb: &KnownBad,
+    engine: &risk::Engine,
+    cfg: &ExtensionsConfig,
+    gate: &mut dyn FnMut() -> ControlFlow<()>,
+) -> Option<Vec<ExtFinding>> {
+    let mut findings = Vec::new();
+    for e in exts {
+        if gate().is_break() {
+            return None;
+        }
+        findings.extend(engine.assess(e, kb, cfg));
+    }
+    sort_findings(&mut findings);
+    Some(findings)
+}
+
 pub fn scan_at(home: &Home, cfg: &Config, loc: &Locations, opts: ScanOptions) -> ScanReport {
+    scan_with(home, cfg, loc, opts, None).unwrap_or_default()
+}
+
+pub fn scan_with(
+    home: &Home,
+    cfg: &Config,
+    loc: &Locations,
+    opts: ScanOptions,
+    gate: Option<&mut dyn FnMut() -> ControlFlow<()>>,
+) -> Option<ScanReport> {
     let start = Instant::now();
     let mut notes = Vec::new();
     let kb = load_lists(home, cfg, opts, &mut notes);
     let exts = enumerate::all(loc);
-    let scanner = match Scanner::new(home, cfg) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            notes.push(format!("malware signatures unavailable ({e:#}); only extension rules were used"));
-            None
-        }
-    };
+    let (h, c) = (home.clone(), cfg.clone());
     let cache_path = home.secure_path(CACHE_FILE);
     let cache: risk::CodeCache = read_json(&cache_path).unwrap_or_default();
-    let engine = risk::Engine::new(scanner, cfg.extensions.scan_code).with_cache(cache);
-    let findings = assess_all(&exts, &kb, &engine, &cfg.extensions);
-    if let Err(e) = write_json_atomic(&cache_path, &engine.cache()) {
+    let engine = risk::Engine::new(None, cfg.extensions.scan_code)
+        .with_cache(cache)
+        .with_scanner_loader(move || Scanner::new(&h, &c).map_err(|e| format!("{e:#}")));
+    let findings = match gate {
+        Some(gate) => assess_gated(&exts, &kb, &engine, &cfg.extensions, gate),
+        None => Some(assess_all(&exts, &kb, &engine, &cfg.extensions)),
+    };
+    let cache = if findings.is_some() { engine.cache() } else { engine.merged_cache() };
+    if let Err(e) = write_json_atomic(&cache_path, &cache) {
         warn!("could not save the extension scan cache: {e:#}");
     }
-    ScanReport {
+    if let Some(e) = engine.scanner_error() {
+        notes.push(format!("malware signatures unavailable ({e}); only extension rules were used"));
+    }
+    let findings = findings?;
+    Some(ScanReport {
         extensions: exts.len(),
         findings,
         lists: list_info(&kb),
         notes,
         millis: start.elapsed().as_millis() as u64,
-    }
+    })
 }
 
 pub fn scan(home: &Home, cfg: &Config, opts: ScanOptions) -> ScanReport {
@@ -517,9 +562,76 @@ fn locations_for(cfg: &Config) -> Locations {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    Starting,
+    NotDue,
+    Blocked(Blocker),
+}
+
+pub fn start_decision(
+    since_start: Duration,
+    uptime: Duration,
+    age_secs: u64,
+    interval_secs: u64,
+    max_cpu: u32,
+    inputs: &Inputs,
+) -> Result<(), Hold> {
+    if since_start < START_DELAY || uptime < START_DELAY {
+        return Err(Hold::Starting);
+    }
+    if age_secs < interval_secs {
+        return Err(Hold::NotDue);
+    }
+    let light = IdleScanConfig {
+        idle_minutes: IDLE_MINUTES,
+        require_ac_power: false,
+        max_cpu_percent: max_cpu,
+        ..IdleScanConfig::default()
+    };
+    match idlescan::decide(&light, inputs, false) {
+        Ok(()) => Ok(()),
+        Err(Blocker::UserActive(_)) if age_secs >= interval_secs.saturating_add(OVERDUE_GRACE_SECS) => {
+            match inputs.cpu_busy {
+                Some(p) if p <= max_cpu => Ok(()),
+                Some(p) => Err(Hold::Blocked(Blocker::CpuBusy(p))),
+                None => Err(Hold::Blocked(Blocker::CpuUnknown)),
+            }
+        }
+        Err(b) => Err(Hold::Blocked(b)),
+    }
+}
+
+fn pause_while_gaming(home: &Home, probe: &mut Probe) -> ControlFlow<()> {
+    let mut paused = false;
+    loop {
+        if crate::platform::service::stop_requested(home) {
+            return ControlFlow::Break(());
+        }
+        if !probe.gaming() {
+            if paused {
+                info!("game closed - resuming the extension scan");
+            }
+            return ControlFlow::Continue(());
+        }
+        if !paused {
+            info!("game detected - pausing the extension scan");
+            paused = true;
+        }
+        std::thread::sleep(PAUSE_POLL);
+    }
+}
+
 pub fn guard(home: Home) {
-    let mut games = None;
-    let mut next_check = Instant::now() + Duration::from_secs(120);
+    if let Ok(cfg) = home.load_config() {
+        if cfg.performance.background_priority {
+            crate::platform::perf::enter_thread_background();
+        }
+    }
+    let started = Instant::now();
+    let mut probe: Option<Probe> = None;
+    let mut next_check = started + START_DELAY;
+    let mut last_hold: Option<Hold> = None;
     loop {
         if crate::platform::service::stop_requested(&home) {
             return;
@@ -528,24 +640,52 @@ pub fn guard(home: Home) {
         if Instant::now() < next_check {
             continue;
         }
-        next_check = Instant::now() + Duration::from_secs(1800);
+        next_check = Instant::now() + DUE_CHECK;
         let Ok(cfg) = home.load_config() else { continue };
         if !cfg.extensions.enabled {
             continue;
         }
         let state = ScanState::load(&home);
-        if unix_now().saturating_sub(state.last_scan_unix) < cfg.extensions.scan_interval_hours.max(1) * 3600 {
+        let interval = cfg.extensions.scan_interval_hours.max(1) * 3600;
+        let age = unix_now().saturating_sub(state.last_scan_unix);
+        if age < interval {
             continue;
         }
-        let detector = games.get_or_insert_with(|| crate::platform::perf::GameDetector::new(&cfg.performance));
-        if detector.active() {
-            continue;
+        let probe = probe.get_or_insert_with(|| Probe::new(&home, &cfg.performance));
+        let inputs = probe.inputs();
+        let max_cpu = cfg.idle_scan.max_cpu_percent.max(MIN_CPU_PERCENT);
+        match start_decision(started.elapsed(), crate::platform::perf::uptime(), age, interval, max_cpu, &inputs) {
+            Ok(()) => last_hold = None,
+            Err(hold) => {
+                if last_hold != Some(hold) {
+                    debug!("extension scan is due but waits: {hold:?}");
+                    last_hold = Some(hold);
+                }
+                next_check = Instant::now() + WAIT_CHECK;
+                continue;
+            }
         }
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build();
         let loc = locations_for(&cfg);
+        let mut gate = || pause_while_gaming(&home, probe);
+        let background = cfg.performance.background_priority;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .thread_name(|_| "extension-scan".into())
+            .start_handler(move |_| {
+                if background {
+                    crate::platform::perf::enter_thread_background();
+                }
+            })
+            .build();
         let report = match pool {
-            Ok(p) => p.install(|| scan_at(&home, &cfg, &loc, ScanOptions::default())),
-            Err(_) => scan_at(&home, &cfg, &loc, ScanOptions::default()),
+            Ok(p) => p.install(|| scan_with(&home, &cfg, &loc, ScanOptions::default(), Some(&mut gate))),
+            Err(_) => scan_with(&home, &cfg, &loc, ScanOptions::default(), Some(&mut gate)),
+        };
+        crate::platform::perf::trim_memory();
+        let Some(report) = report else {
+            info!("extension scan stopped before it finished; it continues from its cache next time");
+            next_check = Instant::now() + WAIT_CHECK;
+            continue;
         };
         let raised = record(&home, &cfg.extensions, &report);
         info!(

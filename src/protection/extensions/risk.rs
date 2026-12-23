@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use walkdir::WalkDir;
 
 const FULL_READ_BYTES: u64 = 384 * 1024;
@@ -41,8 +41,13 @@ const PERMISSIONS: &[(&str, u32, u32, &str)] = &[
     ("downloads", 0, 10, "can download files to your PC"),
 ];
 
+type ScannerLoader = Box<dyn Fn() -> Result<Scanner, String> + Send + Sync>;
+
 pub struct Engine {
     scanner: Option<Scanner>,
+    loader: Option<ScannerLoader>,
+    lazy: OnceLock<Option<Scanner>>,
+    load_error: Mutex<Option<String>>,
     rules: Option<CodeRules>,
     extra: Vec<Extra>,
     old: CodeCache,
@@ -122,6 +127,9 @@ impl Engine {
         ];
         Self {
             scanner,
+            loader: None,
+            lazy: OnceLock::new(),
+            load_error: Mutex::new(None),
             rules: if code { CodeRules::new().ok() } else { None },
             extra,
             old: CodeCache::default(),
@@ -134,8 +142,47 @@ impl Engine {
         self
     }
 
+    pub fn with_scanner_loader(mut self, load: impl Fn() -> Result<Scanner, String> + Send + Sync + 'static) -> Self {
+        self.loader = Some(Box::new(load));
+        self
+    }
+
+    fn scanner(&self) -> Option<&Scanner> {
+        if let Some(s) = &self.scanner {
+            return Some(s);
+        }
+        let load = self.loader.as_ref()?;
+        self.lazy
+            .get_or_init(|| match load() {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    if let Ok(mut slot) = self.load_error.lock() {
+                        *slot = Some(e);
+                    }
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    pub fn scanner_loaded(&self) -> bool {
+        self.scanner.is_some() || self.lazy.get().is_some_and(Option::is_some)
+    }
+
+    pub fn scanner_error(&self) -> Option<String> {
+        self.load_error.lock().ok().and_then(|e| e.clone())
+    }
+
     pub fn cache(&self) -> CodeCache {
         CodeCache { entries: self.fresh.lock().map(|m| m.clone()).unwrap_or_default() }
+    }
+
+    pub fn merged_cache(&self) -> CodeCache {
+        let mut entries = self.old.entries.clone();
+        if let Ok(m) = self.fresh.lock() {
+            entries.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        CodeCache { entries }
     }
 
     fn deep(&self, ext: &Extension, scan_code: bool) -> Cached {
@@ -232,7 +279,7 @@ impl Engine {
     }
 
     fn code(&self, ext: &Extension) -> CodeResult {
-        if self.rules.is_none() && self.scanner.is_none() {
+        if self.rules.is_none() && self.scanner.is_none() && self.loader.is_none() {
             return CodeResult::default();
         }
         let blobs: Vec<(String, Vec<u8>)> = match ext.family {
@@ -267,7 +314,7 @@ impl Engine {
 
     fn scan_blob(&self, family: Family, rel: &str, data: &[u8]) -> FileHits {
         let mut out = FileHits { file: rel.to_string(), hits: vec![], malware: None };
-        if let Some(scanner) = &self.scanner {
+        if let Some(scanner) = self.scanner() {
             match scanner.scan_bytes(Path::new(rel), data) {
                 Verdict::Malicious { threat } => out.malware = Some(threat),
                 Verdict::Suspicious { score, reasons } => {

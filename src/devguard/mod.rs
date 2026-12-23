@@ -162,8 +162,8 @@ impl DevGuard {
             }
             Verdict::Clean => {}
         }
-        if rules::is_code(file_name) {
-            for hit in self.rules.analyze(file_name, data) {
+        if rules::is_code(file_name) || rules::auto_run_kind(subject).is_some() {
+            for hit in self.rules.analyze_at(subject, file_name, data) {
                 score += hit.score;
                 reasons.push(hit.to_string());
             }

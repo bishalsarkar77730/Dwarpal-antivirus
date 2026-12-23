@@ -7,6 +7,7 @@ use crate::platform::perf::{self, GameDetector};
 use crate::platform::service;
 use crate::platform::{browsers, process_alive, spawn_background, stop_processes_running};
 use crate::protection::quarantine::Quarantine;
+use crate::protection::snapshots::vaultdir;
 use crate::protection::vault::{Heal, Manifest, Vault};
 use crate::util::{normalize, read_pid, sha256_file};
 use crate::web;
@@ -21,10 +22,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+mod queue;
+
+use queue::{Backlog, ScanQueue, Urgency};
 
 const SETTLE: Duration = Duration::from_millis(600);
 const TICK: Duration = Duration::from_millis(500);
+const GAMING_GAP: Duration = Duration::from_millis(50);
+const BUSY_GAP: Duration = Duration::from_millis(10);
+const BATCH: usize = 64;
+const NOW_CAP: usize = 50_000;
+const LATER_CAP: usize = 20_000;
+const DEFER_CAP: usize = 500;
+const REPORTED_CAP: usize = 2048;
+const TRIM_AFTER: usize = 20;
+const TRIM_EVERY: Duration = Duration::from_secs(60);
+const DEFENDER_PAUSE_POLL: Duration = Duration::from_secs(1);
+const FULL_HEAL_EVERY: Duration = Duration::from_secs(6 * 3600);
 const MAX_ARCHIVE: u64 = 300 * 1024 * 1024;
 const DEFENDER_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFENDER_REPEAT: Duration = Duration::from_secs(600);
@@ -75,6 +91,9 @@ fn guard_list() -> Vec<(&'static str, GuardFn)> {
         list.push(("firewall", crate::firewall::sentinel));
         list.push(("dns", crate::dns::guard));
         list.push(("web", web::guard));
+        list.push(("dns-guard", crate::dns::resolver::guard));
+        list.push(("offline-scan", crate::detection::offline::guard));
+        list.push(("winsec", crate::platform::winsec::guard));
     }
     {
         list.push(("feeds", crate::detection::feeds::guard));
@@ -84,6 +103,9 @@ fn guard_list() -> Vec<(&'static str, GuardFn)> {
         list.push(("stealer", crate::protection::stealer::guard));
         list.push(("idle-scan", crate::protection::idlescan::guard));
         list.push(("extensions", crate::protection::extensions::guard));
+        list.push(("snapshots", crate::protection::snapshots::guard));
+        list.push(("behavior", crate::protection::behavior::guard));
+        list.push(("apps", crate::platform::apps::guard));
     }
     list
 }
@@ -99,10 +121,14 @@ struct Engine {
     dev: DevGuard,
     dev_projects: Vec<PathBuf>,
     gaming: Cell<bool>,
-    deferred_audits: RefCell<HashSet<PathBuf>>,
+    last_full_heal: Cell<Option<Instant>>,
+    deferred_audits: RefCell<Backlog>,
+    deep_archives: RefCell<Backlog>,
+    defender_waiting: RefCell<Backlog>,
     reported: RefCell<HashMap<String, (Severity, u32)>>,
     blocked_sites: HashSet<String>,
     defender: Option<Sender<PathBuf>>,
+    defender_paused: Arc<AtomicBool>,
 }
 
 fn start_defender(engine: &mut Engine) -> Option<Receiver<(PathBuf, String)>> {
@@ -113,9 +139,17 @@ fn start_defender(engine: &mut Engine) -> Option<Receiver<(PathBuf, String)>> {
     info!("Defender second opinion via {}", exe.display());
     let (job_tx, job_rx) = channel::<PathBuf>();
     let (out_tx, out_rx) = channel();
-    thread::spawn(move || {
+    let paused = engine.defender_paused.clone();
+    let background = perf::thread_in_background();
+    let spawned = thread::Builder::new().name("defender".into()).spawn(move || {
+        if background {
+            perf::enter_thread_background();
+        }
         let mut seen: HashMap<PathBuf, (u64, Instant)> = HashMap::new();
         for path in job_rx {
+            while paused.load(Ordering::SeqCst) {
+                thread::sleep(DEFENDER_PAUSE_POLL);
+            }
             let Ok(meta) = fs::metadata(&path) else { continue };
             let size = meta.len();
             if seen.get(&path).is_some_and(|(s, t)| *s == size && t.elapsed() < DEFENDER_REPEAT) {
@@ -134,6 +168,10 @@ fn start_defender(engine: &mut Engine) -> Option<Receiver<(PathBuf, String)>> {
             }
         }
     });
+    if let Err(e) = spawned {
+        warn!("could not start the Defender second opinion: {e}");
+        return None;
+    }
     engine.defender = Some(job_tx);
     Some(out_rx)
 }
@@ -161,6 +199,36 @@ fn load_blocked(home: &Home, cfg: &Config) -> HashSet<String> {
 
 fn dev_projects_of(cfg: &Config) -> Vec<PathBuf> {
     cfg.dev.projects.iter().map(|p| normalize(p)).collect()
+}
+
+type FileStamp = Option<(u64, SystemTime)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+fn recent(t: SystemTime) -> bool {
+    SystemTime::now().duration_since(t).map_or(true, |age| age < Duration::from_secs(2))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamps {
+    settings: String,
+    manifest: FileStamp,
+    blocklist: FileStamp,
+    feeds: FileStamp,
+}
+
+impl Stamps {
+    fn of(home: &Home, cfg: &Config) -> Self {
+        Stamps {
+            settings: serde_json::to_string(cfg).unwrap_or_default(),
+            manifest: file_stamp(&vaultdir::manifest_of(&vaultdir::root(home, cfg))),
+            blocklist: file_stamp(&web::blocklist_path(home)),
+            feeds: file_stamp(&crate::detection::feeds::manifest_path(home)),
+        }
+    }
 }
 
 pub fn run(home: &Home, supervised: bool) -> Result<()> {
@@ -233,6 +301,9 @@ fn run_mode(home: &Home, mode: Mode<'_>) -> Result<()> {
     let cfg = home.load_config()?;
     if cfg.performance.background_priority {
         perf::enter_background_mode();
+        if !perf::enter_thread_background() {
+            debug!("the scan thread could not enter background mode");
+        }
     }
     let my_pid = std::process::id();
     if let Mode::Standalone { .. } = mode {
@@ -256,10 +327,14 @@ fn run_mode(home: &Home, mode: Mode<'_>) -> Result<()> {
         dev,
         dev_projects: dev_projects_of(&cfg),
         gaming: Cell::new(false),
-        deferred_audits: RefCell::new(HashSet::new()),
+        last_full_heal: Cell::new(None),
+        deferred_audits: RefCell::new(Backlog::new(DEFER_CAP)),
+        deep_archives: RefCell::new(Backlog::new(DEFER_CAP)),
+        defender_waiting: RefCell::new(Backlog::new(DEFER_CAP)),
         reported: RefCell::new(HashMap::new()),
         blocked_sites: load_blocked(home, &cfg),
         defender: None,
+        defender_paused: Arc::new(AtomicBool::new(false)),
     };
     let defender_verdicts = if cfg.defender_check { start_defender(&mut engine) } else { None };
 
@@ -291,8 +366,15 @@ fn run_mode(home: &Home, mode: Mode<'_>) -> Result<()> {
     engine.update_watches(&mut watcher, &mut watched, &watch_paths);
 
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
+    let mut queue = ScanQueue::new(NOW_CAP, LATER_CAP);
+    let mut last_scan: Option<Instant> = None;
+    let mut handled = 0usize;
+    let mut last_trim: Option<Instant> = None;
+    let mut dropped_seen = 0u64;
     let mut scanner_inputs = scanner_inputs_of(&cfg);
+    let mut stamps = Stamps::of(home, &cfg);
     let heal_interval = Duration::from_secs(cfg.heal_interval_secs.max(5));
+    let mut vault_signal = vaultdir::moved_stamp(home);
 
     loop {
         match mode {
@@ -318,7 +400,19 @@ fn run_mode(home: &Home, mode: Mode<'_>) -> Result<()> {
                 }
             }
         }
-        match rx.recv_timeout(TICK) {
+        let signal = vaultdir::moved_stamp(home);
+        if signal != vault_signal {
+            vault_signal = signal;
+            engine.reload_vault();
+        }
+        let playing = engine.gaming.get();
+        let busy = queue.has_work(playing) || (!playing && !engine.deep_archives.borrow().is_empty());
+        let wait = match (busy, playing) {
+            (false, _) => TICK,
+            (true, true) => GAMING_GAP,
+            (true, false) => BUSY_GAP,
+        };
+        match rx.recv_timeout(wait) {
             Ok(Ok(event)) => {
                 for path in event.paths {
                     if !engine.scanner.is_excluded(&path) {
@@ -336,7 +430,41 @@ fn run_mode(home: &Home, mode: Mode<'_>) -> Result<()> {
             pending.iter().filter(|(_, t)| now.duration_since(**t) >= SETTLE).map(|(p, _)| p.clone()).collect();
         for path in ready {
             pending.remove(&path);
-            engine.handle(&path);
+            let urgency = engine.urgency_of(&path);
+            queue.push(path, urgency);
+        }
+        if engine.gaming.get() {
+            if last_scan.is_none_or(|t| t.elapsed() >= GAMING_GAP) {
+                if let Some(path) = queue.next(true) {
+                    engine.handle(&path);
+                    handled += 1;
+                    last_scan = Some(Instant::now());
+                }
+            }
+        } else {
+            for _ in 0..BATCH {
+                let Some(path) = queue.next(false) else { break };
+                engine.handle(&path);
+                handled += 1;
+            }
+            if !queue.has_work(false) && engine.deep_scan_next() {
+                handled += 1;
+            }
+        }
+        if queue.dropped() > dropped_seen {
+            warn!("the scan queue is full: {} file events were dropped", queue.dropped() - dropped_seen);
+            dropped_seen = queue.dropped();
+        }
+        if handled >= TRIM_AFTER
+            && !queue.has_work(engine.gaming.get())
+            && last_trim.is_none_or(|t| t.elapsed() >= TRIM_EVERY)
+        {
+            queue.shrink();
+            pending.shrink_to(64);
+            engine.shrink();
+            perf::trim_memory();
+            handled = 0;
+            last_trim = Some(Instant::now());
         }
         if let Some(rx) = &defender_verdicts {
             while let Ok((path, threat)) = rx.try_recv() {
@@ -346,31 +474,53 @@ fn run_mode(home: &Home, mode: Mode<'_>) -> Result<()> {
 
         let gaming = games.active();
         if gaming != engine.gaming.get() {
+            if !gaming && queue.waiting() > 0 {
+                info!("scanning {} file(s) that waited for the game to close", queue.waiting());
+            }
             engine.set_gaming(gaming);
         }
 
         if !gaming && last_sweep.is_none_or(|t| t.elapsed() >= heal_interval) {
-            if let Ok(m) = engine.vault.load() {
-                engine.manifest = m;
-            }
             if let Ok(c) = home.load_config() {
-                watch_paths = watch_paths_of(&c);
-                engine.dev_projects = dev_projects_of(&c);
-                engine.blocked_sites = load_blocked(home, &c);
-                let inputs = scanner_inputs_of(&c);
-                if inputs != scanner_inputs || crate::detection::feeds::version(home) != engine.scanner.db_version() {
-                    match engine.reload_scanner(&c) {
-                        Ok(()) => scanner_inputs = inputs,
-                        Err(e) => warn!("could not reload the detection database: {e:#}"),
+                let mut fresh = Stamps::of(home, &c);
+                let changed = fresh.settings != stamps.settings;
+                if changed {
+                    engine.vault = Vault::new(home, &c);
+                    watch_paths = watch_paths_of(&c);
+                    engine.dev_projects = dev_projects_of(&c);
+                }
+                if changed || fresh.manifest != stamps.manifest || fresh.manifest.is_some_and(|m| recent(m.1)) {
+                    match engine.vault.load() {
+                        Ok(m) => engine.manifest = m,
+                        Err(e) => debug!("could not read the vault manifest: {e:#}"),
                     }
                 }
+                if changed || fresh.blocklist != stamps.blocklist || fresh.blocklist.is_some_and(|b| recent(b.1)) {
+                    engine.blocked_sites = load_blocked(home, &c);
+                }
+                let inputs = scanner_inputs_of(&c);
+                let db_moved = fresh.feeds != stamps.feeds || fresh.feeds.is_some_and(|f| recent(f.1));
+                if inputs != scanner_inputs
+                    || (db_moved && crate::detection::feeds::version(home) != engine.scanner.db_version())
+                {
+                    match engine.reload_scanner(&c) {
+                        Ok(()) => scanner_inputs = inputs,
+                        Err(e) => {
+                            warn!("could not reload the detection database: {e:#}");
+                            fresh.feeds = None;
+                        }
+                    }
+                }
+                stamps = fresh;
             }
             engine.update_watches(&mut watcher, &mut watched, &watch_paths);
             engine.sweep();
+            engine.prune_reported();
             last_sweep = Some(Instant::now());
         }
     }
 
+    crate::dns::resolver::shutdown(home);
     if matches!(mode, Mode::Standalone { .. }) && read_pid(&home.engine_pid_file()) == Some(my_pid) {
         let _ = fs::remove_file(home.engine_pid_file());
     }
@@ -378,19 +528,76 @@ fn run_mode(home: &Home, mode: Mode<'_>) -> Result<()> {
 }
 
 impl Engine {
+    fn reload_vault(&mut self) {
+        let cfg = match self.home.load_config() {
+            Ok(c) => c,
+            Err(e) => {
+                warn!("the vault moved but the settings could not be read: {e:#}");
+                return;
+            }
+        };
+        self.vault = Vault::new(&self.home, &cfg);
+        match self.vault.load() {
+            Ok(m) => {
+                self.manifest = m;
+                info!("vault moved - healing now uses {}", vaultdir::root(&self.home, &cfg).display());
+            }
+            Err(e) => warn!("the vault moved but its manifest could not be read: {e:#}"),
+        }
+    }
+
     fn set_gaming(&self, gaming: bool) {
         self.gaming.set(gaming);
+        self.defender_paused.store(gaming, Ordering::SeqCst);
         if gaming {
             info!("game detected - deferring background work");
             return;
         }
-        info!("game closed - resuming background work");
-        let deferred: Vec<PathBuf> = self.deferred_audits.borrow_mut().drain().collect();
+        let waiting = self.defender_waiting.borrow_mut().drain();
+        info!(
+            "game closed - resuming background work ({} Defender check(s), {} archive(s) waiting)",
+            waiting.len(),
+            self.deep_archives.borrow().len()
+        );
+        if let Some(tx) = &self.defender {
+            for path in waiting {
+                if path.is_file() {
+                    let _ = tx.send(path);
+                }
+            }
+        }
+        let deferred = self.deferred_audits.borrow_mut().drain();
         for path in deferred {
             if path.is_file() {
                 self.audit_dependencies(&path);
             }
         }
+    }
+
+    fn urgency_of(&self, path: &Path) -> Urgency {
+        let special = self.manifest.root_for(path).is_some() || self.project_for(path).is_some();
+        queue::urgency(path, self.gaming.get(), special)
+    }
+
+    fn deep_scan_next(&self) -> bool {
+        let Some(path) = self.deep_archives.borrow_mut().pop() else { return false };
+        if path.is_file() {
+            let origin = web::download_origin(&path);
+            self.inspect_archive(&path, origin.as_deref());
+        }
+        true
+    }
+
+    fn shrink(&self) {
+        self.deferred_audits.borrow_mut().shrink();
+        self.deep_archives.borrow_mut().shrink();
+        self.defender_waiting.borrow_mut().shrink();
+        self.reported.borrow_mut().shrink_to_fit();
+    }
+
+    fn prune_reported(&self) {
+        let mut reported = self.reported.borrow_mut();
+        prune_reported(&mut reported, REPORTED_CAP);
     }
 
     fn update_watches(
@@ -425,7 +632,13 @@ impl Engine {
         if self.manifest.files.is_empty() {
             return;
         }
-        let rep = self.vault.heal_all(&self.manifest);
+        let full = self.last_full_heal.get().is_none_or(|t| t.elapsed() >= FULL_HEAL_EVERY);
+        let rep = if full {
+            self.last_full_heal.set(Some(Instant::now()));
+            self.vault.heal_all_full(&self.manifest)
+        } else {
+            self.vault.heal_all(&self.manifest)
+        };
         for (path, why) in &rep.restored {
             self.healed(path, why);
         }
@@ -522,13 +735,29 @@ impl Engine {
         }
         if let Some(tx) = &self.defender {
             if defender::is_risky(path) {
-                let _ = tx.send(path.to_path_buf());
+                if self.gaming.get() {
+                    if self.defender_waiting.borrow_mut().push(path.to_path_buf()) {
+                        debug!("Defender check of {} waits until the game closes", path.display());
+                    }
+                } else {
+                    let _ = tx.send(path.to_path_buf());
+                }
             }
         }
         if !archive::is_archive(path) || fs::metadata(path).map(|m| m.len() > MAX_ARCHIVE).unwrap_or(true) {
             debug!("clean: {}", path.display());
             return;
         }
+        if self.gaming.get() {
+            if self.deep_archives.borrow_mut().push(path.to_path_buf()) {
+                debug!("unpacking {} waits until the game closes", path.display());
+            }
+            return;
+        }
+        self.inspect_archive(path, origin);
+    }
+
+    fn inspect_archive(&self, path: &Path, origin: Option<&str>) {
         let mut verdict: Option<String> = None;
         let result = archive::walk_members(path, |member, data| {
             if verdict.is_some() {
@@ -592,6 +821,7 @@ impl Engine {
     }
 
     fn neutralize(&self, path: &Path, threat: &str) {
+        let _boost = perf::Boost::urgent();
         let subject = path.display().to_string();
         if !self.auto_quarantine {
             alerts::record_kind(
@@ -660,12 +890,14 @@ impl Engine {
         if deps::is_dependency_file(&devguard::file_name(path)) && !devguard::in_dependency_dir(path) {
             if self.gaming.get() {
                 debug!("deferring dependency audit of {} until the game closes", path.display());
-                self.deferred_audits.borrow_mut().insert(path.to_path_buf());
+                self.deferred_audits.borrow_mut().push(path.to_path_buf());
             } else {
                 self.audit_dependencies(path);
             }
         }
-        match self.dev.scan_file(path) {
+        let found = self.dev.scan_file(path);
+        crate::protection::behavior::runguard::feed(path, found.as_ref());
+        match found {
             Some(finding) => self.report(&finding),
             None => {
                 self.reported.borrow_mut().remove(&path.display().to_string());
@@ -746,6 +978,16 @@ impl Engine {
     }
 }
 
+fn prune_reported(reported: &mut HashMap<String, (Severity, u32)>, cap: usize) {
+    if reported.len() <= cap / 2 {
+        return;
+    }
+    reported.retain(|subject, _| Path::new(subject).exists());
+    if reported.len() > cap {
+        reported.clear();
+    }
+}
+
 fn with_origin(threat: &str, origin: Option<&str>) -> String {
     match origin.and_then(web::host_of) {
         Some(host) => format!("{threat} (downloaded from {host})"),
@@ -759,12 +1001,23 @@ fn watch_guardian(home: Home) {
         Err(e) => return error!("cannot locate own executable: {e}"),
     };
     let me = std::process::id().to_string();
+    let pid_file = home.guardian_pid_file();
+    let mut known: Option<(FileStamp, Option<u32>)> = None;
     loop {
         thread::sleep(Duration::from_secs(2));
         if home.stop_flag().exists() {
             return;
         }
-        let alive = read_pid(&home.guardian_pid_file()).is_some_and(process_alive);
+        let stamp = file_stamp(&pid_file);
+        let pid = match known {
+            Some((s, pid)) if s == stamp && stamp.is_some_and(|s| !recent(s.1)) => pid,
+            _ => {
+                let pid = read_pid(&pid_file);
+                known = Some((stamp, pid));
+                pid
+            }
+        };
+        let alive = pid.is_some_and(process_alive);
         if !alive {
             warn!("guardian is gone - resurrecting it");
             let mut args = home.child_args("guardian");
@@ -775,5 +1028,50 @@ fn watch_guardian(home: Home) {
             }
             thread::sleep(Duration::from_secs(5));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reported_findings_are_pruned_to_a_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("kept.js");
+        fs::write(&kept, b"x").unwrap();
+        let mut reported: HashMap<String, (Severity, u32)> = HashMap::new();
+        reported.insert(kept.display().to_string(), (Severity::Warning, 40));
+        for i in 0..3 {
+            reported.insert(dir.path().join(format!("gone{i}.js")).display().to_string(), (Severity::Warning, 40));
+        }
+        prune_reported(&mut reported, 10);
+        assert_eq!(reported.len(), 4);
+        prune_reported(&mut reported, 4);
+        assert_eq!(reported.len(), 1);
+        assert!(reported.contains_key(&kept.display().to_string()));
+        for i in 0..20 {
+            reported.insert(format!("pkg{i}@1.0"), (Severity::Critical, 90));
+        }
+        prune_reported(&mut reported, 8);
+        assert!(reported.len() <= 8);
+    }
+
+    #[test]
+    fn stamps_follow_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home { root: dir.path().to_path_buf() };
+        let cfg = Config::default();
+        let a = Stamps::of(&home, &cfg);
+        assert_eq!(a, Stamps::of(&home, &cfg));
+        assert!(a.blocklist.is_none());
+        fs::write(web::blocklist_path(&home), "bad.example\n").unwrap();
+        let b = Stamps::of(&home, &cfg);
+        assert!(b.blocklist.is_some());
+        assert_ne!(a, b);
+        let changed = Config { heal_interval_secs: cfg.heal_interval_secs + 1, ..Config::default() };
+        assert_ne!(Stamps::of(&home, &changed).settings, b.settings);
+        assert!(recent(SystemTime::now()));
+        assert!(!recent(SystemTime::now() - Duration::from_secs(60)));
     }
 }

@@ -12,6 +12,8 @@ pub struct Fake {
     pub last_update: Option<DateTime<Utc>>,
     pub bitlocker: Option<i64>,
     pub now: DateTime<Utc>,
+    pub apps: Option<Vec<String>>,
+    pub dns_guard: Option<bool>,
 }
 
 impl Fake {
@@ -25,6 +27,8 @@ impl Fake {
             last_update: None,
             bitlocker: None,
             now: Utc.with_ymd_and_hms(2026, 12, 23, 12, 0, 0).unwrap(),
+            apps: None,
+            dns_guard: None,
         }
     }
 
@@ -49,6 +53,11 @@ impl Fake {
         f.uefi = Some(true);
         f.bitlocker = Some(1);
         f.last_update = Some(f.now - Duration::days(2));
+        f.apps = Some(Vec::new());
+        f.dns_guard = Some(true);
+        for (hive, key, value, data) in crate::platform::winsec::hooks::healthy_registry() {
+            f = f.set(hive, &key, &value, data);
+        }
         f
     }
 
@@ -95,5 +104,13 @@ impl Source for Fake {
 
     fn now(&self) -> DateTime<Utc> {
         self.now
+    }
+
+    fn risky_apps(&self) -> Option<Vec<String>> {
+        self.apps.clone()
+    }
+
+    fn dns_guard(&self) -> Option<bool> {
+        self.dns_guard
     }
 }

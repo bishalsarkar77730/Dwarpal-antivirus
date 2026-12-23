@@ -479,3 +479,101 @@ fn trusted_publishers_and_domain_lists_do_not_raise_warnings() {
     let badger = find(&exts, "Google Chrome", "Default", GOOD);
     assert!(engine.assess(badger, &KnownBad::default(), &cfg()).is_none());
 }
+
+fn idle_inputs() -> Inputs {
+    Inputs { idle_secs: Some(900), on_ac: Some(false), gaming: false, cpu_busy: Some(5) }
+}
+
+#[test]
+fn extension_scan_waits_for_startup_idle_and_no_game() {
+    let min = Duration::from_secs(60);
+    let up = Duration::from_secs(3600);
+    let week = 168 * 3600;
+    let ok = idle_inputs();
+    assert_eq!(start_decision(min * 5, up, week, week, 25, &ok), Err(Hold::Starting));
+    assert_eq!(start_decision(up, min * 9, week, week, 25, &ok), Err(Hold::Starting));
+    assert_eq!(start_decision(up, up, week - 1, week, 25, &ok), Err(Hold::NotDue));
+    assert_eq!(start_decision(up, up, week, week, 25, &ok), Ok(()));
+    let playing = Inputs { gaming: true, ..ok };
+    assert_eq!(start_decision(up, up, week * 9, week, 25, &playing), Err(Hold::Blocked(Blocker::Gaming)));
+    let busy_user = Inputs { idle_secs: Some(30), ..ok };
+    assert_eq!(start_decision(up, up, week, week, 25, &busy_user), Err(Hold::Blocked(Blocker::UserActive(Some(30)))));
+    assert_eq!(start_decision(up, up, week + 25 * 3600, week, 25, &busy_user), Ok(()));
+    let no_tray = Inputs { idle_secs: None, ..ok };
+    assert_eq!(start_decision(up, up, week + 25 * 3600, week, 25, &no_tray), Ok(()));
+    let hot = Inputs { idle_secs: Some(30), cpu_busy: Some(80), ..ok };
+    assert_eq!(start_decision(up, up, week + 25 * 3600, week, 25, &hot), Err(Hold::Blocked(Blocker::CpuBusy(80))));
+    let idle_but_hot = Inputs { cpu_busy: Some(80), ..ok };
+    assert_eq!(start_decision(up, up, week, week, 25, &idle_but_hot), Err(Hold::Blocked(Blocker::CpuBusy(80))));
+}
+
+#[test]
+fn gated_scan_checks_between_every_extension_and_can_stop() {
+    let f = fake();
+    build_chrome(&f);
+    let exts = enumerate::all(&f.loc);
+    assert!(exts.len() >= 3);
+    let engine = Engine::new(None, false);
+    let mut calls = 0;
+    let all = assess_gated(&exts, &known(), &engine, &cfg(), &mut || {
+        calls += 1;
+        ControlFlow::Continue(())
+    });
+    assert_eq!(calls, exts.len());
+    assert_eq!(all.unwrap().len(), assess_all(&exts, &known(), &engine, &cfg()).len());
+    let mut seen = 0;
+    let stopped = assess_gated(&exts, &known(), &engine, &cfg(), &mut || {
+        seen += 1;
+        if seen > 2 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    assert!(stopped.is_none());
+    assert_eq!(seen, 3);
+}
+
+#[test]
+fn unchanged_extensions_are_served_from_cache_without_loading_signatures() {
+    let f = fake();
+    build_chrome(&f);
+    let exts = enumerate::all(&f.loc);
+    for e in exts.iter().filter(|e| e.family == Family::Chromium) {
+        write(&e.path.join("bg.js"), "console.log('hi');");
+    }
+    let first = Engine::new(None, true).with_scanner_loader(|| Err("no signatures here".into()));
+    let before = assess_all(&exts, &known(), &first, &cfg());
+    assert!(first.scanner_error().is_some());
+    let cache = first.cache();
+    assert!(!cache.entries.is_empty());
+    let again = Engine::new(None, true).with_cache(cache.clone()).with_scanner_loader(|| Err("loaded".into()));
+    let cached_exts: Vec<Extension> =
+        exts.iter().filter(|e| !matches!(e.source, Source::Unpacked | Source::CommandLine)).cloned().collect();
+    let after = assess_all(&cached_exts, &known(), &again, &cfg());
+    assert!(again.scanner_error().is_none(), "an unchanged extension was read again");
+    assert!(!again.scanner_loaded());
+    assert!(after.len() <= before.len());
+    let changed = cached_exts.iter().find(|e| e.family == Family::Chromium).unwrap();
+    let manifest = changed.path.join("manifest.json");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, format!("{text} ")).unwrap();
+    let third = Engine::new(None, true).with_cache(cache).with_scanner_loader(|| Err("loaded".into()));
+    third.assess(changed, &known(), &cfg());
+    assert!(third.scanner_error().is_some(), "a changed extension must be scanned again");
+}
+
+#[test]
+fn stopped_scans_keep_the_old_cache() {
+    let f = fake();
+    build_chrome(&f);
+    let exts = enumerate::all(&f.loc);
+    let first = Engine::new(None, true);
+    assess_all(&exts, &known(), &first, &cfg());
+    let cache = first.cache();
+    let n = cache.entries.len();
+    assert!(n > 0);
+    let resumed = Engine::new(None, true).with_cache(cache);
+    assert_eq!(resumed.merged_cache().entries.len(), n);
+    assert!(resumed.cache().entries.is_empty());
+}

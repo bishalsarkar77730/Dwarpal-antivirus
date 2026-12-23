@@ -1,0 +1,7 @@
+Name                     ID                  Version Verfügbar Quelle
+---------------------------------------------------------------------
+7-Zip 24.08 (x64)        7zip.7zip           24.08   25.01     winget
+Notepad++ (64-bit x64)   Notepad++.Notepad++ 8.6.9   8.8.2     winget
+VLC media player         VideoLAN.VLC        3.0.20  3.0.21    winget
+Mozilla Firefox (x64 de) Mozilla.Firefox.de  128.0   134.0.1   winget
+4 Aktualisierungen verfügbar.

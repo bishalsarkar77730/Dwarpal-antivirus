@@ -1,3 +1,4 @@
+pub mod apps;
 pub mod autostart;
 pub mod browsers;
 pub mod checkup;
@@ -6,6 +7,7 @@ pub mod safepath;
 pub mod secure;
 pub mod service;
 pub mod winreg;
+pub mod winsec;
 
 use anyhow::{Context, Result};
 use std::path::Path;

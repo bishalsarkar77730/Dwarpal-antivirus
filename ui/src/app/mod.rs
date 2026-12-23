@@ -1,8 +1,17 @@
+mod apps;
+mod behavior;
 pub mod commands;
+mod dnsguard;
 mod features;
+mod links;
 mod monitor;
+mod remote;
+mod runguard;
+mod snapshots;
 mod tray;
 mod updater;
+mod watchdog;
+mod winsec;
 
 use anyhow::Result;
 use dwarpal::config::{Config, Home};
@@ -303,8 +312,11 @@ fn dispatch(shared: &Arc<Shared>, body: &str, surface: &mut Option<Surface>) {
 type Guard = fn(Home);
 
 fn start_session_guards(home: &Home) {
-    let guards: [(&str, Guard); 2] =
-        [("privacy", dwarpal::protection::privacy::guard), ("clipboard", dwarpal::protection::clipboard::guard)];
+    let guards: [(&str, Guard); 3] = [
+        ("privacy", dwarpal::protection::privacy::guard),
+        ("clipboard", dwarpal::protection::clipboard::guard),
+        ("remote", remote::guard),
+    ];
     for (name, guard) in guards {
         let home = home.clone();
         let spawned = thread::Builder::new().name(format!("dwarpal-{name}")).spawn(move || guard(home));
@@ -337,8 +349,11 @@ pub fn run(tray_only: bool, route: Option<String>) -> Result<()> {
     });
     let mut tray = Tray::create(proxy)?;
     monitor::start(Arc::clone(&shared), if tray_only { Duration::from_secs(15) } else { Duration::ZERO });
+    commands::warm_status(&shared, if tray_only { Duration::from_secs(150) } else { Duration::ZERO });
     updater::start(Arc::clone(&shared), if tray_only { Duration::from_secs(180) } else { Duration::from_secs(20) });
     start_session_guards(&shared.home);
+    apps::start_session(&shared.home);
+    watchdog::start(Arc::clone(&shared), if tray_only { Duration::from_secs(20) } else { Duration::from_secs(5) });
     let mut surface: Option<Surface> = None;
     let mut first_route = (!tray_only).then(|| route.unwrap_or_default());
     let mut maximized = false;

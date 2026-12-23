@@ -10,7 +10,17 @@
 - **USB protection**: automatic low-priority scans of pen drives and USB disks, removal of the shortcut virus and autorun.inf launchers, and restoring folders the worm hid. `dwarpal usb`.
 - **Camera and microphone alerts** for unknown or unsigned apps. `dwarpal privacy`.
 - **Clipboard guard** for UPI IDs, bank account numbers with IFSC, and BTC, ETH, TRON, LTC, Solana, Monero and IBAN addresses, with checksum validation; swaps are reverted and the program stopped. `dwarpal clipboard`.
-- **Security checkup**: 16 Windows settings checked in about a second, with one-click fixes that can be undone. `dwarpal checkup`.
+- **Security checkup**: 21 Windows settings checked in about a second, with one-click fixes that can be undone. `dwarpal checkup`.
+- **Behaviour monitor**: stops ransomware preparation, document and browser exploits starting script tools, encoded PowerShell download cradles, abused Windows tools and fake system processes; pauses new unsigned programs from Downloads, Temp and USB until they are scanned. Games and anti-cheat are never touched. `dwarpal behavior`.
+- **Run guard**: npm, python, cargo, go, gradle, dotnet, php, ruby, make, docker compose and other developer tools are paused at start while their project is checked with DevGuard; malicious projects are blocked with an alert naming the file and line. A per-project index of file sizes and times means only changed files are scanned again. New DevGuard rules for code that runs by itself (VS Code folder-open tasks and settings, npm pre-scripts, conftest.py, go:generate, Gradle and Maven exec, composer scripts, Makefile default targets, committed git hooks, risky compose mounts, .env injection), and `dwarpal dev install composer|go`. `dwarpal runguard status|check|allow|forget|log`.
+- **Restore points**: daily Windows shadow copies kept by the service, single-file restore, an offer to restore from the last copy before a ransomware incident, and a vault folder that can move to a spare drive. `dwarpal snapshots`.
+- **Windows protections**: attack surface reduction rules, Defender cloud protection, block at first sight, PUA blocking, exploit protection, the vulnerable driver blocklist and optional Controlled Folder Access, each undoable and kept on by the service. `dwarpal harden`.
+- **App updates**: apps with known exploited security holes and every winget update, updated with one click. `dwarpal apps`.
+- **Remote-access scam alert** for AnyDesk, TeamViewer, Quick Assist, Remote Desktop, Chrome Remote Desktop and RustDesk sessions, louder during banking. `dwarpal remote`.
+- **Scam link checker** for SMS, WhatsApp and email text, offline, with copied scam links flagged too. `dwarpal link check`.
+- **DNS guard**: a local resolver that blocks malware, phishing and look-alike domains for every app, with the real DNS kept as a fallback. Off by default. `dwarpal dns guard`.
+- **Deep scan at restart**: restarts the PC into Microsoft Defender Offline to find hidden malware, with the result reported in Activity afterwards. `dwarpal scan --at-restart`.
+- **Protection watchdog**: the tray restarts protection if it stops unexpectedly and alerts when Defender real-time or tamper protection is turned off.
 - **Extension scan** for Chrome, Edge, Brave, Opera, Vivaldi, Firefox, VS Code, Cursor and Windsurf against known-malicious lists, risky permissions and obfuscated code. `dwarpal extensions`.
 - **Adware cleanup**: 56 adware, toolbar, fake-optimizer and hijacker families, removal through the program's own uninstaller, and browser search and home-page reset. `dwarpal pup`.
 - **Idle full scan**: weekly, only while you're away, on mains power and with no game running; resumable. `dwarpal idle-scan`.
@@ -26,6 +36,16 @@
 - Heuristic-only detections are ignored for programs with a valid digital signature.
 - The installer sets up the Windows service instead of a logon task, asks where to store the detection database, and removes the service, decoys and auditing on uninstall.
 - The tray shows notifications for the new alert kinds.
+- Lighter on games and sign-in. The engine and guardian now run at below-normal priority in background mode, and raise it only while stopping a threat. During a game:
+  - Defender second-opinion checks are queued until the game closes.
+  - Only programs, scripts and archives are scanned straight away, one at a time.
+  - Other new files and archive unpacking wait until afterwards.
+- Starting with Windows does almost no work. The browser-extension scan waits 10 minutes and for idle time, and the tray's status check waits 2.5 minutes. Startup CPU dropped from 32 to 1.5 CPU-seconds.
+- Idle disk reads dropped from 34 KB/s to 0.1 KB/s:
+  - Settings are cached until the file changes.
+  - The guardian, vault and decoy checks compare size and timestamps first, with a full hash pass every 6 hours.
+- The behaviour monitor uses about 0.03% of one core instead of 1.7%, checks half as often during games, and never opens anti-cheat processes in their normal install folders.
+- Memory is bounded: about 36 MB private when idle, down from 48 MB.
 
 ## [0.3.0] - 2026-12-23
 

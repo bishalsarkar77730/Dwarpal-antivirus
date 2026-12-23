@@ -187,6 +187,46 @@ pub const DEFS: &[Def] = &[
         eval: powershell_policy,
     },
     Def {
+        id: "defender-cloud",
+        title: "Defender cloud protection",
+        why: "With cloud protection set to High and block at first sight on, Defender stops brand-new malware within seconds instead of waiting for the next update.",
+        informational: false,
+        slow: false,
+        eval: winsec_cloud,
+    },
+    Def {
+        id: "pua-protection",
+        title: "Blocking unwanted apps",
+        why: "Defender can block adware, bundled toolbars, fake optimizers and hidden crypto miners, but Windows doesn't always turn this on.",
+        informational: false,
+        slow: false,
+        eval: winsec_pua,
+    },
+    Def {
+        id: "asr-rules",
+        title: "Attack surface reduction rules",
+        why: "These hidden Defender rules stop password theft from Windows sign-in, ransomware-like programs, abused drivers, script downloaders and unsigned programs on USB drives.",
+        informational: false,
+        slow: false,
+        eval: winsec_asr,
+    },
+    Def {
+        id: "network-protection",
+        title: "Network protection",
+        why: "Network protection blocks every app, not only Edge, from connecting to sites Microsoft knows host phishing, scams or malware.",
+        informational: false,
+        slow: false,
+        eval: winsec_network,
+    },
+    Def {
+        id: "driver-blocklist",
+        title: "Vulnerable driver blocklist",
+        why: "Windows can refuse to load old drivers with known holes that malware uses to switch off security software.",
+        informational: false,
+        slow: false,
+        eval: winsec_drivers,
+    },
+    Def {
         id: "developer-mode",
         title: "Developer Mode",
         why: "Developer Mode lets you install apps from any source and turns on tools for building software. That's fine if you write apps; otherwise you don't need it.",
@@ -194,7 +234,50 @@ pub const DEFS: &[Def] = &[
         slow: false,
         eval: developer_mode,
     },
+    Def {
+        id: "vulnerable-apps",
+        title: "Apps with known security holes",
+        why: "Old versions of everyday apps like WinRAR, 7-Zip, PDF readers and remote-desktop tools have security holes that attackers use to break in. Updating closes them.",
+        informational: false,
+        slow: false,
+        eval: vulnerable_apps,
+    },
+    Def {
+        id: "dns-guard",
+        title: "DNS guard",
+        why: "The DNS guard stops every app on this PC, not just the browser, from reaching known scam and malware sites and fake look-alikes of banks and shops. Your normal DNS stays as the backup, so the internet keeps working if it ever stops.",
+        informational: true,
+        slow: false,
+        eval: dns_guard,
+    },
 ];
+
+pub const APPS_PAGE: &str = "dwarpal:scan/apps";
+pub const NETWORK_PAGE: &str = "dwarpal:network";
+
+fn dns_guard(s: &dyn Source, _: &CheckupConfig) -> Eval {
+    match s.dns_guard() {
+        Some(true) => Eval::new(Status::Good, "On"),
+        Some(false) => Eval::new(Status::Warning, "Off")
+            .fix(FixPlan::manual("Turn on the DNS guard under Web & Network > DNS", Some(NETWORK_PAGE))),
+        None => Eval::new(Status::Unknown, "No connected Wi-Fi or Ethernet adapter"),
+    }
+}
+
+fn vulnerable_apps(s: &dyn Source, _: &CheckupConfig) -> Eval {
+    let Some(apps) = s.risky_apps() else {
+        return Eval::new(Status::Unknown, "Could not read the list of installed apps");
+    };
+    match apps.len() {
+        0 => Eval::new(Status::Good, "No installed app is on the list of known-vulnerable versions"),
+        n => {
+            let shown: Vec<&str> = apps.iter().take(3).map(String::as_str).collect();
+            let more = if n > 3 { format!(" and {} more", n - 3) } else { String::new() };
+            Eval::new(Status::Risk, format!("{}{more}", shown.join(", ")))
+                .fix(FixPlan::manual("Open the App updates page in Dwarpal and update these apps", Some(APPS_PAGE)))
+        }
+    }
+}
 
 pub fn build(def: &Def, source: &dyn Source, cfg: &CheckupConfig) -> Check {
     let e = (def.eval)(source, cfg);
@@ -625,6 +708,31 @@ fn powershell_policy(s: &dyn Source, _: &CheckupConfig) -> Eval {
     Eval::new(Status::Good, format!("{policy} (set {label})"))
 }
 
+fn winsec(check: &str, s: &dyn Source) -> Eval {
+    let (status, value, fix) = crate::platform::winsec::hooks::evaluate(check, s);
+    Eval { status, value, fix }
+}
+
+fn winsec_cloud(s: &dyn Source, _: &CheckupConfig) -> Eval {
+    winsec("defender-cloud", s)
+}
+
+fn winsec_pua(s: &dyn Source, _: &CheckupConfig) -> Eval {
+    winsec("pua-protection", s)
+}
+
+fn winsec_asr(s: &dyn Source, _: &CheckupConfig) -> Eval {
+    winsec("asr-rules", s)
+}
+
+fn winsec_network(s: &dyn Source, _: &CheckupConfig) -> Eval {
+    winsec("network-protection", s)
+}
+
+fn winsec_drivers(s: &dyn Source, _: &CheckupConfig) -> Eval {
+    winsec("driver-blocklist", s)
+}
+
 fn developer_mode(s: &dyn Source, _: &CheckupConfig) -> Eval {
     if dword(s, HKLM, DEV_MODE, "AllowDevelopmentWithoutDevLicense") == Some(1) {
         return Eval::new(Status::Good, "On").fix(FixPlan::manual(
@@ -676,6 +784,20 @@ mod tests {
     fn an_empty_registry_never_panics() {
         let checks = evaluate(&Fake::new(), &CheckupConfig::default());
         assert_eq!(checks.len(), DEFS.len());
+    }
+
+    #[test]
+    fn vulnerable_apps_point_to_the_apps_page() {
+        let mut f = Fake::healthy();
+        assert_eq!(run("vulnerable-apps", &f).status, Status::Good);
+        f.apps = Some(vec!["WinRAR 6.22".into(), "7-Zip 24.08".into(), "PuTTY 0.80".into(), "VLC 3.0.20".into()]);
+        let c = run("vulnerable-apps", &f);
+        assert_eq!(c.status, Status::Risk);
+        assert!(!c.fixable);
+        assert_eq!(c.value, "WinRAR 6.22, 7-Zip 24.08, PuTTY 0.80 and 1 more");
+        assert_eq!(c.fix.unwrap().link.as_deref(), Some(APPS_PAGE));
+        f.apps = None;
+        assert_eq!(run("vulnerable-apps", &f).status, Status::Unknown);
     }
 
     #[test]

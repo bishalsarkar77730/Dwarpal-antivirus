@@ -4,9 +4,11 @@ use crate::platform::safepath::{self, Area};
 use crate::util::{normalize, read_json, sha256_bytes, sha256_file, write_atomic, write_json_atomic};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,21 +53,32 @@ pub struct HealReport {
     pub failed: Vec<(PathBuf, String)>,
 }
 
+type FileStamp = (u64, Option<SystemTime>, Option<SystemTime>);
+
+const STAMP_SETTLE: Duration = Duration::from_secs(2);
+
+fn stamp_of(md: &fs::Metadata) -> FileStamp {
+    (md.len(), md.modified().ok(), md.created().ok())
+}
+
 #[derive(Debug)]
 pub struct Vault {
     objects: PathBuf,
     manifest_path: PathBuf,
     max_bytes: u64,
     home: Home,
+    verified: Mutex<HashMap<PathBuf, (FileStamp, String)>>,
 }
 
 impl Vault {
     pub fn new(home: &Home, cfg: &Config) -> Self {
+        let root = crate::protection::snapshots::vaultdir::root(home, cfg);
         Self {
-            objects: home.objects_dir(),
-            manifest_path: home.manifest_path(),
+            objects: crate::protection::snapshots::vaultdir::objects_of(&root),
+            manifest_path: crate::protection::snapshots::vaultdir::manifest_of(&root),
             max_bytes: cfg.max_protect_bytes,
             home: home.clone(),
+            verified: Mutex::new(HashMap::new()),
         }
     }
 
@@ -176,32 +189,78 @@ impl Vault {
     }
 
     pub fn heal_path(&self, m: &Manifest, path: &Path) -> Heal {
+        self.heal_one(m, path, true)
+    }
+
+    fn heal_one(&self, m: &Manifest, path: &Path, hash: bool) -> Heal {
         let Some(rec) = m.files.get(path) else { return Heal::Untracked };
         let reason = match fs::metadata(path) {
             Err(_) => "deleted",
             Ok(md) if !md.is_file() => "replaced",
             Ok(md) if md.len() != rec.size => "modified",
-            Ok(_) => match sha256_file(path) {
-                Ok(h) if h == rec.sha256 => return Heal::Intact,
-                Ok(_) => "modified",
-                Err(e) => return Heal::Failed(format!("{e:#}")),
-            },
+            Ok(md) => {
+                let stamp = stamp_of(&md);
+                if !hash && self.known_intact(path, &stamp, &rec.sha256) {
+                    return Heal::Intact;
+                }
+                match sha256_file(path) {
+                    Ok(h) if h == rec.sha256 => {
+                        self.remember(path, stamp, &rec.sha256);
+                        return Heal::Intact;
+                    }
+                    Ok(_) => "modified",
+                    Err(e) => return Heal::Failed(format!("{e:#}")),
+                }
+            }
         };
+        self.forget(path);
         match self.restore(rec, path) {
             Ok(()) => Heal::Restored(reason),
             Err(e) => Heal::Failed(format!("{e:#}")),
         }
     }
 
+    fn known_intact(&self, path: &Path, stamp: &FileStamp, sha: &str) -> bool {
+        self.verified.lock().is_ok_and(|v| v.get(path).is_some_and(|(s, h)| s == stamp && h == sha))
+    }
+
+    fn remember(&self, path: &Path, stamp: FileStamp, sha: &str) {
+        let settled = stamp.1.is_some_and(|m| SystemTime::now().duration_since(m).is_ok_and(|a| a >= STAMP_SETTLE));
+        if let Ok(mut v) = self.verified.lock() {
+            if settled {
+                v.insert(path.to_path_buf(), (stamp, sha.to_string()));
+            } else {
+                v.remove(path);
+            }
+        }
+    }
+
+    fn forget(&self, path: &Path) {
+        if let Ok(mut v) = self.verified.lock() {
+            v.remove(path);
+        }
+    }
+
     pub fn heal_all(&self, m: &Manifest) -> HealReport {
+        self.heal_every(m, false)
+    }
+
+    pub fn heal_all_full(&self, m: &Manifest) -> HealReport {
+        self.heal_every(m, true)
+    }
+
+    fn heal_every(&self, m: &Manifest, hash: bool) -> HealReport {
         let mut rep = HealReport::default();
         for path in m.files.keys() {
             rep.checked += 1;
-            match self.heal_path(m, path) {
+            match self.heal_one(m, path, hash) {
                 Heal::Restored(why) => rep.restored.push((path.clone(), why)),
                 Heal::Failed(e) => rep.failed.push((path.clone(), e)),
                 Heal::Intact | Heal::Untracked => {}
             }
+        }
+        if let Ok(mut v) = self.verified.lock() {
+            v.retain(|p, _| m.files.contains_key(p));
         }
         rep
     }
@@ -216,5 +275,49 @@ impl Vault {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn age(path: &Path, when: SystemTime) {
+        fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(when).unwrap();
+    }
+
+    #[test]
+    fn quick_sweeps_hash_only_files_whose_metadata_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("home"))).unwrap();
+        let cfg = Config::default();
+        home.save_config(&cfg).unwrap();
+        let docs = dir.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let a = normalize(&docs.join("a.txt"));
+        let b = normalize(&docs.join("b.txt"));
+        fs::write(&a, b"alpha alpha").unwrap();
+        fs::write(&b, b"bravo bravo").unwrap();
+        let vault = Vault::new(&home, &cfg);
+        let scanner = Scanner::new(&home, &cfg).unwrap();
+        vault.protect(&docs, &scanner).unwrap();
+        let m = vault.load().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        age(&a, old);
+        age(&b, old);
+        assert!(vault.heal_all(&m).restored.is_empty());
+        assert_eq!(vault.verified.lock().unwrap().len(), 2);
+
+        fs::write(&a, b"ALPHA ALPHA").unwrap();
+        let rep = vault.heal_all(&m);
+        assert_eq!(rep.restored.len(), 1, "a normal edit changes the timestamp and is caught at once");
+        assert_eq!(fs::read(&a).unwrap(), b"alpha alpha");
+
+        fs::write(&b, b"BRAVO BRAVO").unwrap();
+        age(&b, old);
+        assert!(vault.heal_all(&m).restored.is_empty());
+        let rep = vault.heal_all_full(&m);
+        assert_eq!(rep.restored.len(), 1, "the periodic full pass catches an edit that hid its timestamp");
+        assert_eq!(fs::read(&b).unwrap(), b"bravo bravo");
     }
 }

@@ -31,10 +31,18 @@ pub enum Command {
     Init,
     #[command(about = "Scan files or folders on demand (exit code 2 if threats are found)")]
     Scan {
-        #[arg(required = true)]
+        #[arg(required_unless_present = "at_restart")]
         paths: Vec<PathBuf>,
         #[arg(long, help = "Quarantine malicious files that are found")]
         quarantine: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["paths", "quarantine"],
+            help = "Restart the PC and let Microsoft Defender scan it before Windows starts, to find hidden malware"
+        )]
+        at_restart: bool,
+        #[arg(long, requires = "at_restart", help = "Confirm the restart without asking")]
+        yes: bool,
     },
     #[command(subcommand, about = "Manage self-healing protected folders")]
     Protect(ProtectCmd),
@@ -90,6 +98,20 @@ pub enum Command {
     Remote(super::remote::RemoteCmd),
     #[command(subcommand, about = "Check a link from an SMS, WhatsApp or email before you open it")]
     Link(super::link::LinkCmd),
+    #[command(subcommand, about = "Turn on Windows' own hidden protections and keep them on")]
+    Harden(super::harden::HardenCmd),
+    #[command(subcommand, about = "Restore points for your files that ransomware can't wipe")]
+    Snapshots(super::snapshots::SnapshotsCmd),
+    #[command(subcommand, about = "Find outdated apps with known security holes and update them")]
+    Apps(super::apps::AppsCmd),
+    #[command(subcommand, about = "Watch what programs do and stop attack behaviour")]
+    Behavior(super::behavior::BehaviorCmd),
+    #[command(
+        subcommand,
+        name = "runguard",
+        about = "Check a project before npm, python, cargo, go and other tools run its code"
+    )]
+    RunGuard(super::runguard::RunGuardCmd),
     #[command(subcommand, about = "Full scan while the PC is idle and plugged in")]
     IdleScan(super::idlescan::IdleScanCmd),
     #[command(subcommand, about = "Start protection automatically at logon")]
@@ -242,6 +264,8 @@ pub enum PackageManager {
     Yarn,
     Pip,
     Cargo,
+    Composer,
+    Go,
 }
 
 #[derive(Debug, Subcommand)]
@@ -332,6 +356,35 @@ pub enum DnsCmd {
     Test {
         #[arg(value_name = "PROVIDER|IP", help = "Only test these (default: every provider plus your current DNS)")]
         targets: Vec<String>,
+    },
+    #[command(subcommand, about = "DNS guard: a local DNS resolver that blocks scam and malware sites for every app")]
+    Guard(DnsGuardCmd),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DnsGuardCmd {
+    #[command(about = "Show whether the DNS guard is on and working")]
+    Status {
+        #[arg(long, help = "Print the status as JSON")]
+        json: bool,
+    },
+    #[command(
+        about = "Turn the DNS guard on: this PC's DNS goes through Dwarpal, with your normal DNS kept as the backup (requires administrator)"
+    )]
+    On,
+    #[command(about = "Turn the DNS guard off and put your previous DNS back (requires administrator)")]
+    Off,
+    #[command(about = "Check offline whether the DNS guard would block a website, without changing anything")]
+    Test {
+        #[arg(value_name = "DOMAIN", help = "Website name or link, e.g. example.com")]
+        domain: String,
+        #[arg(long, help = "Print the result as JSON")]
+        json: bool,
+    },
+    #[command(about = "Show lookups and blocked sites today")]
+    Stats {
+        #[arg(long, help = "Print the statistics as JSON")]
+        json: bool,
     },
 }
 

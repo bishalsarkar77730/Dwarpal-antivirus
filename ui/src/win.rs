@@ -268,7 +268,7 @@ pub fn reveal(path: &Path) {
 pub fn allowed_uri(uri: &str) -> bool {
     let lower = uri.trim().to_ascii_lowercase();
     let schemes = ["ms-settings:", "windowsdefender:"];
-    let sites = ["https://auth.abuse.ch/"];
+    let sites = ["https://auth.abuse.ch/", "https://cybercrime.gov.in/"];
     !lower.contains(['"', ' ', '\n', '\r'])
         && (schemes.iter().any(|s| lower.starts_with(s)) || sites.iter().any(|s| lower.starts_with(s)))
 }

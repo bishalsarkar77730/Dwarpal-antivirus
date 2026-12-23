@@ -268,7 +268,7 @@ pub fn guard(home: Home) {
         thread::sleep(Duration::from_millis(500));
         last_check = Some(Instant::now());
         let Ok(cfg) = home.load_config().map(|c| c.dns) else { continue };
-        if !cfg.locked {
+        if !cfg.locked || super::resolver::active(&home) {
             continue;
         }
         let hijacked: Vec<Adapter> = managed(&cfg).into_iter().filter(|a| drifted(&cfg, a)).collect();

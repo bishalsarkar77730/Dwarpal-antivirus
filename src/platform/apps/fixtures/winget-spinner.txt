@@ -1,0 +1,7 @@
+   -    \    |    /       
+  ████████▒▒▒▒  1.20 MB / 2.40 MB                                        
+[0mName                        Id              Version  Available Source
+---------------------------------------------------------------------
+   -    \    |    /       PuTTY release 0.80 (64-bit) PuTTY.PuTTY     0.80.0.0 0.83.0.0  winget
+[32mMozilla Firefox (x64 en-US) Mozilla.Firefox 128.0    134.0.1   winget[0m
+2 upgrades available.

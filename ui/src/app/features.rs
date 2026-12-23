@@ -29,6 +29,10 @@ pub fn handle(shared: &Arc<Shared>, cmd: &str, args: &Value) -> Result<Value> {
             open_uri(str_arg(args, "uri")?)?;
             Ok(Value::Null)
         }
+        "scan.restart" => {
+            run_cli_admin(shared, &["scan", "--at-restart", "--yes"])?;
+            Ok(Value::Null)
+        }
         "checkup.run" => checkup_run(home),
         "checkup.fix" => checkup_action(shared, "fix", str_arg(args, "id")?),
         "checkup.undo" => checkup_action(shared, "undo", str_arg(args, "id")?),
@@ -88,6 +92,12 @@ pub fn handle(shared: &Arc<Shared>, cmd: &str, args: &Value) -> Result<Value> {
             }
             Ok(Value::Null)
         }
+        c if c.starts_with("snapshots.") => super::snapshots::handle(shared, c, args),
+        c if c.starts_with("apps.") => super::apps::handle(shared, c, args),
+        c if c.starts_with("dnsguard.") => super::dnsguard::handle(shared, c, args),
+        c if c.starts_with("winsec.") => super::winsec::handle(shared, c, args),
+        c if c.starts_with("behavior.") => super::behavior::handle(shared, c, args),
+        c if c.starts_with("runguard.") => super::runguard::handle(shared, c, args),
         _ => bail!("unknown command `{cmd}`"),
     }
 }

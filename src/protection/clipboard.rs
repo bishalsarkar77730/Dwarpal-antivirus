@@ -174,6 +174,8 @@ mod live {
         our_seq: u32,
         signers: HashMap<PathBuf, (Option<SystemTime>, Signer)>,
         state: ClipboardState,
+        full_cfg: crate::config::Config,
+        links: crate::web::links::clip::ClipWatch,
     }
 
     thread_local! {
@@ -189,6 +191,7 @@ mod live {
         let mut state = super::load_state(&home).unwrap_or_default();
         state.active_since = crate::util::now();
         let _ = write_json_atomic(&state_path(&home), &state);
+        let full_cfg = home.load_config().unwrap_or_default();
         GUARD.with(|g| {
             *g.borrow_mut() = Some(Guard {
                 home,
@@ -201,6 +204,8 @@ mod live {
                 our_seq: 0,
                 signers: HashMap::new(),
                 state,
+                full_cfg,
+                links: crate::web::links::clip::ClipWatch::new(),
             })
         });
         info!("clipboard: guard listening");
@@ -228,7 +233,8 @@ mod live {
             if stamp != self.cfg_stamp {
                 self.cfg_stamp = stamp;
                 if let Ok(c) = self.home.load_config() {
-                    self.cfg = c.clipboard;
+                    self.cfg = c.clipboard.clone();
+                    self.full_cfg = c;
                     self.tracker.set_windows(self.cfg.window_ms, self.cfg.background_window_ms);
                 }
             }
@@ -265,9 +271,13 @@ mod live {
                 self.tracker.observe(Change { at_ms: at, ours: true, ..Default::default() });
                 return;
             }
-            let text = match win::read_text(self.hwnd, classify::MAX_TEXT_CHARS) {
-                win::Text::Short(s) => Some(s),
-                win::Text::Long | win::Text::None => None,
+            let read = win::read_text(self.hwnd, crate::web::links::clip::MAX_CHARS);
+            if let win::Text::Short(s) = &read {
+                self.links.observe(&self.home, &self.full_cfg, s);
+            }
+            let text = match read {
+                win::Text::Short(s) if s.chars().count() <= classify::MAX_TEXT_CHARS => Some(s),
+                _ => None,
             };
             let interesting = text.as_deref().and_then(classify).is_some_and(|i| i.valid());
             let owner = owner_pid.filter(|_| interesting).map(win::owner);

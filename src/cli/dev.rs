@@ -34,6 +34,8 @@ impl From<PackageManager> for Manager {
             PackageManager::Yarn => Manager::Yarn,
             PackageManager::Pip => Manager::Pip,
             PackageManager::Cargo => Manager::Cargo,
+            PackageManager::Composer => Manager::Composer,
+            PackageManager::Go => Manager::Go,
         }
     }
 }

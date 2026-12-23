@@ -1,10 +1,15 @@
 use crate::detection::feeds::DetectionConfig;
 use crate::devguard::secrets::SecretsConfig;
 use crate::devguard::typosquat::TyposquatConfig;
+use crate::dns::resolver::ResolverConfig;
 use crate::dns::DnsConfig;
 use crate::firewall::FirewallConfig;
+use crate::platform::apps::AppsConfig;
 use crate::platform::checkup::CheckupConfig;
 use crate::platform::service::ServiceConfig;
+use crate::platform::winsec::WinSecConfig;
+use crate::protection::behavior::runguard::RunGuardConfig;
+use crate::protection::behavior::BehaviorConfig;
 use crate::protection::clipboard::ClipboardConfig;
 use crate::protection::extensions::ExtensionsConfig;
 use crate::protection::idlescan::IdleScanConfig;
@@ -12,6 +17,7 @@ use crate::protection::persistence::PersistenceConfig;
 use crate::protection::privacy::PrivacyConfig;
 use crate::protection::pup::PupConfig;
 use crate::protection::remote::RemoteConfig;
+use crate::protection::snapshots::SnapshotConfig;
 use crate::protection::stealer::StealerConfig;
 use crate::protection::tripwire::TripwireConfig;
 use crate::protection::usb::UsbConfig;
@@ -20,9 +26,51 @@ use crate::web::links::LinkCheckConfig;
 use crate::web::WebConfig;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+const CONFIG_SETTLE: Duration = Duration::from_secs(2);
+const CONFIG_CACHE_SLOTS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+}
+
+static CONFIG_CACHE: Mutex<Option<HashMap<PathBuf, (ConfigStamp, Config)>>> = Mutex::new(None);
+
+fn load_config_cached(path: &Path, now: SystemTime) -> Result<Config> {
+    let Ok(meta) = fs::metadata(path) else { return Ok(Config::default()) };
+    let stamp = ConfigStamp { len: meta.len(), modified: meta.modified().ok(), created: meta.created().ok() };
+    let settled = stamp.modified.is_some_and(|m| now.duration_since(m).is_ok_and(|age| age >= CONFIG_SETTLE));
+    if settled {
+        if let Ok(cache) = CONFIG_CACHE.lock() {
+            if let Some((s, cfg)) = cache.as_ref().and_then(|c| c.get(path)) {
+                if *s == stamp {
+                    return Ok(cfg.clone());
+                }
+            }
+        }
+    }
+    let cfg: Config = read_json(path)?;
+    if let Ok(mut cache) = CONFIG_CACHE.lock() {
+        let map = cache.get_or_insert_with(HashMap::new);
+        if settled {
+            if map.len() >= CONFIG_CACHE_SLOTS && !map.contains_key(path) {
+                map.clear();
+            }
+            map.insert(path.to_path_buf(), (stamp, cfg.clone()));
+        } else {
+            map.remove(path);
+        }
+    }
+    Ok(cfg)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -56,6 +104,12 @@ pub struct Config {
     pub remote: RemoteConfig,
     pub links: LinkCheckConfig,
     pub idle_scan: IdleScanConfig,
+    pub winsec: WinSecConfig,
+    pub snapshots: SnapshotConfig,
+    pub dns_guard: ResolverConfig,
+    pub apps: AppsConfig,
+    pub behavior: BehaviorConfig,
+    pub runguard: RunGuardConfig,
     pub performance: PerformanceConfig,
 }
 
@@ -91,6 +145,12 @@ impl Default for Config {
             remote: RemoteConfig::default(),
             links: LinkCheckConfig::default(),
             idle_scan: IdleScanConfig::default(),
+            winsec: WinSecConfig::default(),
+            snapshots: SnapshotConfig::default(),
+            dns_guard: ResolverConfig::default(),
+            apps: AppsConfig::default(),
+            behavior: BehaviorConfig::default(),
+            runguard: RunGuardConfig::default(),
             performance: PerformanceConfig::default(),
         }
     }
@@ -361,12 +421,7 @@ impl Home {
     }
 
     pub fn load_config(&self) -> Result<Config> {
-        let path = self.config_path();
-        if path.exists() {
-            read_json(&path)
-        } else {
-            Ok(Config::default())
-        }
+        load_config_cached(&self.config_path(), SystemTime::now())
     }
 
     pub fn trust(&self, sha256: &str) -> Result<()> {
@@ -431,5 +486,42 @@ impl Home {
         let mut v = self.cli_args();
         v.push(cmd.into());
         v
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn write_aged(path: &Path, cfg: &Config, age: Duration) {
+        write_json_atomic(path, cfg).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    #[test]
+    fn settled_config_is_served_from_cache_until_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let now = SystemTime::now();
+        assert_eq!(load_config_cached(&path, now).unwrap().heal_interval_secs, Config::default().heal_interval_secs);
+        let a = Config { heal_interval_secs: 111, ..Config::default() };
+        write_aged(&path, &a, Duration::from_secs(600));
+        assert_eq!(load_config_cached(&path, now).unwrap().heal_interval_secs, 111);
+        assert_eq!(load_config_cached(&path, now).unwrap().heal_interval_secs, 111);
+        let b = Config { heal_interval_secs: 222, ..Config::default() };
+        write_aged(&path, &b, Duration::from_secs(300));
+        assert_eq!(load_config_cached(&path, now).unwrap().heal_interval_secs, 222);
+    }
+
+    #[test]
+    fn fresh_writes_are_always_read_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        write_json_atomic(&path, &Config { heal_interval_secs: 7, ..Config::default() }).unwrap();
+        assert_eq!(load_config_cached(&path, SystemTime::now()).unwrap().heal_interval_secs, 7);
+        assert!(!CONFIG_CACHE.lock().unwrap().as_ref().is_some_and(|c| c.contains_key(&path)));
+        write_json_atomic(&path, &Config { heal_interval_secs: 8, ..Config::default() }).unwrap();
+        assert_eq!(load_config_cached(&path, SystemTime::now()).unwrap().heal_interval_secs, 8);
     }
 }

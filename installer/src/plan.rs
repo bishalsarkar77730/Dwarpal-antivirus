@@ -384,12 +384,14 @@ pub struct Facts {
     pub dns_label: String,
     pub projects: Vec<PathBuf>,
     pub db_dir: Option<PathBuf>,
+    pub vault_dir: Option<PathBuf>,
 }
 
 impl Facts {
     pub fn from_config(cfg: &Value) -> Self {
         Self {
             db_dir: configured_db_dir(cfg),
+            vault_dir: cfg["snapshots"]["vault_dir"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from),
             firewall: cfg["firewall"]["enabled"].as_bool().unwrap_or(false),
             dns_managed: cfg["dns"]["v4"].as_array().is_some_and(|a| !a.is_empty()),
             dns_label: cfg["dns"]["label"].as_str().unwrap_or_default().to_string(),

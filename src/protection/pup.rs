@@ -5,7 +5,7 @@ mod remove;
 mod rules;
 
 pub use browser::{BrowserFinding, ResetChange, Roots, BROWSERS};
-pub use programs::{StartupEntry, Task};
+pub use programs::{read_programs, uninstall_roots, Program, StartupEntry, Task};
 pub use remove::{remove, RemoveReport, Runner, SystemRunner};
 pub use rules::Rules;
 

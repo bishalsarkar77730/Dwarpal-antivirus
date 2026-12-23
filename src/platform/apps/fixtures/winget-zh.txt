@@ -1,0 +1,6 @@
+名称           ID             版本      可用      源
+--------------------------------------------------------
+微信           Tencent.WeChat 3.9.10.19 3.9.12.17 winget
+Zoom Workplace Zoom.Zoom      5.16.2    6.3.10    winget
+Git            Git.Git        2.45.0    2.47.1    winget
+3 升级可用。
