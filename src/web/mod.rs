@@ -1,3 +1,5 @@
+pub mod links;
+
 use crate::alerts;
 use crate::config::Home;
 use crate::util::{clear_readonly, read_json, write_atomic, write_json_atomic};
@@ -121,11 +123,11 @@ impl WebState {
 }
 
 fn state_path(home: &Home) -> PathBuf {
-    home.root.join("web-state.json")
+    home.secure_path("web-state.json")
 }
 
 pub fn blocklist_path(home: &Home) -> PathBuf {
-    home.root.join("web-blocklist.txt")
+    home.secure_path("web-blocklist.txt")
 }
 
 pub fn hosts_path() -> PathBuf {
@@ -460,7 +462,7 @@ fn inspect(home: &Home, cfg: &WebConfig, text: &str, elevated: bool, warned: &mu
             let detail = found.iter().map(|h| format!("{} -> {}", h.domain, h.address)).collect::<Vec<_>>().join(", ");
             if elevated {
                 let backup =
-                    home.root.join(format!("hosts-backup-{}.txt", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+                    home.secure_path(&format!("hosts-backup-{}.txt", chrono::Local::now().format("%Y%m%d-%H%M%S")));
                 let _ = fs::write(&backup, text.as_bytes());
                 let cleaned = remove_hijacks(&text);
                 match write_hosts(&cleaned) {

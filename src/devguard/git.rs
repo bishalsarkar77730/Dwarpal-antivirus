@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const SKIP_HOOK_ENV: &str = "DWARPAL_SKIP_HOOK";
+pub const PRE_COMMIT: &str = "pre-commit";
+pub const EXIT_COMMIT_BLOCKED: i32 = 3;
 
 const BEGIN: &str = "# >>> dwarpal devguard >>>";
 const END: &str = "# <<< dwarpal devguard <<<";
-const HOOKS: &[&str] = &["post-merge", "post-checkout", "post-rewrite"];
+const HOOKS: &[&str] = &["post-merge", "post-checkout", "post-rewrite", PRE_COMMIT];
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
@@ -43,6 +45,20 @@ fn git_global(args: &[&str]) -> Result<String> {
 
 pub fn repo_root(dir: &Path) -> Result<PathBuf> {
     Ok(normalize(Path::new(&git(dir, &["rev-parse", "--show-toplevel"]).context("not inside a git repository")?)))
+}
+
+pub fn staged_diff(repo: &Path) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", "core.quotePath=false", "diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"])
+        .args(["-U0", "--diff-filter=ACMR", "--ignore-submodules", "--src-prefix=a/", "--dst-prefix=b/"])
+        .output()
+        .context("running git (is it installed and on PATH?)")?;
+    if !out.status.success() {
+        bail!("git diff --cached failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub fn changed_files(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
@@ -198,15 +214,20 @@ fn strip_block(text: &str) -> String {
     text.to_string()
 }
 
+fn hook_block(hook: &str, exe: &Path, home: &Home) -> String {
+    let call = format!("\"{}\" --home \"{}\" dev hook-run {hook} \"$@\"", sh_path(exe), sh_path(&home.root));
+    if hook == PRE_COMMIT {
+        format!("{BEGIN}\n{call}\nif [ $? -eq {EXIT_COMMIT_BLOCKED} ]; then exit 1; fi\n{END}\n")
+    } else {
+        format!("{BEGIN}\n{call} || true\n{END}\n")
+    }
+}
+
 pub fn write_hooks(dir: &Path, exe: &Path, home: &Home) -> Result<()> {
     fs::create_dir_all(dir)?;
     for hook in HOOKS {
         let path = dir.join(hook);
-        let block = format!(
-            "{BEGIN}\n\"{}\" --home \"{}\" dev hook-run {hook} \"$@\" || true\n{END}\n",
-            sh_path(exe),
-            sh_path(&home.root)
-        );
+        let block = hook_block(hook, exe, home);
         let existing = strip_block(&fs::read_to_string(&path).unwrap_or_default());
         let content = match existing.split_once('\n') {
             Some((first, rest)) if first.starts_with("#!") => {
@@ -273,6 +294,14 @@ pub fn global_hooks_installed() -> bool {
         .is_some_and(|text| text.contains(BEGIN))
 }
 
+pub fn hook_installed(dir: &Path, hook: &str) -> bool {
+    fs::read_to_string(dir.join(hook)).is_ok_and(|text| text.contains(BEGIN))
+}
+
+pub fn global_commit_hook_installed() -> bool {
+    global_template().is_some_and(|t| hook_installed(&t.join("hooks"), PRE_COMMIT))
+}
+
 pub fn uninstall_global(home: &Home) -> Result<()> {
     if let Some(template) = global_template() {
         remove_hooks(&template.join("hooks"))?;
@@ -309,5 +338,29 @@ mod tests {
         let with = format!("#!/bin/sh\n{BEGIN}\nx\n{END}\necho existing\n");
         assert_eq!(strip_block(&with), original);
         assert_eq!(strip_block(original), original);
+    }
+
+    #[test]
+    fn pre_commit_block_propagates_only_the_block_code() {
+        let home = Home { root: PathBuf::from("C:/h") };
+        let block = hook_block(PRE_COMMIT, Path::new("C:/bin/dwarpal.exe"), &home);
+        assert!(block.contains("dev hook-run pre-commit"));
+        assert!(block.contains(&format!("if [ $? -eq {EXIT_COMMIT_BLOCKED} ]; then exit 1; fi")));
+        assert!(!block.contains("|| true"));
+        let other = hook_block("post-merge", Path::new("C:/bin/dwarpal.exe"), &home);
+        assert!(other.contains("|| true"));
+        let script = format!("#!/bin/sh\n{block}echo existing\n");
+        assert_eq!(strip_block(&script), "#!/bin/sh\necho existing\n");
+    }
+
+    #[test]
+    fn write_and_remove_includes_pre_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home { root: dir.path().join("home") };
+        let hooks = dir.path().join("hooks");
+        write_hooks(&hooks, Path::new("dwarpal"), &home).unwrap();
+        assert!(hook_installed(&hooks, PRE_COMMIT));
+        assert_eq!(remove_hooks(&hooks).unwrap(), HOOKS.len());
+        assert!(!hooks.join(PRE_COMMIT).exists());
     }
 }

@@ -2,5 +2,6 @@
 
 #[cfg(windows)]
 pub mod shell;
+pub mod text;
 #[cfg(windows)]
 pub mod win;

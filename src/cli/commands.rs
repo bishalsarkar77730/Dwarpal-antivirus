@@ -1,5 +1,8 @@
 use super::args::{Cli, Command, DevCmd, ProtectCmd, QuarantineCmd, SigCmd, WatchCmd};
-use super::{db, dev, dns, persistence, secrets, service, system, tripwire, usb, web};
+use super::{
+    checkup, clipboard, db, dev, dns, extensions, idlescan, link, persistence, privacy, pup, remote, secrets, stealer,
+    system, tripwire, usb, web,
+};
 use anyhow::{bail, Result};
 use dwarpal::alerts;
 use dwarpal::config::{Config, Home};
@@ -8,6 +11,7 @@ use dwarpal::detection::{Scanner, SignatureFile, Verdict};
 use dwarpal::firewall::FirewallState;
 use dwarpal::logging;
 use dwarpal::platform::{autostart, process_alive, spawn_background};
+use dwarpal::protection::quarantine::Store;
 use dwarpal::protection::{Quarantine, Vault};
 use dwarpal::runtime::engine;
 use dwarpal::runtime::guardian::{self, Integrity};
@@ -21,13 +25,14 @@ use std::time::{Duration, Instant};
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILURE: i32 = 1;
 pub const EXIT_THREATS: i32 = 2;
+pub const EXIT_NEEDS_ADMIN: i32 = 5;
 
 pub fn run(cli: Cli) -> Result<i32> {
     let command = match cli.command {
         Command::Dev(DevCmd::HookRun { kind, args }) => return Ok(dev::hook_run(cli.home, &kind, &args)),
         other => other,
     };
-    let home = Home::resolve(cli.home)?;
+    let home = Home::resolve_with(cli.home, cli.secure_root)?;
     match command {
         Command::Engine { supervised } => {
             logging::init(&home, "engine", !supervised);
@@ -50,6 +55,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 Command::Heal => heal(&home),
                 Command::Quarantine(cmd) => quarantine(&home, cmd),
                 Command::Watch(cmd) => watch(&home, cmd),
+                Command::Config(cmd) => super::config::run(&home, cmd),
                 Command::Sig(cmd) => sig(&home, cmd),
                 Command::Dev(cmd) => dev::run(&home, cmd),
                 Command::Firewall(cmd) => system::firewall(&home, cmd),
@@ -61,7 +67,16 @@ pub fn run(cli: Cli) -> Result<i32> {
                 Command::Persistence(cmd) => persistence::run(&home, cmd),
                 Command::Usb(cmd) => usb::run(&home, cmd),
                 Command::Secrets(cmd) => secrets::run(&home, cmd),
-                Command::Service(cmd) => service::run(&home, cmd),
+                Command::Service(cmd) => super::service::run(&home, cmd),
+                Command::IdleScan(cmd) => idlescan::run(&home, cmd),
+                Command::Pup(cmd) => pup::run(&home, cmd),
+                Command::Remote(cmd) => remote::run(&home, cmd),
+                Command::Link(cmd) => link::run(&home, cmd),
+                Command::Extensions(cmd) => extensions::run(&home, cmd),
+                Command::Clipboard(cmd) => clipboard::run(&home, cmd),
+                Command::Privacy(cmd) => privacy::run(&home, cmd),
+                Command::Checkup(cmd) => checkup::run(&home, cmd),
+                Command::Stealer(cmd) => stealer::run(&home, cmd),
                 Command::Alerts { limit, clear } => show_alerts(&home, limit, clear),
                 Command::Install => install(&home),
                 Command::Stop => stop(&home),
@@ -217,21 +232,42 @@ fn heal(home: &Home) -> Result<i32> {
 fn quarantine(home: &Home, cmd: QuarantineCmd) -> Result<i32> {
     let q = Quarantine::new(home);
     match cmd {
-        QuarantineCmd::List => {
+        QuarantineCmd::List { json } => {
             let entries = q.list()?;
+            if json {
+                let writable: Vec<(Store, bool)> =
+                    q.dirs().into_iter().map(|(s, d)| (s, dwarpal::platform::secure::can_write(&d))).collect();
+                let list: Vec<serde_json::Value> = entries
+                    .iter()
+                    .map(|e| {
+                        let mut v = serde_json::to_value(e).unwrap_or_default();
+                        let ok = writable.iter().any(|(s, w)| *s == e.store && *w);
+                        v["needs_admin"] = serde_json::json!(e.store == Store::Protected && !ok);
+                        v
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&list)?);
+                return Ok(EXIT_OK);
+            }
             if entries.is_empty() {
                 println!("Quarantine is empty.");
             }
             for e in entries {
-                println!("{}  {}  {}  {}", e.id, e.quarantined_at, e.threat, e.original_path.display());
+                println!(
+                    "{}  {}  {}  {}  [{}]",
+                    e.id,
+                    e.quarantined_at,
+                    e.threat,
+                    e.original_path.display(),
+                    e.store.label()
+                );
             }
         }
         QuarantineCmd::Restore { id, force, trust } => {
             if trust {
-                let sha = q.list()?.into_iter().find(|e| e.id == id).map(|e| e.sha256);
-                if let Some(sha) = sha {
-                    home.trust(&sha)?;
-                }
+                let entry = q.get(&id)?;
+                home.require_secure_write("Trusting a file")?;
+                home.trust(&entry.sha256)?;
             }
             let e = q.restore(&id, force)?;
             println!("Restored {}", e.original_path.display());
@@ -327,6 +363,24 @@ fn running_pid(path: &std::path::Path) -> Option<u32> {
 
 fn start(home: &Home, background: bool) -> Result<i32> {
     let _ = fs::remove_file(home.stop_flag());
+    if dwarpal::platform::service::query().is_some() {
+        logging::init(home, "cli", true);
+        return match dwarpal::platform::service::start() {
+            Ok(dwarpal::platform::service::Started::Already) => {
+                println!("Dwarpal is already running as a Windows service.");
+                Ok(EXIT_OK)
+            }
+            Ok(dwarpal::platform::service::Started::Now) => {
+                println!("Dwarpal protection started (Windows service).");
+                Ok(EXIT_OK)
+            }
+            Err(e) if dwarpal::platform::service::needs_admin(&e) => {
+                eprintln!("error: {e:#}. Starting the Dwarpal service needs administrator rights on this PC.");
+                Ok(EXIT_NEEDS_ADMIN)
+            }
+            Err(e) => Err(e),
+        };
+    }
     if let Some(pid) = running_pid(&home.guardian_pid_file()) {
         println!("Dwarpal is already running (guardian pid {pid}).");
         return Ok(EXIT_OK);
@@ -347,6 +401,30 @@ fn start(home: &Home, background: bool) -> Result<i32> {
 }
 
 fn stop(home: &Home) -> Result<i32> {
+    let svc = dwarpal::platform::service::query();
+    let user_mode = running_pid(&home.guardian_pid_file()).is_some()
+        || (svc.is_none() && running_pid(&home.engine_pid_file()).is_some());
+    if let Some(st) = &svc {
+        if st.state != dwarpal::platform::service::State::Stopped {
+            match dwarpal::platform::service::stop() {
+                Ok(_) => println!("The Dwarpal service stopped."),
+                Err(e) if dwarpal::platform::service::needs_admin(&e) => {
+                    eprintln!(
+                        "error: Dwarpal runs as a protected Windows service, and only an administrator can stop it. \
+                         Run `dwarpal stop` from an administrator terminal, or confirm the Windows permission prompt."
+                    );
+                    return Ok(EXIT_NEEDS_ADMIN);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !user_mode {
+            if st.state == dwarpal::platform::service::State::Stopped {
+                println!("Dwarpal is not running.");
+            }
+            return Ok(EXIT_OK);
+        }
+    }
     fs::write(home.stop_flag(), b"stop")?;
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
@@ -374,9 +452,29 @@ fn status(home: &Home) -> Result<i32> {
     let m = Vault::new(home, &cfg).load()?;
     let quarantined = Quarantine::new(home).list()?.len();
 
+    let svc = dwarpal::platform::service::query();
     println!("Home        : {}", home.root.display());
-    println!("Guardian    : {}", state(running_pid(&home.guardian_pid_file())));
-    println!("Engine      : {}", state(running_pid(&home.engine_pid_file())));
+    match &svc {
+        Some(s) => {
+            println!("Protection  : Windows service {}", super::service::describe(s));
+            let pid = running_pid(&home.guardian_pid_file());
+            if pid.is_some() {
+                println!("Guardian    : {}", state(pid));
+            } else {
+                println!("Guardian    : not needed (Windows restarts the service if it stops)");
+            }
+            let engine_pid = s
+                .pid
+                .filter(|_| s.state == dwarpal::platform::service::State::Running)
+                .or_else(|| running_pid(&home.engine_pid_file()));
+            println!("Engine      : {}", state(engine_pid));
+        }
+        None => {
+            println!("Protection  : user mode (no Windows service)");
+            println!("Guardian    : {}", state(running_pid(&home.guardian_pid_file())));
+            println!("Engine      : {}", state(running_pid(&home.engine_pid_file())));
+        }
+    }
     println!("Binary      : {integrity}");
     println!("Signatures  : {h} hashes, {p} patterns, {x} heuristics");
     println!("Protected   : {} folders, {} files", m.roots.len(), m.files.len());
@@ -411,7 +509,17 @@ fn status(home: &Home) -> Result<i32> {
             "off".into()
         }
     );
-    println!("Autostart   : {}", if autostart::is_enabled() { "on" } else { "off" });
+    let service_auto = svc.as_ref().is_some_and(|s| s.automatic == Some(true));
+    println!(
+        "Autostart   : {}",
+        if service_auto {
+            "on (Windows service)"
+        } else if autostart::is_enabled() {
+            "on (logon task)"
+        } else {
+            "off"
+        }
+    );
     println!("Alerts      : {} in log", alerts::recent(home, usize::MAX).len());
     Ok(EXIT_OK)
 }

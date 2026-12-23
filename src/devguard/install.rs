@@ -404,6 +404,7 @@ fn cargo(guard: &DevGuard, cwd: &Path, args: &[String], opts: Options) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devguard::typosquat;
 
     #[test]
     fn typed_names_skip_flag_values() {
@@ -420,6 +421,19 @@ mod tests {
         assert_eq!(npm_package_root(p).unwrap(), Path::new("/p/node_modules/@s/x"));
         let p = Path::new("/p/node_modules/a/node_modules/b/i.js");
         assert_eq!(npm_package_root(p).unwrap(), Path::new("/p/node_modules/a/node_modules/b"));
+    }
+
+    #[test]
+    fn typosquats_block_before_anything_is_installed() {
+        let args: Vec<String> = ["install", "reqeusts==2.0", "requests"].iter().map(|s| s.to_string()).collect();
+        let typed = typed_specs(Manager::Pip, &strip_verb(&args));
+        let report = Report {
+            findings: typosquat::findings(&typed, &typosquat::TyposquatConfig::default()),
+            ..Default::default()
+        };
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        assert!(!report.is_clean());
+        assert!(report.findings[0].reasons[0].contains("Did you mean `requests`?"));
     }
 
     #[test]

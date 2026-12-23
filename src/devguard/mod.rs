@@ -5,6 +5,7 @@ pub mod install;
 pub mod intel;
 pub mod rules;
 pub mod secrets;
+pub mod typosquat;
 
 use crate::config::{Config, Home};
 use crate::detection::{Scanner, SignatureFile, Verdict};
@@ -114,6 +115,7 @@ pub struct DevGuard {
     scanner: Scanner,
     rules: rules::CodeRules,
     intel: Intel,
+    squat: typosquat::TyposquatConfig,
     block: u32,
     warn: u32,
 }
@@ -125,6 +127,7 @@ impl DevGuard {
             scanner: Scanner::new(home, cfg)?,
             rules: rules::CodeRules::new()?,
             intel: Intel::new(home, cfg, offline, &sigs.packages),
+            squat: cfg.typosquat.clone(),
             block: cfg.dev.block_score,
             warn: cfg.dev.warn_score,
         })
@@ -241,19 +244,8 @@ impl DevGuard {
             report.vulnerable.push(Vulnerable { package: dep.to_string(), advisories });
         }
         report.notes.extend(intel.errors);
-        for dep in direct {
-            if let Some(target) = self.intel.typosquat(dep) {
-                report.findings.push(Finding {
-                    subject: dep.to_string(),
-                    severity: Severity::Warning,
-                    score: 30,
-                    reasons: vec![format!(
-                        "name is one typo away from the popular package `{target}` (possible typosquat)"
-                    )],
-                    path: None,
-                });
-            }
-        }
+        report.findings.extend(typosquat::findings(direct, &self.squat));
+        report.sort();
         report
     }
 }

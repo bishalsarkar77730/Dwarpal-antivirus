@@ -1,4 +1,4 @@
-use crate::win::{style_window, transparency_enabled};
+use crate::win::{cloak, set_transitions, style_window, transparency_enabled};
 use anyhow::Result;
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -11,6 +11,7 @@ use wry::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use wry::http::{Request, Response, StatusCode};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion";
 const ORIGINS: [&str; 2] = ["http://dwarpal.localhost/", "dwarpal://localhost/"];
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
                    font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; \
@@ -41,6 +42,7 @@ pub struct Surface {
     pub window: Window,
     backdrop: &'static str,
     revealed: std::cell::Cell<bool>,
+    dark: std::cell::Cell<bool>,
     _context: WebContext,
 }
 
@@ -62,13 +64,15 @@ impl Surface {
 
     pub fn reveal(&self) {
         if !self.revealed.replace(true) {
-            self.window.set_visible(true);
+            uncloak_quietly(self.window.hwnd());
             self.window.set_focus();
         }
     }
 
     pub fn bring_forward(&self) {
-        self.revealed.set(true);
+        if !self.revealed.replace(true) {
+            uncloak_quietly(self.window.hwnd());
+        }
         self.window.set_visible(true);
         self.window.set_minimized(false);
         self.window.set_focus();
@@ -110,6 +114,12 @@ impl Surface {
     }
 
     pub fn set_dark(&self, dark: bool) {
+        if self.dark.replace(dark) == dark {
+            return;
+        }
+        if self.backdrop == "solid" {
+            let _ = self.webview.set_background_color(solid_color(dark));
+        }
         self.window.set_theme(Some(theme_of(dark)));
         style_window(self.window.hwnd(), dark);
         match self.backdrop {
@@ -124,11 +134,25 @@ impl Surface {
     }
 }
 
+fn uncloak_quietly(hwnd: isize) {
+    set_transitions(hwnd, false);
+    cloak(hwnd, false);
+    set_transitions(hwnd, true);
+}
+
 fn theme_of(dark: bool) -> Theme {
     if dark {
         Theme::Dark
     } else {
         Theme::Light
+    }
+}
+
+fn solid_color(dark: bool) -> (u8, u8, u8, u8) {
+    if dark {
+        (31, 32, 35, 255)
+    } else {
+        (243, 243, 243, 255)
     }
 }
 
@@ -187,6 +211,7 @@ pub fn open<T: 'static>(
     spec: Spec,
     ipc: impl Fn(String) + 'static,
 ) -> Result<Surface> {
+    let glass = transparency_enabled();
     let window = WindowBuilder::new()
         .with_title(spec.title)
         .with_theme(Some(theme_of(spec.dark)))
@@ -195,14 +220,13 @@ pub fn open<T: 'static>(
         .with_resizable(true)
         .with_maximizable(true)
         .with_decorations(false)
-        .with_transparent(true)
+        .with_transparent(glass)
         .with_undecorated_shadow(true)
         .with_visible(false)
         .with_window_icon(Icon::from_resource(1, None).ok())
         .build(target)?;
     fit_and_center(&window, spec.width, spec.height);
     style_window(window.hwnd(), spec.dark);
-    let glass = transparency_enabled();
     let backdrop = if glass && apply_mica(&window, Some(spec.dark)).is_ok() {
         "mica"
     } else if glass && apply_acrylic(&window, Some(acrylic_tint(spec.dark))).is_ok() {
@@ -222,8 +246,8 @@ pub fn open<T: 'static>(
     let webview = WebViewBuilder::new_with_web_context(&mut context)
         .with_custom_protocol("dwarpal".into(), move |_id, req| serve(assets, req))
         .with_url("dwarpal://localhost/index.html")
-        .with_transparent(true)
-        .with_background_color((0, 0, 0, 0))
+        .with_transparent(backdrop != "solid")
+        .with_background_color(if backdrop == "solid" { solid_color(spec.dark) } else { (0, 0, 0, 0) })
         .with_initialization_script(boot_script)
         .with_ipc_handler(move |req: Request<String>| {
             if trusted_origin(&req.uri().to_string()) {
@@ -233,9 +257,19 @@ pub fn open<T: 'static>(
         .with_navigation_handler(|url| trusted_origin(&url))
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_devtools(cfg!(debug_assertions))
+        .with_additional_browser_args(BROWSER_ARGS)
         .with_hotkeys_zoom(false)
         .with_browser_accelerator_keys(false)
         .with_default_context_menus(false)
         .build(&window)?;
-    Ok(Surface { webview, window, backdrop, revealed: std::cell::Cell::new(false), _context: context })
+    cloak(window.hwnd(), true);
+    window.set_visible(true);
+    Ok(Surface {
+        webview,
+        window,
+        backdrop,
+        revealed: std::cell::Cell::new(false),
+        dark: std::cell::Cell::new(spec.dark),
+        _context: context,
+    })
 }

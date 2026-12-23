@@ -158,7 +158,7 @@ fn incoming_commits_are_scanned_before_integration() {
     assert!(good.b.join("lib/util.js").is_file());
 }
 
-const HOOK_NAMES: [&str; 3] = ["post-merge", "post-checkout", "post-rewrite"];
+const HOOK_NAMES: [&str; 4] = ["post-merge", "post-checkout", "post-rewrite", "pre-commit"];
 
 #[test]
 fn hooks_install_and_remove_cleanly() {
@@ -170,7 +170,7 @@ fn hooks_install_and_remove_cleanly() {
     for h in HOOK_NAMES {
         assert!(dir.join(h).is_file(), "{h} missing");
     }
-    assert_eq!(git::remove_hooks(&dir).unwrap(), 3);
+    assert_eq!(git::remove_hooks(&dir).unwrap(), 4);
     for h in HOOK_NAMES {
         assert!(!dir.join(h).exists(), "{h} left behind");
     }
@@ -186,7 +186,7 @@ fn hooks_preserve_existing_scripts() {
     let installed = fs::read_to_string(dir.join("post-merge")).unwrap();
     assert!(installed.contains("echo hi") && installed.contains("hook-run"));
 
-    assert_eq!(git::remove_hooks(&dir).unwrap(), 3);
+    assert_eq!(git::remove_hooks(&dir).unwrap(), 4);
     let kept = fs::read_to_string(dir.join("post-merge")).unwrap();
     assert!(kept.starts_with("#!/bin/sh"));
     assert!(kept.contains("echo hi"));

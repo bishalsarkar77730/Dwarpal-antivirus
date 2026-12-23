@@ -12,11 +12,18 @@ pub const RELOCATED_FLAG: &str = "--relocated";
 pub const RELOCATION_PREFIX: &str = "dwarpal-uninstall-";
 pub const DOCS_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 pub const DOCS_BUDGET: Duration = Duration::from_secs(2);
+pub const UPDATE_FLAG: &str = "--update";
+pub const DB_NEEDED: u64 = 2 * dwarpal::detection::location::NEEDED_BYTES;
+pub const DB_SIZE: u64 = dwarpal::detection::location::STEADY_BYTES;
+pub const DB_SPARE_MIN: u64 = 2 * 1024 * 1024 * 1024;
+pub const DB_MARKER: &str = ".dwarpal-db";
+pub const SECURE_LABEL: &str = "Locking Dwarpal's settings so only administrators can change them";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Install,
     Uninstall,
+    Update,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,7 +37,13 @@ pub fn parse_launch(exe: &Path, args: &[String]) -> Launch {
     let has = |flag: &str| args.iter().any(|a| a.eq_ignore_ascii_case(flag));
     let named = exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("uninstall.exe"));
     Launch {
-        mode: if named || has("--uninstall") { Mode::Uninstall } else { Mode::Install },
+        mode: if named || has("--uninstall") {
+            Mode::Uninstall
+        } else if has(UPDATE_FLAG) {
+            Mode::Update
+        } else {
+            Mode::Install
+        },
         silent: has("--silent"),
         relocated: has(RELOCATED_FLAG),
     }
@@ -61,6 +74,7 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 pub struct Layout {
     pub program_dir: PathBuf,
     pub home: PathBuf,
+    pub secure: PathBuf,
     pub start_menu: PathBuf,
     pub public_desktop: PathBuf,
 }
@@ -70,6 +84,7 @@ impl Layout {
         Self {
             program_dir: program_files.join("Dwarpal"),
             home: local_app_data.join("Dwarpal"),
+            secure: program_data.join("Dwarpal"),
             start_menu: program_data.join("Microsoft").join("Windows").join("Start Menu").join("Programs"),
             public_desktop: public.join("Desktop"),
         }
@@ -118,6 +133,29 @@ impl Layout {
         out.extend(args.iter().map(|a| a.to_string()));
         out
     }
+
+    pub fn secure_args(&self, args: &[&str]) -> Vec<String> {
+        let mut out = vec![
+            "--home".to_string(),
+            self.home.display().to_string(),
+            "--secure-root".to_string(),
+            self.secure.display().to_string(),
+        ];
+        out.extend(args.iter().map(|a| a.to_string()));
+        out
+    }
+
+    pub fn secure_config(&self) -> PathBuf {
+        self.secure.join("config.json")
+    }
+
+    pub fn config_sources(&self) -> [PathBuf; 2] {
+        [self.secure_config(), self.home.join("config.json")]
+    }
+
+    pub fn db_fallback(&self) -> PathBuf {
+        self.secure.join("db")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,11 +194,16 @@ pub fn ps_quote(s: &str) -> String {
 }
 
 pub fn shortcut_script(link: &Path, target: &Path, description: &str) -> String {
+    shortcut_script_with_args(link, target, description, "")
+}
+
+pub fn shortcut_script_with_args(link: &Path, target: &Path, description: &str, arguments: &str) -> String {
     let target_s = target.display().to_string();
     let dir = target.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    let arguments = if arguments.is_empty() { String::new() } else { format!("$s.Arguments={};", ps_quote(arguments)) };
     format!(
         "$ErrorActionPreference='Stop';$s=(New-Object -ComObject WScript.Shell).CreateShortcut({});\
-         $s.TargetPath={};$s.WorkingDirectory={};$s.IconLocation={};$s.Description={};$s.Save()",
+         $s.TargetPath={};$s.WorkingDirectory={};$s.IconLocation={};$s.Description={};{arguments}$s.Save()",
         ps_quote(&link.display().to_string()),
         ps_quote(&target_s),
         ps_quote(&dir),
@@ -325,11 +368,12 @@ impl InstallOptions {
 pub struct UninstallOptions {
     pub purge: bool,
     pub dns_reset: bool,
+    pub delete_db: bool,
 }
 
 impl Default for UninstallOptions {
     fn default() -> Self {
-        Self { purge: true, dns_reset: false }
+        Self { purge: true, dns_reset: false, delete_db: true }
     }
 }
 
@@ -339,11 +383,13 @@ pub struct Facts {
     pub dns_managed: bool,
     pub dns_label: String,
     pub projects: Vec<PathBuf>,
+    pub db_dir: Option<PathBuf>,
 }
 
 impl Facts {
     pub fn from_config(cfg: &Value) -> Self {
         Self {
+            db_dir: configured_db_dir(cfg),
             firewall: cfg["firewall"]["enabled"].as_bool().unwrap_or(false),
             dns_managed: cfg["dns"]["v4"].as_array().is_some_and(|a| !a.is_empty()),
             dns_label: cfg["dns"]["label"].as_str().unwrap_or_default().to_string(),
@@ -370,6 +416,7 @@ pub fn install_steps(opts: &InstallOptions) -> Vec<Step> {
     let mut v = vec![
         step("prepare", "Closing any running version", false),
         step("files", "Copying Dwarpal to Program Files", true),
+        step("secure", SECURE_LABEL, false),
         step("engine", "Setting up the protection engine", true),
         step(
             "shortcuts",
@@ -395,6 +442,26 @@ pub fn install_steps(opts: &InstallOptions) -> Vec<Step> {
     v
 }
 
+pub fn install_steps_with_db(opts: &InstallOptions) -> Vec<Step> {
+    let mut v = install_steps(opts);
+    let at = v.iter().position(|s| s.id == "engine").map_or(v.len(), |i| i + 1);
+    v.insert(at, step("database", "Preparing the detection database folder", false));
+    v
+}
+
+pub fn update_steps() -> Vec<Step> {
+    vec![
+        step("prepare", "Stopping protection", false),
+        step("files", "Replacing program files", true),
+        step("secure", SECURE_LABEL, false),
+        step("engine", "Updating the protection engine", true),
+        step("service", "Refreshing the Windows service", false),
+        step("register", "Updating Installed apps", false),
+        step("start", "Starting protection", false),
+        step("app", "Reopening Dwarpal", false),
+    ]
+}
+
 pub fn uninstall_steps(opts: &UninstallOptions, facts: &Facts) -> Vec<Step> {
     let mut v = vec![step("stop", "Stopping protection", false), step("app", "Closing the Dwarpal app", false)];
     if facts.firewall {
@@ -410,11 +477,222 @@ pub fn uninstall_steps(opts: &UninstallOptions, facts: &Facts) -> Vec<Step> {
     v.push(step("hooks", "Removing git protection hooks", false));
     v.push(step("shortcuts", "Removing shortcuts", false));
     v.push(step("register", "Removing Dwarpal from Installed apps", false));
+    if opts.delete_db && facts.db_dir.is_some() {
+        v.push(step("database", "Deleting the detection database", false));
+    }
     if opts.purge {
         v.push(step("data", "Deleting settings, history and quarantine", false));
     }
     v.push(step("files", "Removing program files", false));
     v
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriveKind {
+    Fixed,
+    Removable,
+    Network,
+    Optical,
+    Ram,
+    Unknown,
+}
+
+impl DriveKind {
+    pub fn from_raw(kind: u32) -> Self {
+        match kind {
+            2 => DriveKind::Removable,
+            3 => DriveKind::Fixed,
+            4 => DriveKind::Network,
+            5 => DriveKind::Optical,
+            6 => DriveKind::Ram,
+            _ => DriveKind::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Drive {
+    pub letter: char,
+    pub kind: DriveKind,
+    pub free: u64,
+}
+
+impl Drive {
+    pub fn root(&self) -> PathBuf {
+        PathBuf::from(format!("{}:\\", self.letter))
+    }
+}
+
+pub fn drive_letter(path: &Path) -> Option<char> {
+    let s = path.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let mut chars = s.chars();
+    let letter = chars.next()?.to_ascii_uppercase();
+    (letter.is_ascii_alphabetic() && chars.next() == Some(':')).then_some(letter)
+}
+
+pub fn default_db_dir(drives: &[Drive], system: char, fallback: &Path) -> PathBuf {
+    let system = system.to_ascii_uppercase();
+    let fixed: Vec<&Drive> = drives.iter().filter(|d| d.kind == DriveKind::Fixed).collect();
+    let spare = fixed.iter().any(|d| d.letter.to_ascii_uppercase() != system && d.free >= DB_SPARE_MIN);
+    let best = fixed
+        .into_iter()
+        .filter(|d| !(spare && d.letter.to_ascii_uppercase() == system))
+        .max_by(|a, b| a.free.cmp(&b.free).then(b.letter.cmp(&a.letter)));
+    match best {
+        Some(d) if d.letter.to_ascii_uppercase() != system => d.root().join("Dwarpal").join("db"),
+        _ => fallback.to_path_buf(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FolderFacts {
+    pub exists: bool,
+    pub empty: bool,
+    pub ours: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DbIssue {
+    pub message: String,
+    pub suggestion: Option<PathBuf>,
+}
+
+fn issue(message: impl Into<String>, suggestion: Option<PathBuf>) -> DbIssue {
+    DbIssue { message: message.into(), suggestion }
+}
+
+fn under(path: &Path, dir: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let (p, d) = (norm(path), norm(dir));
+    !d.is_empty() && (p == d || p.starts_with(&format!("{d}\\")))
+}
+
+pub fn check_db_dir(
+    dir: &Path,
+    drive: Option<&Drive>,
+    folder: FolderFacts,
+    protected: &[PathBuf],
+) -> Result<(), DbIssue> {
+    check_db_dir_within(dir, drive, folder, protected, None)
+}
+
+pub fn check_db_dir_within(
+    dir: &Path,
+    drive: Option<&Drive>,
+    folder: FolderFacts,
+    protected: &[PathBuf],
+    own: Option<&Path>,
+) -> Result<(), DbIssue> {
+    let text = dir.to_string_lossy();
+    if text.starts_with(r"\\") && !text.starts_with(r"\\?\") {
+        return Err(issue("Network folders can't hold the database. Pick a folder on a drive inside this PC.", None));
+    }
+    let Some(letter) = drive_letter(dir).filter(|_| dir.is_absolute()) else {
+        return Err(issue("Pick a folder on a drive inside this PC.", None));
+    };
+    let Some(drive) = drive.filter(|d| d.letter.eq_ignore_ascii_case(&letter)) else {
+        return Err(issue(format!("Drive {letter}: isn't available."), None));
+    };
+    let root = drive.root();
+    let suggested = Some(root.join("Dwarpal"));
+    match drive.kind {
+        DriveKind::Fixed => {}
+        DriveKind::Removable => {
+            return Err(issue(
+                format!("{letter}: is a removable drive. Protection would break whenever it's unplugged."),
+                None,
+            ))
+        }
+        DriveKind::Network => {
+            return Err(issue("Network drives can't hold the database. Pick a drive inside this PC.", None))
+        }
+        _ => return Err(issue(format!("{letter}: can't be used. Pick a hard drive or SSD inside this PC."), None)),
+    }
+    if dir.components().count() <= 2 {
+        return Err(issue("Pick a folder rather than the whole drive.", suggested));
+    }
+    let inside_own = own.is_some_and(|o| under(dir, o) && !same_path(dir, o));
+    if !inside_own && protected.iter().any(|p| under(dir, p)) {
+        return Err(issue("Windows and program folders can't be used. Pick a folder of its own.", suggested));
+    }
+    if folder.exists && !folder.empty && !folder.ours && !inside_own {
+        return Err(issue(
+            "This folder already has other files in it. Pick an empty folder, so removing Dwarpal never touches your files.",
+            Some(dir.join("Dwarpal")),
+        ));
+    }
+    if !folder.ours && drive.free < DB_NEEDED {
+        return Err(issue(
+            format!(
+                "Only {} is free on {letter}:, and the database needs about {}.",
+                human_size(drive.free),
+                human_size(DB_NEEDED)
+            ),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+pub fn configured_db_dir(cfg: &Value) -> Option<PathBuf> {
+    cfg["detection"]["data_dir"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+pub fn with_db_location(cfg: Value, dir: &Path) -> Value {
+    let mut cfg = if cfg.is_object() { cfg } else { json!({}) };
+    if !cfg["detection"].is_object() {
+        cfg["detection"] = json!({});
+    }
+    cfg["detection"]["data_dir"] = json!(dir.display().to_string());
+    cfg["detection"]["location_confirmed"] = json!(true);
+    cfg
+}
+
+pub fn is_under(path: &Path, dir: &Path) -> bool {
+    under(path, dir)
+}
+
+pub fn db_dir_or_default(cfg: &Value, defaults: &[PathBuf]) -> Option<PathBuf> {
+    configured_db_dir(cfg).or_else(|| defaults.iter().find(|d| d.is_dir()).cloned())
+}
+
+pub fn remove_except(dir: &Path, keep: Option<&Path>) -> std::io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let keep = keep.filter(|k| under(k, dir));
+    let Some(keep) = keep.filter(|_| meta.is_dir() && !meta.file_type().is_symlink()) else {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            std::fs::remove_dir_all(dir)?;
+        } else if meta.is_dir() {
+            std::fs::remove_dir(dir)?;
+        } else {
+            std::fs::remove_file(dir)?;
+        }
+        return Ok(false);
+    };
+    if same_path(dir, keep) {
+        return Ok(true);
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        remove_except(&path, Some(keep))?;
+    }
+    Ok(true)
+}
+
+pub fn db_removable(dir: &Path, has_marker: bool) -> bool {
+    if dir.components().count() <= 2 || !dir.is_absolute() {
+        return false;
+    }
+    let name = |p: Option<&Path>| {
+        p.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+    };
+    has_marker || name(Some(dir)) == "dwarpal" || (name(Some(dir)) == "db" && name(dir.parent()) == "dwarpal")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -542,6 +820,19 @@ mod tests {
             PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Dwarpal.lnk")
         );
         assert_eq!(l.desktop_link(), PathBuf::from(r"C:\Users\Public\Desktop\Dwarpal.lnk"));
+        assert_eq!(l.secure, PathBuf::from(r"C:\ProgramData\Dwarpal"));
+        assert_eq!(l.secure_config(), PathBuf::from(r"C:\ProgramData\Dwarpal\config.json"));
+        assert_eq!(l.config_sources()[1], PathBuf::from(r"C:\Users\ana\AppData\Local\Dwarpal\config.json"));
+        assert_eq!(
+            l.secure_args(&["init"]),
+            args(&[
+                "--home",
+                r"C:\Users\ana\AppData\Local\Dwarpal",
+                "--secure-root",
+                r"C:\ProgramData\Dwarpal",
+                "init"
+            ])
+        );
         assert_eq!(l.run_command(), r#""C:\Program Files\Dwarpal\dwarpal-ui.exe" --tray"#);
         assert_eq!(
             l.cli_args(&["dev", "hooks", "install", "--global"]),
@@ -665,6 +956,7 @@ mod tests {
             [
                 "prepare",
                 "files",
+                "secure",
                 "engine",
                 "shortcuts",
                 "register",
@@ -686,7 +978,7 @@ mod tests {
             adguard: false,
             desktop: false,
         };
-        assert_eq!(ids(&none), ["prepare", "files", "engine", "shortcuts", "register", "autostart", "start"]);
+        assert_eq!(ids(&none), ["prepare", "files", "secure", "engine", "shortcuts", "register", "autostart", "start"]);
         let fatal: Vec<_> = install_steps(&all).into_iter().filter(|s| s.fatal).map(|s| s.id).collect();
         assert_eq!(fatal, ["files", "engine"]);
     }
@@ -711,7 +1003,7 @@ mod tests {
         assert!(facts.firewall && facts.dns_managed);
         assert_eq!(facts.dns_label, "AdGuard");
         assert_eq!(facts.projects.len(), 2);
-        let steps = uninstall_steps(&UninstallOptions { purge: true, dns_reset: true }, &facts);
+        let steps = uninstall_steps(&UninstallOptions { purge: true, dns_reset: true, ..Default::default() }, &facts);
         let ids: Vec<_> = steps.iter().map(|s| s.id).collect();
         assert_eq!(
             ids,
@@ -720,11 +1012,209 @@ mod tests {
         assert_eq!(steps[4].label, "Setting DNS back to automatic");
         assert!(steps.iter().all(|s| !s.fatal));
         let bare = Facts::from_config(&json!({}));
-        let steps = uninstall_steps(&UninstallOptions { purge: false, dns_reset: true }, &bare);
+        let steps = uninstall_steps(&UninstallOptions { purge: false, dns_reset: true, ..Default::default() }, &bare);
         let ids: Vec<_> = steps.iter().map(|s| s.id).collect();
         assert!(!ids.contains(&"firewall") && !ids.contains(&"data"));
         assert_eq!(steps.iter().find(|s| s.id == "dns").unwrap().label, "Releasing the DNS lock");
         assert!(UninstallOptions::default().purge);
+    }
+
+    fn drive(letter: char, kind: DriveKind, gb: u64) -> Drive {
+        Drive { letter, kind, free: gb * 1024 * 1024 * 1024 }
+    }
+
+    #[test]
+    fn update_flag_selects_update_mode() {
+        let setup = Path::new(r"C:\Users\ana\Downloads\DwarpalSetup-0.4.0.exe");
+        let l = parse_launch(setup, &args(&["--update", "--silent"]));
+        assert_eq!(l.mode, Mode::Update);
+        assert!(l.silent);
+        assert_eq!(parse_launch(setup, &args(&["--UPDATE"])).mode, Mode::Update);
+        let un = Path::new(r"C:\Program Files\Dwarpal\uninstall.exe");
+        assert_eq!(parse_launch(un, &args(&["--update"])).mode, Mode::Uninstall);
+    }
+
+    #[test]
+    fn update_plan_never_touches_choices() {
+        let ids: Vec<_> = update_steps().iter().map(|s| s.id).collect();
+        assert_eq!(ids, ["prepare", "files", "secure", "engine", "service", "register", "start", "app"]);
+        for absent in ["autostart", "web", "firewall", "hooks", "documents", "dns", "shortcuts", "database"] {
+            assert!(!ids.contains(&absent), "{absent} must not run during an update");
+        }
+        let fatal: Vec<_> = update_steps().into_iter().filter(|s| s.fatal).map(|s| s.id).collect();
+        assert_eq!(fatal, ["files", "engine"]);
+    }
+
+    #[test]
+    fn database_step_follows_the_engine() {
+        let ids: Vec<_> = install_steps_with_db(&InstallOptions::default()).iter().map(|s| s.id).collect();
+        assert_eq!(ids[..5], ["prepare", "files", "secure", "engine", "database"]);
+        assert_eq!(ids.len(), install_steps(&InstallOptions::default()).len() + 1);
+    }
+
+    #[test]
+    fn uninstall_deletes_the_database_unless_kept() {
+        let facts = Facts::from_config(&json!({ "detection": { "data_dir": "D:\\Dwarpal\\db" } }));
+        assert_eq!(facts.db_dir, Some(PathBuf::from(r"D:\Dwarpal\db")));
+        let ids = |o: UninstallOptions| uninstall_steps(&o, &facts).iter().map(|s| s.id).collect::<Vec<_>>();
+        let with = ids(UninstallOptions::default());
+        assert_eq!(with[with.len() - 3..], ["database", "data", "files"]);
+        assert!(!ids(UninstallOptions { delete_db: false, ..Default::default() }).contains(&"database"));
+        let parsed: UninstallOptions = serde_json::from_value(json!({ "purge": false })).unwrap();
+        assert!(parsed.delete_db);
+    }
+
+    #[test]
+    fn default_database_drive_prefers_a_spare_fixed_drive() {
+        let fallback = layout().db_fallback();
+        assert_eq!(fallback, PathBuf::from(r"C:\ProgramData\Dwarpal\db"));
+        let local = fallback.as_path();
+        let drives =
+            [drive('C', DriveKind::Fixed, 400), drive('D', DriveKind::Fixed, 50), drive('E', DriveKind::Fixed, 120)];
+        assert_eq!(default_db_dir(&drives, 'C', local), PathBuf::from(r"E:\Dwarpal\db"));
+        let small = [drive('C', DriveKind::Fixed, 400), drive('D', DriveKind::Fixed, 1)];
+        assert_eq!(default_db_dir(&small, 'C', local), fallback);
+        let usb = [
+            drive('C', DriveKind::Fixed, 40),
+            drive('F', DriveKind::Removable, 900),
+            drive('Z', DriveKind::Network, 900),
+        ];
+        assert_eq!(default_db_dir(&usb, 'C', local), fallback);
+        assert_eq!(default_db_dir(&[], 'C', local), fallback);
+        let tie =
+            [drive('C', DriveKind::Fixed, 10), drive('E', DriveKind::Fixed, 80), drive('D', DriveKind::Fixed, 80)];
+        assert_eq!(default_db_dir(&tie, 'c', local), PathBuf::from(r"D:\Dwarpal\db"));
+        let tiny =
+            [drive('C', DriveKind::Fixed, 0), Drive { letter: 'D', kind: DriveKind::Fixed, free: 1024 * 1024 * 1024 }];
+        assert_eq!(default_db_dir(&tiny, 'C', local), PathBuf::from(r"D:\Dwarpal\db"));
+    }
+
+    #[test]
+    fn database_folder_checks() {
+        let d = drive('D', DriveKind::Fixed, 100);
+        let protected = [PathBuf::from(r"C:\Windows"), PathBuf::from(r"C:\Program Files")];
+        let fresh = FolderFacts::default();
+        let check = |p: &str, drv: Option<&Drive>, f: FolderFacts| check_db_dir(Path::new(p), drv, f, &protected);
+        assert!(check(r"D:\Dwarpal\db", Some(&d), fresh).is_ok());
+        let root = check(r"D:\", Some(&d), fresh).unwrap_err();
+        assert_eq!(root.suggestion, Some(PathBuf::from(r"D:\Dwarpal")));
+        assert!(check(r"\\server\share\db", None, fresh).unwrap_err().message.starts_with("Network"));
+        let usb = drive('F', DriveKind::Removable, 100);
+        assert!(check(r"F:\Dwarpal", Some(&usb), fresh).unwrap_err().message.contains("removable"));
+        let net = drive('Z', DriveKind::Network, 100);
+        assert!(check(r"Z:\Dwarpal", Some(&net), fresh).is_err());
+        let c = drive('C', DriveKind::Fixed, 100);
+        let sys = check(r"C:\Windows\Dwarpal", Some(&c), fresh).unwrap_err();
+        assert_eq!(sys.suggestion, Some(PathBuf::from(r"C:\Dwarpal")));
+        assert!(check(r"c:\program files\x", Some(&c), fresh).is_err());
+        assert!(check(r"C:\Program Files Data\x", Some(&c), fresh).is_ok());
+        let busy = FolderFacts { exists: true, empty: false, ours: false };
+        let full = check(r"D:\Games", Some(&d), busy).unwrap_err();
+        assert_eq!(full.suggestion, Some(PathBuf::from(r"D:\Games\Dwarpal")));
+        assert!(check(r"D:\Dwarpal\db", Some(&d), FolderFacts { exists: true, empty: false, ours: true }).is_ok());
+        let low = Drive { letter: 'D', kind: DriveKind::Fixed, free: 10 * 1024 * 1024 };
+        assert!(check(r"D:\Dwarpal", Some(&low), fresh).unwrap_err().message.starts_with("Only"));
+        assert!(check(r"E:\Dwarpal", Some(&d), fresh).is_err());
+        assert!(check(r"Dwarpal\db", Some(&d), fresh).is_err());
+    }
+
+    #[test]
+    fn the_protected_folder_may_hold_the_database_but_not_be_it() {
+        let c = drive('C', DriveKind::Fixed, 100);
+        let protected = [PathBuf::from(r"C:\Windows"), PathBuf::from(r"C:\ProgramData")];
+        let own = PathBuf::from(r"C:\ProgramData\Dwarpal");
+        let busy = FolderFacts { exists: true, empty: false, ours: false };
+        let check = |p: &str, f: FolderFacts, own: Option<&Path>| {
+            check_db_dir_within(Path::new(p), Some(&c), f, &protected, own)
+        };
+        assert!(check(r"C:\ProgramData\Dwarpal\db", FolderFacts::default(), Some(&own)).is_ok());
+        assert!(check(r"C:\ProgramData\Dwarpal\db", busy, Some(&own)).is_ok());
+        assert!(check(r"C:\ProgramData\Dwarpal", FolderFacts::default(), Some(&own)).is_err());
+        assert!(check(r"C:\ProgramData\Other\db", FolderFacts::default(), Some(&own)).is_err());
+        assert!(check(r"C:\ProgramData\Dwarpal\db", FolderFacts::default(), None).is_err());
+    }
+
+    #[test]
+    fn uninstall_finds_the_database_in_its_default_place() {
+        let base = std::env::temp_dir().join(format!("dwarpal-setup-db-{}", std::process::id()));
+        let secure_db = base.join("secure").join("db");
+        let home_db = base.join("home").join("db");
+        std::fs::create_dir_all(&secure_db).unwrap();
+        let defaults = [secure_db.clone(), home_db.clone()];
+        assert_eq!(db_dir_or_default(&json!({}), &defaults), Some(secure_db.clone()));
+        let set = json!({ "detection": { "data_dir": "D:\\Dwarpal\\db" } });
+        assert_eq!(db_dir_or_default(&set, &defaults), Some(PathBuf::from(r"D:\Dwarpal\db")));
+        std::fs::remove_dir_all(&secure_db).unwrap();
+        assert_eq!(db_dir_or_default(&json!({}), &defaults), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn removing_data_keeps_a_database_the_user_wants_to_keep() {
+        let base = std::env::temp_dir().join(format!("dwarpal-setup-keep-{}", std::process::id()));
+        let secure = base.join("Dwarpal");
+        let db = secure.join("db");
+        std::fs::create_dir_all(db.join("yara")).unwrap();
+        std::fs::create_dir_all(secure.join("vault").join("objects")).unwrap();
+        std::fs::write(db.join("hashes.bin"), b"db").unwrap();
+        std::fs::write(secure.join("config.json"), b"{}").unwrap();
+        std::fs::write(secure.join("vault").join("objects").join("x"), b"x").unwrap();
+        assert!(remove_except(&secure, Some(&db)).unwrap());
+        assert_eq!(std::fs::read(db.join("hashes.bin")).unwrap(), b"db");
+        assert!(db.join("yara").is_dir());
+        assert!(!secure.join("config.json").exists() && !secure.join("vault").exists());
+        assert!(!remove_except(&secure, Some(Path::new(r"D:\Dwarpal\db"))).unwrap());
+        assert!(!secure.exists());
+        assert!(!remove_except(&secure, None).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn database_location_merges_into_config() {
+        let cfg = json!({ "web": { "enabled": true }, "detection": { "update_hours": 6 } });
+        let out = with_db_location(cfg, Path::new(r"D:\Dwarpal\db"));
+        assert_eq!(out["web"]["enabled"], true);
+        assert_eq!(out["detection"]["update_hours"], 6);
+        assert_eq!(out["detection"]["data_dir"], r"D:\Dwarpal\db");
+        assert_eq!(out["detection"]["location_confirmed"], true);
+        assert_eq!(configured_db_dir(&out), Some(PathBuf::from(r"D:\Dwarpal\db")));
+        let fresh = with_db_location(Value::Null, Path::new(r"E:\x"));
+        assert_eq!(fresh["detection"]["location_confirmed"], true);
+        assert_eq!(configured_db_dir(&json!({ "detection": { "data_dir": "" } })), None);
+    }
+
+    #[test]
+    fn only_dwarpal_database_folders_are_deleted() {
+        assert!(db_removable(Path::new(r"D:\Dwarpal\db"), false));
+        assert!(db_removable(Path::new(r"D:\Dwarpal"), false));
+        assert!(db_removable(Path::new(r"D:\Stuff"), true));
+        assert!(!db_removable(Path::new(r"D:\Stuff"), false));
+        assert!(!db_removable(Path::new(r"D:\"), true));
+        assert!(!db_removable(Path::new(r"D:\Games\db"), false));
+    }
+
+    #[test]
+    fn drive_letters_and_kinds() {
+        assert_eq!(drive_letter(Path::new(r"d:\x")), Some('D'));
+        assert_eq!(drive_letter(Path::new(r"\\?\E:\x")), Some('E'));
+        assert_eq!(drive_letter(Path::new(r"\\srv\x")), None);
+        assert_eq!(DriveKind::from_raw(3), DriveKind::Fixed);
+        assert_eq!(DriveKind::from_raw(2), DriveKind::Removable);
+        assert_eq!(DriveKind::from_raw(4), DriveKind::Network);
+        assert_eq!(DriveKind::from_raw(0), DriveKind::Unknown);
+        assert_eq!(drive('D', DriveKind::Fixed, 1).root(), PathBuf::from(r"D:\"));
+    }
+
+    #[test]
+    fn tray_shortcut_carries_arguments() {
+        let s = shortcut_script_with_args(
+            Path::new(r"C:\T\Dwarpal.lnk"),
+            Path::new(r"C:\Program Files\Dwarpal\dwarpal-ui.exe"),
+            "Dwarpal",
+            "--tray",
+        );
+        assert!(s.contains("$s.Arguments='--tray';$s.Save()"));
+        assert!(!shortcut_script(Path::new(r"C:\a.lnk"), Path::new(r"C:\b.exe"), "x").contains("Arguments"));
     }
 
     #[test]

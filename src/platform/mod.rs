@@ -1,8 +1,10 @@
 pub mod autostart;
 pub mod browsers;
+pub mod checkup;
 pub mod perf;
+pub mod safepath;
+pub mod secure;
 pub mod service;
-#[cfg(windows)]
 pub mod winreg;
 
 use anyhow::{Context, Result};

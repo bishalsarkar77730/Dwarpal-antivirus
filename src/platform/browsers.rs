@@ -1,3 +1,4 @@
+use crate::platform::service::ServiceConfig;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -67,14 +68,27 @@ pub fn firefox_dir(prefs_js: &str) -> Option<PathBuf> {
 }
 
 pub fn download_dirs() -> Vec<BrowserDownloads> {
+    download_dirs_in(dirs::data_local_dir(), dirs::config_dir(), dirs::download_dir())
+}
+
+pub fn download_dirs_for(user: &ServiceConfig) -> Vec<BrowserDownloads> {
+    if !user.is_captured() {
+        return download_dirs();
+    }
+    download_dirs_in(user.local_app_data(), user.roaming_app_data(), user.downloads())
+}
+
+pub fn download_dirs_in(
+    local: Option<PathBuf>,
+    roaming: Option<PathBuf>,
+    default: Option<PathBuf>,
+) -> Vec<BrowserDownloads> {
     let mut out: Vec<BrowserDownloads> = Vec::new();
     let mut push = |browser: &str, path: PathBuf| {
         if path.is_dir() && !out.iter().any(|b| b.path == path) {
             out.push(BrowserDownloads { browser: browser.to_string(), path });
         }
     };
-    let local = dirs::data_local_dir();
-    let roaming = dirs::config_dir();
     for (name, rel, in_roaming) in CHROMIUM {
         let base = if *in_roaming { roaming.as_ref() } else { local.as_ref() };
         let Some(base) = base else { continue };
@@ -84,7 +98,7 @@ pub fn download_dirs() -> Vec<BrowserDownloads> {
             }
         }
     }
-    if let Some(profiles) = roaming.map(|r| r.join(r"Mozilla\Firefox\Profiles")) {
+    if let Some(profiles) = roaming.as_ref().map(|r| r.join(r"Mozilla\Firefox\Profiles")) {
         if let Ok(entries) = fs::read_dir(profiles) {
             for e in entries.filter_map(|e| e.ok()) {
                 if let Some(dir) = fs::read_to_string(e.path().join("prefs.js")).ok().and_then(|t| firefox_dir(&t)) {
@@ -93,7 +107,6 @@ pub fn download_dirs() -> Vec<BrowserDownloads> {
             }
         }
     }
-    let default = dirs::download_dir();
     out.retain(|b| default.as_ref().is_none_or(|d| crate::util::normalize(d) != crate::util::normalize(&b.path)));
     out
 }
@@ -123,6 +136,42 @@ mod tests {
         fs::write(&prefs, r#"{"download":{"default_directory":"E:\\Dl"},"savefile":{"default_directory":""}}"#)
             .unwrap();
         assert_eq!(chromium_dirs(&prefs), vec![PathBuf::from(r"E:\Dl")]);
+    }
+
+    #[test]
+    fn finds_browser_folders_under_a_recorded_profile() {
+        let profile = tempfile::tempdir().unwrap();
+        let local = profile.path().join(r"AppData\Local");
+        let roaming = profile.path().join(r"AppData\Roaming");
+        let custom = profile.path().join("ChromeDl");
+        let edge_default = profile.path().join("Downloads");
+        fs::create_dir_all(&custom).unwrap();
+        fs::create_dir_all(&edge_default).unwrap();
+        let chrome = local.join(r"Google\Chrome\User Data\Default");
+        fs::create_dir_all(&chrome).unwrap();
+        let json = serde_json::json!({ "download": { "default_directory": custom } });
+        fs::write(chrome.join("Preferences"), json.to_string()).unwrap();
+        let edge = local.join(r"Microsoft\Edge\User Data\Profile 1");
+        fs::create_dir_all(&edge).unwrap();
+        let json = serde_json::json!({ "download": { "default_directory": edge_default } });
+        fs::write(edge.join("Preferences"), json.to_string()).unwrap();
+        let ff = roaming.join(r"Mozilla\Firefox\Profiles\abc.default");
+        fs::create_dir_all(&ff).unwrap();
+        let ff_dir = profile.path().join("FoxDl");
+        fs::create_dir_all(&ff_dir).unwrap();
+        let line = format!(
+            "user_pref(\"browser.download.dir\", \"{}\");\nuser_pref(\"browser.download.folderList\", 2);\n",
+            ff_dir.display().to_string().replace('\\', "\\\\")
+        );
+        fs::write(ff.join("prefs.js"), line).unwrap();
+
+        let user = ServiceConfig { user_profile: Some(profile.path().to_path_buf()), ..ServiceConfig::default() };
+        let found = download_dirs_for(&user);
+        let paths: Vec<&PathBuf> = found.iter().map(|b| &b.path).collect();
+        assert!(paths.contains(&&custom), "{found:?}");
+        assert!(paths.contains(&&ff_dir), "{found:?}");
+        assert!(!paths.contains(&&edge_default), "the default Downloads folder is watched already");
+        assert_eq!(found.iter().find(|b| b.path == custom).unwrap().browser, "Google Chrome");
     }
 
     #[test]

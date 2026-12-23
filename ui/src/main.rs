@@ -16,8 +16,8 @@ fn main() {
         return;
     }
     if let Err(e) = app::run(tray_only, route) {
-        let text = dwarpal_ui::win::wide(&format!("Dwarpal could not start:\n\n{e:#}"));
-        let title = dwarpal_ui::win::wide("Dwarpal");
+        let text = dwarpal_ui::win::wide(&dwarpal_ui::text::tf("app.start_failed", &[("error", &format!("{e:#}"))]));
+        let title = dwarpal_ui::win::wide(dwarpal_ui::text::t("app.name"));
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
                 std::ptr::null_mut(),

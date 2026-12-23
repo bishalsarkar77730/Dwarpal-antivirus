@@ -11,8 +11,10 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetExitCodeProcess, WaitForSingleObject, INFINITE};
-use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SW_HIDE};
+use windows_sys::Win32::UI::Shell::{
+    ShellExecuteExW, ShellExecuteW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SW_HIDE, SW_SHOWNORMAL};
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const WM_DWARPAL_SHOW: u32 = 0x8000 + 2;
@@ -79,6 +81,27 @@ pub fn style_window(hwnd: isize, dark: bool) {
     unsafe {
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const u32 as *const c_void, 4);
         DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND as *const u32 as *const c_void, 4);
+    }
+}
+
+pub fn cloak(hwnd: isize, on: bool) {
+    const DWMWA_CLOAK: u32 = 13;
+    let value: i32 = on.into();
+    unsafe {
+        DwmSetWindowAttribute(hwnd as HWND, DWMWA_CLOAK, &value as *const i32 as *const c_void, 4);
+    }
+}
+
+pub fn set_transitions(hwnd: isize, on: bool) {
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+    let disabled: i32 = (!on).into();
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd as HWND,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &disabled as *const i32 as *const c_void,
+            4,
+        );
     }
 }
 
@@ -206,9 +229,9 @@ pub fn run_elevated(exe: &Path, args: &[String], owner: isize) -> Result<(i32, S
         info.nShow = SW_HIDE;
         if ShellExecuteExW(&mut info) == 0 {
             if GetLastError() == ERROR_CANCELLED {
-                bail!("The administrator prompt was cancelled, so nothing was changed.");
+                bail!("{}", crate::text::t("elevate.cancelled"));
             }
-            bail!("could not start an administrator process");
+            bail!("{}", crate::text::t("elevate.failed"));
         }
         if info.hProcess.is_null() {
             bail!("the administrator process did not start");
@@ -240,6 +263,36 @@ pub fn reveal(path: &Path) {
         return;
     }
     let _ = cmd.spawn();
+}
+
+pub fn allowed_uri(uri: &str) -> bool {
+    let lower = uri.trim().to_ascii_lowercase();
+    let schemes = ["ms-settings:", "windowsdefender:"];
+    let sites = ["https://auth.abuse.ch/"];
+    !lower.contains(['"', ' ', '\n', '\r'])
+        && (schemes.iter().any(|s| lower.starts_with(s)) || sites.iter().any(|s| lower.starts_with(s)))
+}
+
+pub fn open_uri(uri: &str) -> Result<()> {
+    if !allowed_uri(uri) {
+        bail!("{}", crate::text::t("uri.blocked"));
+    }
+    let verb = wide("open");
+    let target = wide(uri.trim());
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc as isize <= 32 {
+        bail!("{}", crate::text::t("uri.blocked"));
+    }
+    Ok(())
 }
 
 pub fn launch_as_user(exe: &Path) -> Result<()> {

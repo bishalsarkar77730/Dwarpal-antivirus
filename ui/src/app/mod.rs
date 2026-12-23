@@ -1,6 +1,8 @@
 pub mod commands;
+mod features;
 mod monitor;
 mod tray;
+mod updater;
 
 use anyhow::Result;
 use dwarpal::config::{Config, Home};
@@ -27,6 +29,7 @@ pub enum AppEvent {
     Reply(u64, bool, Value),
     Push(Value),
     Notify { title: String, body: String, alert: bool },
+    NotifyRoute { title: String, body: String, route: String },
     Tray(TrayState, String),
     TrayAdd,
     QuickToggle,
@@ -50,6 +53,18 @@ struct UiState {
     seen_until: String,
     #[serde(default)]
     theme: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_update: Option<bool>,
+    #[serde(default)]
+    update_checked_at: u64,
+    #[serde(default)]
+    update_notified: String,
+}
+
+impl UiState {
+    fn auto_update(&self) -> bool {
+        self.auto_update.unwrap_or(true)
+    }
 }
 
 #[derive(Debug)]
@@ -60,7 +75,13 @@ pub struct Shared {
     pub window_open: AtomicBool,
     pub scanning: AtomicBool,
     pub cancel: AtomicBool,
+    pub usb_running: AtomicBool,
+    pub usb_cancel: AtomicBool,
+    pub full_running: AtomicBool,
+    pub full_cancel: Arc<AtomicBool>,
     pub state: Mutex<State>,
+    updates: Mutex<updater::Updates>,
+    ui_lock: Mutex<()>,
 }
 
 impl Shared {
@@ -81,13 +102,14 @@ impl Shared {
     }
 
     pub fn load_seen(&self) -> String {
+        let _guard = self.ui_lock.lock();
         match read_json::<UiState>(&self.ui_state_path()) {
             Ok(s) => s.seen_until,
             Err(_) => {
                 let now = dwarpal::util::now();
                 let _ = write_json_atomic(
                     &self.ui_state_path(),
-                    &UiState { seen_until: now.clone(), theme: String::new() },
+                    &UiState { seen_until: now.clone(), ..UiState::default() },
                 );
                 now
             }
@@ -98,6 +120,13 @@ impl Shared {
         read_json::<UiState>(&self.ui_state_path()).unwrap_or_default()
     }
 
+    fn edit_ui_state(&self, change: impl FnOnce(&mut UiState)) {
+        let _guard = self.ui_lock.lock();
+        let mut st = self.ui_state();
+        change(&mut st);
+        let _ = write_json_atomic(&self.ui_state_path(), &st);
+    }
+
     pub fn theme(&self) -> String {
         match self.ui_state().theme.as_str() {
             t @ ("light" | "dark") => t.to_string(),
@@ -106,15 +135,11 @@ impl Shared {
     }
 
     fn set_theme(&self, theme: &str) {
-        let mut st = self.ui_state();
-        st.theme = theme.to_string();
-        let _ = write_json_atomic(&self.ui_state_path(), &st);
+        self.edit_ui_state(|st| st.theme = theme.to_string());
     }
 
     pub fn mark_seen(&self) {
-        let mut st = self.ui_state();
-        st.seen_until = dwarpal::util::now();
-        let _ = write_json_atomic(&self.ui_state_path(), &st);
+        self.edit_ui_state(|st| st.seen_until = dwarpal::util::now());
         if let Ok(mut st) = self.state.lock() {
             st.unseen = 0;
         }
@@ -144,14 +169,20 @@ const ASSETS: &[Asset] = &[
     Asset { path: "/logo.svg", mime: "image/svg+xml", body: include_bytes!("../../assets/logo.svg") },
 ];
 
-fn ensure_initialized(home: &Home) -> Result<()> {
+fn ensure_initialized(home: &Home) {
+    if !home.can_write_secure() {
+        return;
+    }
     if !home.config_path().exists() {
-        home.save_config(&Config::default())?;
+        if let Err(e) = home.save_config(&Config::default()) {
+            log::warn!("could not write the default config: {e:#}");
+        }
     }
     if !home.signatures_path().exists() {
-        write_json_atomic(&home.signatures_path(), &SignatureFile::builtin())?;
+        if let Err(e) = home.write_secure_json(&home.signatures_path(), &SignatureFile::builtin()) {
+            log::warn!("could not write the built-in signatures: {e:#}");
+        }
     }
-    Ok(())
 }
 
 fn open_window(
@@ -202,7 +233,7 @@ fn open_window(
         }
         Err(e) => {
             log::error!("could not open the window: {e:#}");
-            tray.notify("Dwarpal could not open its window", &format!("{e:#}"), true);
+            tray.notify(dwarpal_ui::text::t("window.open_failed"), &format!("{e:#}"), true);
         }
     }
 }
@@ -269,9 +300,23 @@ fn dispatch(shared: &Arc<Shared>, body: &str, surface: &mut Option<Surface>) {
     }
 }
 
+type Guard = fn(Home);
+
+fn start_session_guards(home: &Home) {
+    let guards: [(&str, Guard); 2] =
+        [("privacy", dwarpal::protection::privacy::guard), ("clipboard", dwarpal::protection::clipboard::guard)];
+    for (name, guard) in guards {
+        let home = home.clone();
+        let spawned = thread::Builder::new().name(format!("dwarpal-{name}")).spawn(move || guard(home));
+        if let Err(e) = spawned {
+            log::warn!("could not start the {name} guard: {e}");
+        }
+    }
+}
+
 pub fn run(tray_only: bool, route: Option<String>) -> Result<()> {
     let home = Home::resolve(None)?;
-    ensure_initialized(&home)?;
+    ensure_initialized(&home);
     win::dark_menus();
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -282,10 +327,18 @@ pub fn run(tray_only: bool, route: Option<String>) -> Result<()> {
         window_open: AtomicBool::new(false),
         scanning: AtomicBool::new(false),
         cancel: AtomicBool::new(false),
+        usb_running: AtomicBool::new(false),
+        usb_cancel: AtomicBool::new(false),
+        full_running: AtomicBool::new(false),
+        full_cancel: Arc::new(AtomicBool::new(false)),
         state: Mutex::new(State::default()),
+        updates: Mutex::new(updater::Updates::default()),
+        ui_lock: Mutex::new(()),
     });
     let mut tray = Tray::create(proxy)?;
     monitor::start(Arc::clone(&shared), if tray_only { Duration::from_secs(15) } else { Duration::ZERO });
+    updater::start(Arc::clone(&shared), if tray_only { Duration::from_secs(180) } else { Duration::from_secs(20) });
+    start_session_guards(&shared.home);
     let mut surface: Option<Surface> = None;
     let mut first_route = (!tray_only).then(|| route.unwrap_or_default());
     let mut maximized = false;
@@ -313,6 +366,7 @@ pub fn run(tray_only: bool, route: Option<String>) -> Result<()> {
                     }
                 }
                 AppEvent::Notify { title, body, alert } => tray.notify(&title, &body, alert),
+                AppEvent::NotifyRoute { title, body, route } => tray.notify_to(&title, &body, &route),
                 AppEvent::Tray(state, tip) => tray.set(state, &tip),
                 AppEvent::TrayAdd => tray.add(),
                 AppEvent::QuickToggle => commands::quick_toggle(&shared),

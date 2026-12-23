@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.4.0] - 2026-12-23
+
+### Added
+- **Detection database**: MalwareBazaar SHA-256 hashes (with a free abuse.ch Auth-Key) in a compact on-disk index, and about 2,900 YARA rules from YARA Forge, keeping only permissively licensed rules (boreal engine). Daily updates that skip while gaming, an integrity manifest for every database file, `dwarpal db update|status|location|auth-key`, and a user-chosen storage folder: nothing is downloaded before you pick one. The engine reloads new databases without restarting.
+- **Ransomware tripwire**: hidden decoy documents and burst detection of mass encryption; the program responsible is identified, stopped and quarantined, files are restored from the vault, and decoys are put back. `dwarpal tripwire status|place|remove`.
+- **Stealer protection**: Windows object-access auditing on browser credential stores, crypto wallets, Telegram and Discord sessions, SSH keys and developer credentials; unknown or unsigned readers are stopped and quarantined, with advice on what to change. `dwarpal stealer status|arm|disarm|targets`.
+- **Startup program watch**: Run keys, Startup folders, scheduled tasks, services, Winlogon and debugger hijacks; malicious entries are removed and their programs quarantined. `dwarpal persistence`.
+- **USB protection**: automatic low-priority scans of pen drives and USB disks, removal of the shortcut virus and autorun.inf launchers, and restoring folders the worm hid. `dwarpal usb`.
+- **Camera and microphone alerts** for unknown or unsigned apps. `dwarpal privacy`.
+- **Clipboard guard** for UPI IDs, bank account numbers with IFSC, and BTC, ETH, TRON, LTC, Solana, Monero and IBAN addresses, with checksum validation; swaps are reverted and the program stopped. `dwarpal clipboard`.
+- **Security checkup**: 16 Windows settings checked in about a second, with one-click fixes that can be undone. `dwarpal checkup`.
+- **Extension scan** for Chrome, Edge, Brave, Opera, Vivaldi, Firefox, VS Code, Cursor and Windsurf against known-malicious lists, risky permissions and obfuscated code. `dwarpal extensions`.
+- **Adware cleanup**: 56 adware, toolbar, fake-optimizer and hijacker families, removal through the program's own uninstaller, and browser search and home-page reset. `dwarpal pup`.
+- **Idle full scan**: weekly, only while you're away, on mains power and with no game running; resumable. `dwarpal idle-scan`.
+- **Secret scanning**: a pre-commit hook blocks commits containing API keys, tokens, private keys or passwords. `dwarpal secrets scan|status`.
+- **Look-alike package names**: installs and project scans compare names with the most popular npm, PyPI and crates.io packages.
+- **Windows service**: protection runs as a LocalSystem service with automatic restart and a hardened DACL that ordinary programs can't stop. `dwarpal service install|uninstall|status`. The tray reports gaming and idle state to the service.
+- **Protected data folder**: everything the service trusts lives in `%ProgramData%\Dwarpal`, which only administrators and Windows can change; changing protected settings needs administrator approval (`dwarpal config show|apply`). Privileged writes refuse junctions and symlinks, and validly signed Windows files are never quarantined.
+- **App updates** from GitHub Releases, verified by SHA-256 and the publisher's signature, installed in place with `DwarpalSetup.exe --update`.
+- **Code signing** in `scripts\package.ps1` (PFX, certificate store, or Microsoft Trusted Signing) and `SHA256SUMS.txt`.
+- `scripts\fp-test.ps1`, `docs\TESTING.md` and `docs\RELEASING.md`, and `THIRD_PARTY_DATA.md` with every data source and its licence.
+
+### Changed
+- Heuristic-only detections are ignored for programs with a valid digital signature.
+- The installer sets up the Windows service instead of a logon task, asks where to store the detection database, and removes the service, decoys and auditing on uninstall.
+- The tray shows notifications for the new alert kinds.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

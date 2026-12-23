@@ -6,7 +6,7 @@ resolver = "2"
 
 [package]
 name = "dwarpal"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Dwarpal - a small self-healing antivirus engine written in Rust"
 license = "MIT"
@@ -20,6 +20,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 aho-corasick = "1"
+boreal = { version = "1.4", default-features = false, features = ["object", "hash", "authenticode"] }
 chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 ctrlc = "3"

@@ -4,6 +4,7 @@ use crate::detection::defender::{self, Opinion};
 use crate::detection::scanner::{Scanner, Verdict};
 use crate::devguard::{self, archive, deps, DevGuard, Finding, Severity};
 use crate::platform::perf::{self, GameDetector};
+use crate::platform::service;
 use crate::platform::{browsers, process_alive, spawn_background, stop_processes_running};
 use crate::protection::quarantine::Quarantine;
 use crate::protection::vault::{Heal, Manifest, Vault};
@@ -16,8 +17,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::thread;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const SETTLE: Duration = Duration::from_millis(600);
@@ -25,6 +28,65 @@ const TICK: Duration = Duration::from_millis(500);
 const MAX_ARCHIVE: u64 = 300 * 1024 * 1024;
 const DEFENDER_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFENDER_REPEAT: Duration = Duration::from_secs(600);
+const GUARD_CHECK: Duration = Duration::from_secs(5);
+const GUARD_RESPAWN: Duration = Duration::from_secs(30);
+const STOP_FILE_ALERT_EVERY: Duration = Duration::from_secs(600);
+const TAKEOVER_WAIT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy)]
+enum Mode<'a> {
+    Standalone { supervised: bool },
+    Service(&'a AtomicBool),
+}
+
+type GuardFn = fn(Home);
+
+#[derive(Debug)]
+struct Guard {
+    name: &'static str,
+    run: GuardFn,
+    handle: Option<JoinHandle<()>>,
+    spawned: Instant,
+}
+
+impl Guard {
+    fn spawn(name: &'static str, run: GuardFn, home: &Home) -> Self {
+        let h = home.clone();
+        let handle = thread::Builder::new().name(format!("guard-{name}")).spawn(move || run(h)).ok();
+        Guard { name, run, handle, spawned: Instant::now() }
+    }
+
+    fn revive(&mut self, home: &Home) {
+        if !self.handle.as_ref().is_some_and(JoinHandle::is_finished) || self.spawned.elapsed() < GUARD_RESPAWN {
+            return;
+        }
+        match self.handle.take().map(JoinHandle::join) {
+            Some(Err(_)) => warn!("{} guard crashed - restarting it", self.name),
+            _ => debug!("{} guard returned - restarting it", self.name),
+        }
+        *self = Guard::spawn(self.name, self.run, home);
+    }
+}
+
+fn guard_list() -> Vec<(&'static str, GuardFn)> {
+    let mut list: Vec<(&'static str, GuardFn)> = Vec::new();
+    #[cfg(windows)]
+    {
+        list.push(("firewall", crate::firewall::sentinel));
+        list.push(("dns", crate::dns::guard));
+        list.push(("web", web::guard));
+    }
+    {
+        list.push(("feeds", crate::detection::feeds::guard));
+        list.push(("tripwire", crate::protection::tripwire::guard));
+        list.push(("persistence", crate::protection::persistence::guard));
+        list.push(("usb", crate::protection::usb::guard));
+        list.push(("stealer", crate::protection::stealer::guard));
+        list.push(("idle-scan", crate::protection::idlescan::guard));
+        list.push(("extensions", crate::protection::extensions::guard));
+    }
+    list
+}
 
 #[derive(Debug)]
 struct Engine {
@@ -79,7 +141,7 @@ fn start_defender(engine: &mut Engine) -> Option<Receiver<(PathBuf, String)>> {
 fn watch_paths_of(cfg: &Config) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = cfg.watch_paths.iter().map(|p| normalize(p)).collect();
     if cfg.web.watch_browser_downloads {
-        for b in browsers::download_dirs() {
+        for b in browsers::download_dirs_for(&cfg.service) {
             let p = normalize(&b.path);
             if !paths.contains(&p) {
                 paths.push(p);
@@ -102,12 +164,80 @@ fn dev_projects_of(cfg: &Config) -> Vec<PathBuf> {
 }
 
 pub fn run(home: &Home, supervised: bool) -> Result<()> {
+    run_mode(home, Mode::Standalone { supervised })
+}
+
+pub fn run_service(home: &Home, stop: Arc<AtomicBool>) -> Result<()> {
+    service::set_service_mode(true);
+    crate::migrate::ensure_at_start(home);
+    if let Ok(cfg) = home.load_config() {
+        crate::detection::feeds::protect_db_dir(home, &crate::detection::feeds::db_dir(home, &cfg.detection));
+    }
+    take_over(home, &stop);
+    run_mode(home, Mode::Service(&stop))
+}
+
+fn remove_stop_flag(home: &Home) -> bool {
+    crate::platform::safepath::remove_file(&home.stop_flag(), crate::platform::safepath::Area::UserData).is_ok()
+}
+
+fn take_over(home: &Home, stop: &AtomicBool) {
+    let me = std::process::id();
+    let alive = |p: &Path| read_pid(p).filter(|pid| *pid != me && process_alive(*pid));
+    if alive(&home.guardian_pid_file()).is_none() && alive(&home.engine_pid_file()).is_none() {
+        remove_stop_flag(home);
+        return;
+    }
+    info!("protection is running outside the service; asking it to hand over");
+    if let Err(e) = crate::platform::safepath::write_atomic(
+        &home.stop_flag(),
+        b"service",
+        crate::platform::safepath::Area::UserData,
+    ) {
+        warn!("could not ask the running engine to stop: {e}");
+        return;
+    }
+    let deadline = Instant::now() + TAKEOVER_WAIT;
+    while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
+        if alive(&home.guardian_pid_file()).is_none() && alive(&home.engine_pid_file()).is_none() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    remove_stop_flag(home);
+}
+
+fn ignore_stop_file(home: &Home, last_alert: &mut Option<Instant>) {
+    let removed = remove_stop_flag(home);
+    if !removed || last_alert.is_some_and(|t| t.elapsed() < STOP_FILE_ALERT_EVERY) {
+        return;
+    }
+    *last_alert = Some(Instant::now());
+    warn!("ignored a STOP file in the data folder; protection runs as a service and stops only through Windows");
+    alerts::record_kind(
+        home,
+        "service",
+        "warning",
+        &home.stop_flag().display().to_string(),
+        "Something tried to pause protection by creating a STOP file. It was ignored: protection runs as a Windows service.",
+        None,
+    );
+}
+
+fn scanner_inputs_of(cfg: &Config) -> String {
+    serde_json::json!([cfg.detection, cfg.exclude, cfg.trusted, cfg.heuristic_threshold, cfg.max_scan_bytes])
+        .to_string()
+}
+
+fn run_mode(home: &Home, mode: Mode<'_>) -> Result<()> {
     let cfg = home.load_config()?;
     if cfg.performance.background_priority {
         perf::enter_background_mode();
     }
     let my_pid = std::process::id();
-    fs::write(home.engine_pid_file(), my_pid.to_string())?;
+    if let Mode::Standalone { .. } = mode {
+        fs::write(home.engine_pid_file(), my_pid.to_string())?;
+    }
 
     let scanner = Scanner::new(home, &cfg)?;
     let vault = Vault::new(home, &cfg);
@@ -133,6 +263,7 @@ pub fn run(home: &Home, supervised: bool) -> Result<()> {
     };
     let defender_verdicts = if cfg.defender_check { start_defender(&mut engine) } else { None };
 
+    perf::watch_heartbeat(home);
     let mut games = GameDetector::new(&cfg.performance);
     let mut last_sweep: Option<Instant> = None;
     if games.active() {
@@ -142,31 +273,14 @@ pub fn run(home: &Home, supervised: bool) -> Result<()> {
         last_sweep = Some(Instant::now());
     }
 
-    if supervised {
+    if let Mode::Standalone { supervised: true } = mode {
         let home = home.clone();
         thread::spawn(move || watch_guardian(home));
     }
 
-    #[cfg(windows)]
-    {
-        let home_dns = home.clone();
-        let home = home.clone();
-        thread::spawn(move || crate::firewall::sentinel(home));
-        let home_web = home_dns.clone();
-        let home = home_dns;
-        thread::spawn(move || crate::dns::guard(home));
-        thread::spawn(move || web::guard(home_web));
-    }
-    {
-        let h = home.clone();
-        thread::spawn(move || crate::detection::feeds::guard(h));
-        let h = home.clone();
-        thread::spawn(move || crate::protection::tripwire::guard(h));
-        let h = home.clone();
-        thread::spawn(move || crate::protection::persistence::guard(h));
-        let h = home.clone();
-        thread::spawn(move || crate::protection::usb::guard(h));
-    }
+    let mut guards: Vec<Guard> = guard_list().into_iter().map(|(name, run)| Guard::spawn(name, run, home)).collect();
+    let mut last_guard_check = Instant::now();
+    let mut last_stop_alert: Option<Instant> = None;
 
     let (tx, rx) = channel();
     let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |res| {
@@ -177,12 +291,32 @@ pub fn run(home: &Home, supervised: bool) -> Result<()> {
     engine.update_watches(&mut watcher, &mut watched, &watch_paths);
 
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
+    let mut scanner_inputs = scanner_inputs_of(&cfg);
     let heal_interval = Duration::from_secs(cfg.heal_interval_secs.max(5));
 
     loop {
-        if home.stop_flag().exists() {
-            info!("stop requested, engine shutting down");
-            break;
+        match mode {
+            Mode::Service(stop) => {
+                if stop.load(Ordering::SeqCst) {
+                    info!("service stop requested, engine shutting down");
+                    break;
+                }
+                if home.stop_flag().exists() {
+                    ignore_stop_file(home, &mut last_stop_alert);
+                }
+                if last_guard_check.elapsed() >= GUARD_CHECK {
+                    last_guard_check = Instant::now();
+                    for g in &mut guards {
+                        g.revive(home);
+                    }
+                }
+            }
+            Mode::Standalone { .. } => {
+                if home.stop_flag().exists() {
+                    info!("stop requested, engine shutting down");
+                    break;
+                }
+            }
         }
         match rx.recv_timeout(TICK) {
             Ok(Ok(event)) => {
@@ -223,6 +357,13 @@ pub fn run(home: &Home, supervised: bool) -> Result<()> {
                 watch_paths = watch_paths_of(&c);
                 engine.dev_projects = dev_projects_of(&c);
                 engine.blocked_sites = load_blocked(home, &c);
+                let inputs = scanner_inputs_of(&c);
+                if inputs != scanner_inputs || crate::detection::feeds::version(home) != engine.scanner.db_version() {
+                    match engine.reload_scanner(&c) {
+                        Ok(()) => scanner_inputs = inputs,
+                        Err(e) => warn!("could not reload the detection database: {e:#}"),
+                    }
+                }
             }
             engine.update_watches(&mut watcher, &mut watched, &watch_paths);
             engine.sweep();
@@ -230,7 +371,7 @@ pub fn run(home: &Home, supervised: bool) -> Result<()> {
         }
     }
 
-    if read_pid(&home.engine_pid_file()) == Some(my_pid) {
+    if matches!(mode, Mode::Standalone { .. }) && read_pid(&home.engine_pid_file()) == Some(my_pid) {
         let _ = fs::remove_file(home.engine_pid_file());
     }
     Ok(())
@@ -411,6 +552,14 @@ impl Engine {
             (Err(e), _) => debug!("could not inspect archive {}: {e:#}", path.display()),
             _ => debug!("clean archive: {}", path.display()),
         }
+    }
+
+    fn reload_scanner(&mut self, cfg: &Config) -> Result<()> {
+        self.scanner = Scanner::new(&self.home, cfg)?;
+        self.dev = DevGuard::new(&self.home, cfg, false)?;
+        let (hashes, rules) = self.scanner.feed_counts();
+        info!("detection database reloaded: {hashes} feed hashes, {rules} YARA rules");
+        Ok(())
     }
 
     fn defender_verdict(&self, path: &Path, threat: &str) {

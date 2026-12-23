@@ -5,6 +5,8 @@ pub mod plan;
 pub mod probe;
 
 #[cfg(windows)]
+mod drives;
+#[cfg(windows)]
 mod install;
 #[cfg(windows)]
 mod payload;
@@ -20,13 +22,13 @@ pub use app::run;
 
 #[cfg(windows)]
 mod app {
-    use crate::install::Installer;
+    use crate::install::{Installer, Updater};
     use crate::plan::{
         is_relocation_dir, parse_launch, relaunch_args, same_path, InstallOptions, Launch, Layout, Mode,
         UninstallOptions, RELOCATION_PREFIX,
     };
     use crate::uninstall::{self, Uninstaller};
-    use crate::{payload, probe, sys, ui};
+    use crate::{drives, payload, probe, sys, ui};
     use serde_json::Value;
     use std::fs::{self, File};
     use std::io::Write;
@@ -73,7 +75,16 @@ mod app {
                 }
                 let (docs_on, _) = probe::documents_choice();
                 let options = InstallOptions::recommended(probe::git().is_some(), docs_on);
-                Installer { layout, options, documents: probe::documents() }.run(&emit)
+                let db = drives::default_dir(&layout);
+                let db_dir = (drives::describe(&db, &layout)["ok"] == true).then_some(db);
+                Installer { layout, options, documents: probe::documents(), db_dir }.run(&emit)
+            }
+            Mode::Update => {
+                if !payload::present() {
+                    write("this build has no Dwarpal payload; build it with scripts\\package.ps1".into());
+                    return 1;
+                }
+                Updater::new(layout).run(&emit)
             }
             Mode::Uninstall => {
                 let facts = uninstall::facts(&layout);

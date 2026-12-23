@@ -13,6 +13,14 @@ pub struct Cli {
     )]
     pub home: Option<PathBuf>,
 
+    #[arg(
+        long,
+        global = true,
+        value_name = "DIR",
+        help = "Protected folder for settings and state that the Dwarpal service trusts (default: %ProgramData%\\Dwarpal once Dwarpal is installed)"
+    )]
+    pub secure_root: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -36,6 +44,11 @@ pub enum Command {
     Quarantine(QuarantineCmd),
     #[command(subcommand, about = "Manage folders watched in real time")]
     Watch(WatchCmd),
+    #[command(
+        subcommand,
+        about = "Show the settings, or replace them from a file (administrator once Dwarpal is installed)"
+    )]
+    Config(super::config::ConfigCmd),
     #[command(subcommand, about = "Inspect or extend the signature database")]
     Sig(SigCmd),
     #[command(subcommand, about = "Developer protection: scan code, packages and incoming git commits")]
@@ -58,6 +71,27 @@ pub enum Command {
     Secrets(super::secrets::SecretsCmd),
     #[command(subcommand, about = "Run protection as a Windows service")]
     Service(super::service::ServiceCmd),
+    #[command(
+        subcommand,
+        about = "Stop password, cookie and token stealers from reading browser and developer secrets"
+    )]
+    Stealer(super::stealer::StealerCmd),
+    #[command(subcommand, about = "Security checkup: find and fix weak Windows settings")]
+    Checkup(super::checkup::CheckupCmd),
+    #[command(subcommand, about = "Camera and microphone alerts for unknown apps")]
+    Privacy(super::privacy::PrivacyCmd),
+    #[command(subcommand, about = "Clipboard guard: stop UPI ID, bank account and crypto address swaps")]
+    Clipboard(super::clipboard::ClipboardCmd),
+    #[command(subcommand, about = "Scan browser and VS Code extensions")]
+    Extensions(super::extensions::ExtensionsCmd),
+    #[command(subcommand, about = "Find and remove adware, toolbars and junk programs")]
+    Pup(super::pup::PupCmd),
+    #[command(subcommand, about = "Warn when someone controls this PC remotely, especially during banking")]
+    Remote(super::remote::RemoteCmd),
+    #[command(subcommand, about = "Check a link from an SMS, WhatsApp or email before you open it")]
+    Link(super::link::LinkCmd),
+    #[command(subcommand, about = "Full scan while the PC is idle and plugged in")]
+    IdleScan(super::idlescan::IdleScanCmd),
     #[command(subcommand, about = "Start protection automatically at logon")]
     Autostart(AutostartCmd),
     #[command(about = "Show or clear recent security alerts")]
@@ -105,7 +139,10 @@ pub enum ProtectCmd {
 #[derive(Debug, Subcommand)]
 pub enum QuarantineCmd {
     #[command(about = "List quarantined files")]
-    List,
+    List {
+        #[arg(long, help = "Print the list as JSON, with the store each file is in")]
+        json: bool,
+    },
     #[command(about = "Restore a quarantined file to its original location")]
     Restore {
         id: String,
@@ -165,7 +202,10 @@ pub enum DevCmd {
     },
     #[command(about = "Download and verify packages before any of their code runs, then install them")]
     Install(InstallArgs),
-    #[command(subcommand, about = "Install or remove git hooks that scan code after every pull, merge and checkout")]
+    #[command(
+        subcommand,
+        about = "Install or remove git hooks that scan code after every pull, merge and checkout, and block commits that contain secrets"
+    )]
     Hooks(HooksCmd),
     #[command(subcommand, about = "Manage the projects Dwarpal watches for developer threats")]
     Project(ProjectCmd),

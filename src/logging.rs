@@ -45,11 +45,22 @@ impl Log for Logger {
 }
 
 pub fn init(home: &Home, role: &'static str, stderr: bool) {
+    use crate::platform::safepath::{self, Area};
     let path = home.log_file();
+    let privileged = safepath::privileged();
     if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG_BYTES) {
-        let _ = fs::rename(&path, path.with_extension("log.1"));
+        let rotated = path.with_extension("log.1");
+        if privileged {
+            let _ = safepath::rename(&path, &rotated, Area::Anywhere);
+        } else {
+            let _ = fs::rename(&path, rotated);
+        }
     }
-    let file = OpenOptions::new().create(true).append(true).open(&path).ok();
+    let file = if privileged {
+        safepath::open_append(&path, Area::Anywhere).ok()
+    } else {
+        OpenOptions::new().create(true).append(true).open(&path).ok()
+    };
     let level = if std::env::var_os("DWARPAL_DEBUG").is_some() { LevelFilter::Debug } else { LevelFilter::Info };
     let logger = Logger { file: Mutex::new(file), stderr, role };
     if log::set_boxed_logger(Box::new(logger)).is_ok() {

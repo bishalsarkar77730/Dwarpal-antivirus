@@ -1,15 +1,25 @@
 mod args;
+mod checkup;
+mod clipboard;
 mod commands;
+mod config;
 mod db;
 mod dev;
 mod dns;
+mod extensions;
+mod idlescan;
+mod link;
 mod persistence;
+mod privacy;
+mod pup;
+mod remote;
 mod secrets;
 mod service;
+mod stealer;
 mod system;
 mod tripwire;
 mod usb;
 mod web;
 
 pub use args::Cli;
-pub use commands::{run, EXIT_FAILURE};
+pub use commands::{run, EXIT_FAILURE, EXIT_NEEDS_ADMIN};

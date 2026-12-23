@@ -8,6 +8,7 @@ pub mod devguard;
 pub mod dns;
 pub mod firewall;
 pub mod logging;
+pub mod migrate;
 pub mod platform;
 pub mod protection;
 pub mod runtime;

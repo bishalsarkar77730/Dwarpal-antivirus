@@ -9,6 +9,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 const icon = (id) => `<svg class="ic"><use href="#i-${id}"/></svg>`;
 const send = (msg) => window.ipc.postMessage(JSON.stringify(msg));
 const INSTALL = BOOT.mode !== "uninstall";
+const UPDATE = BOOT.mode === "update";
 
 const S = {
   opts: Object.assign({ desktop: false }, BOOT.defaults || {}),
@@ -19,11 +20,14 @@ const S = {
   busy: false,
   purge: BOOT.purge !== false,
   dnsReset: false,
+  db: BOOT.db && BOOT.db.ok ? BOOT.db : null,
+  dbIssue: BOOT.db && !BOOT.db.ok ? BOOT.db : null,
+  deleteDb: BOOT.deleteDb !== false,
 };
 
 const SHIELDS = [
   { key: "autostart", icon: "power", title: "Start with Windows",
-    sub: "Starts in the notification area about 30 seconds after you sign in, so it doesn't slow down startup." },
+    sub: "Protection runs as a Windows service from startup that malware can't simply switch off. The icon appears in the notification area after you sign in." },
   { key: "web", icon: "globe", title: "Web Shield",
     sub: "Blocks known malware and phishing sites in every browser. Downloads public blocklists and sends nothing back." },
   { key: "firewall", icon: "wall", title: "Firewall",
@@ -74,6 +78,27 @@ function refreshRow(key) {
   if (focused) $(`[data-opt="${key}"]`)?.focus();
 }
 
+function dbRow() {
+  const d = S.db;
+  const where = d ? esc(d.dir) : "Choose a folder for the detection database";
+  const facts = d && d.freeText ? `${esc(d.freeText)} free on ${esc(d.drive)} \u00b7 about ${esc(d.neededText)} needed` : "";
+  const issue = S.dbIssue
+    ? `<div class="db-issue" role="alert">${icon("alert")}<span>${esc(S.dbIssue.error)}</span>${S.dbIssue.suggestion ? `<button class="link" data-act="useDb" data-dir="${esc(S.dbIssue.suggestion)}">Use ${esc(S.dbIssue.suggestion)}</button>` : ""}</div>`
+    : "";
+  return `<div class="setting dbrow" id="dbrow">
+    <span class="badge-ic">${icon("drive")}</span>
+    <div class="body"><div class="title">Detection database</div><div class="sub path" title="${where}">${where}</div>${facts ? `<div class="sub">${facts}</div>` : ""}${issue}</div>
+    <button class="btn" data-act="pickDb">Change\u2026</button>
+  </div>`;
+}
+
+function refreshDb() {
+  const row = $("#dbrow");
+  if (row) row.outerHTML = dbRow();
+  const go = $('[data-act="install"]');
+  if (go) go.disabled = !S.db;
+}
+
 function welcome() {
   if (!BOOT.payload) {
     view(
@@ -88,10 +113,12 @@ function welcome() {
     `${intro(BOOT.upgrade ? "Update Dwarpal" : "Install Dwarpal", BOOT.upgrade ? `Dwarpal is already installed. This replaces it with version ${BOOT.version || ""} and keeps your settings.` : "Dwarpal is an antivirus for Windows. It scans new files, blocks harmful websites and repairs itself if malware tampers with it.")}
     <div class="section-label"><p class="eyebrow">Protection</p><span class="faint small">You can change these later in Dwarpal.</span></div>
     <div class="cards">${SHIELDS.map(shieldRow).join("")}</div>
+    <div class="section-label"><p class="eyebrow">Storage</p><span class="faint small">Downloaded threat lists. Pick a drive with room to spare.</span></div>
+    <div class="cards">${dbRow()}</div>
     <label class="tick"><input type="checkbox" id="desktop"${S.opts.desktop ? " checked" : ""}><span>Add a shortcut to the desktop</span></label>
     <p class="privacy">${icon("lock")}<span>Everything stays on this PC. Dwarpal has no account, no telemetry and collects no data.</span></p>`,
     `<div class="where"><span class="faint small">Install location</span><span class="path">${esc(BOOT.programDir)}</span></div>
-    <div class="actions"><button class="btn" data-act="exit">Cancel</button><button class="btn primary" data-act="install">${action}</button></div>`
+    <div class="actions"><button class="btn" data-act="exit">Cancel</button><button class="btn primary" data-act="install"${S.db ? "" : " disabled"}>${action}</button></div>`
   );
 }
 
@@ -104,10 +131,39 @@ function confirmRemove() {
     <div class="cards">
       <label class="check"><input type="checkbox" id="purge"${S.purge ? " checked" : ""}><span><b>Also delete settings, activity history and quarantined files</b><span class="faint small">Quarantined files are deleted permanently. Leave this unchecked if you plan to reinstall.</span></span></label>
       ${dns}
+      ${BOOT.dbDir ? `<label class="check"><input type="checkbox" id="deleteDb"${S.deleteDb ? " checked" : ""}><span><b>Also delete the detection database</b><span class="faint small path">${esc(BOOT.dbDir)} \u2014 downloaded threat lists only, nothing personal.</span></span></label>` : ""}
     </div>`,
     `<div class="where"><span class="faint small">Installed in</span><span class="path">${esc(BOOT.programDir)}</span></div>
     <div class="actions"><button class="btn" data-act="exit">Cancel</button><button class="btn primary" data-act="uninstall">Remove</button></div>`
   );
+}
+
+function updating() {
+  S.busy = true;
+  document.body.classList.add("busy", "compact");
+  view(
+    `<div id="head">${intro("Updating Dwarpal", `Installing version ${BOOT.version || ""}. Your settings stay as they are.`)}</div>
+    <div class="meter"><div class="progress"><i id="bar"></i></div><span class="num faint small" id="pct">0%</span></div>
+    <p class="faint small" id="now">Getting ready\u2026</p>
+    <ol class="steps" id="steps" hidden></ol>
+    <div id="after"></div>`,
+    ""
+  );
+  if (!BOOT.payload) updated({ ok: false, error: "This update file was built without the Dwarpal program files. Download the update again." });
+}
+
+function updated(msg) {
+  S.busy = false;
+  document.body.classList.remove("busy");
+  if (msg.ok) {
+    $("#head").innerHTML = intro("Dwarpal is up to date", `Version ${BOOT.version || ""} is installed and protection is running.`, "ok");
+    $("#now").textContent = "This window closes in a moment.";
+    setTimeout(() => send({ cmd: "exit" }), 2500);
+    return;
+  }
+  $("#head").innerHTML = intro("The update didn't finish", "Your previous settings were kept.", "bad");
+  $("#now").textContent = "";
+  $("#after").innerHTML = `<div class="callout warn">${icon("alert")}<div>${esc(msg.error || "Something went wrong.")}</div></div><div class="actions"><button class="btn primary" data-act="exit">Close</button></div>`;
 }
 
 function working() {
@@ -147,6 +203,9 @@ function paintSteps() {
   const pct = Math.min(100, Math.round((done / total) * 100));
   $("#bar").style.width = pct + "%";
   $("#pct").textContent = pct + "%";
+  const now = $("#now");
+  const run = S.steps.find((s) => (S.states[s.id] || {}).state === "run");
+  if (now && run) now.textContent = run.label + "\u2026";
   list.querySelector(".step.run")?.scrollIntoView({ block: "nearest" });
 }
 
@@ -164,6 +223,7 @@ function summaryRows(results) {
 }
 
 function finished(msg) {
+  if (UPDATE) return updated(msg);
   S.busy = false;
   document.body.classList.remove("busy");
   const results = msg.results || [];
@@ -194,7 +254,11 @@ function finished(msg) {
 
 window.__dwarpalReceive = (msg) => {
   if (!msg || !msg.type) return;
-  if (msg.type === "docs") {
+  if (msg.type === "db") {
+    if (msg.ok) { S.db = msg; S.dbIssue = null; }
+    else S.dbIssue = msg;
+    refreshDb();
+  } else if (msg.type === "docs") {
     S.docs = msg;
     if (!S.touched.has("documents")) S.opts.documents = !!msg.on;
     refreshRow("documents");
@@ -215,11 +279,18 @@ const ACTIONS = {
     if (!BOOT.git) opts.gitHooks = false;
     S.opts = opts;
     working();
-    send({ cmd: "install", options: opts });
+    send({ cmd: "install", options: opts, dbDir: S.db ? S.db.dir : null });
   },
   uninstall() {
     working();
-    send({ cmd: "uninstall", options: { purge: S.purge, dnsReset: S.dnsReset } });
+    send({ cmd: "uninstall", options: { purge: S.purge, dnsReset: S.dnsReset, deleteDb: !!BOOT.dbDir && S.deleteDb } });
+  },
+  pickDb(a) {
+    a.disabled = false;
+    send({ cmd: "pickDb", current: S.db ? S.db.dir : (S.dbIssue ? S.dbIssue.dir : null) });
+  },
+  useDb(a) {
+    send({ cmd: "useDb", dir: a.dataset.dir });
   },
   open() { send({ cmd: "open" }); },
   exit() { send({ cmd: "exit" }); },
@@ -235,8 +306,9 @@ function toggle(sw) {
 }
 
 function start() {
-  $("#caption").textContent = INSTALL ? "Dwarpal Setup" : "Remove Dwarpal";
-  if (INSTALL) welcome();
+  $("#caption").textContent = UPDATE ? "Updating Dwarpal" : INSTALL ? "Dwarpal Setup" : "Remove Dwarpal";
+  if (UPDATE) updating();
+  else if (INSTALL) welcome();
   else confirmRemove();
 
   document.addEventListener("click", (e) => {
@@ -263,6 +335,7 @@ function start() {
     if (e.target.id === "desktop") S.opts.desktop = e.target.checked;
     if (e.target.id === "purge") S.purge = e.target.checked;
     if (e.target.id === "dnsReset") S.dnsReset = e.target.checked;
+    if (e.target.id === "deleteDb") S.deleteDb = e.target.checked;
   });
 
   document.addEventListener("keydown", (e) => {
@@ -278,8 +351,10 @@ function start() {
   document.addEventListener("contextmenu", (e) => e.preventDefault());
 
   send({ cmd: "ready" });
-  void document.body.offsetHeight;
-  send({ cmd: "win.ready" });
+  let shown = false;
+  const reveal = () => { if (!shown) { shown = true; send({ cmd: "win.ready" }); } };
+  requestAnimationFrame(() => requestAnimationFrame(reveal));
+  setTimeout(reveal, 600);
 }
 
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);

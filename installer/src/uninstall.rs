@@ -1,6 +1,11 @@
-use crate::plan::{run_plan, uninstall_steps, Facts, Layout, Outcome, Report, Step, UninstallOptions, RUN_NAME};
-use crate::sys;
+use crate::install::{cli_args, read_config};
+use crate::plan::{
+    db_dir_or_default, remove_except, run_plan, uninstall_steps, Facts, Layout, Outcome, Report, Step,
+    UninstallOptions, RUN_NAME,
+};
+use crate::{drives, sys};
 use anyhow::{anyhow, Result};
+use dwarpal::platform::service;
 use dwarpal_ui::win::set_run_entry;
 use serde_json::Value;
 use std::fs;
@@ -12,11 +17,10 @@ const SHORT: Duration = Duration::from_secs(90);
 const LONG: Duration = Duration::from_secs(300);
 
 pub fn facts(layout: &Layout) -> Facts {
-    fs::read(layout.home.join("config.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .map(|v| Facts::from_config(&v))
-        .unwrap_or_default()
+    let cfg = read_config(layout);
+    let mut facts = Facts::from_config(&cfg);
+    facts.db_dir = db_dir_or_default(&cfg, &[layout.db_fallback(), layout.home.join("db")]);
+    facts
 }
 
 pub struct Uninstaller {
@@ -32,7 +36,15 @@ impl Uninstaller {
 
     fn dwarpal(&self, args: &[&str], timeout: Duration) -> Result<String> {
         let cli = self.cli().ok_or_else(|| anyhow!("the Dwarpal command-line tool is already gone"))?;
-        sys::run_checked(&cli, &self.layout.cli_args(args), timeout)
+        sys::run_checked(&cli, &self.args(args), timeout)
+    }
+
+    fn args(&self, args: &[&str]) -> Vec<String> {
+        if self.cli().is_some_and(|c| c == self.layout.cli()) {
+            cli_args(&self.layout, args)
+        } else {
+            self.layout.cli_args(args)
+        }
     }
 
     fn soft(&self, args: &[&str], timeout: Duration, done: &str) -> Outcome {
@@ -43,12 +55,34 @@ impl Uninstaller {
     }
 
     fn stop(&self) -> Outcome {
-        let Some(cli) = self.cli() else { return Outcome::ok("Protection was not running") };
-        let result = sys::run(&cli, &self.layout.cli_args(&["stop"]), Duration::from_secs(25), false);
+        let removed = service::uninstall();
+        let Some(cli) = self.cli() else {
+            return match removed {
+                Ok(true) => Outcome::ok("Protection stopped and the Windows service removed"),
+                Ok(false) => Outcome::ok("Protection was not running"),
+                Err(e) => Outcome::fail(format!("the Windows service could not be removed: {e:#}")),
+            };
+        };
+        let result = sys::run(&cli, &self.args(&["stop"]), Duration::from_secs(25), false);
         thread::sleep(Duration::from_millis(600));
-        match result {
-            Ok((0, _)) => Outcome::ok("Protection stopped"),
-            Ok((code, _)) => Outcome::fail(format!("protection did not stop cleanly (code {code})")),
+        let _ = sys::run(&cli, &self.args(&["tripwire", "remove"]), SHORT, false);
+        let _ = sys::run(&cli, &self.args(&["stealer", "disarm"]), SHORT, false);
+        match (removed, result) {
+            (Err(e), _) => Outcome::fail(format!("the Windows service could not be removed: {e:#}")),
+            (Ok(svc), Ok((0, _))) => Outcome::ok(if svc {
+                "Protection stopped and the Windows service removed"
+            } else {
+                "Protection stopped"
+            }),
+            (Ok(_), Ok((code, _))) => Outcome::fail(format!("protection did not stop cleanly (code {code})")),
+            (Ok(_), Err(e)) => Outcome::fail(format!("{e:#}")),
+        }
+    }
+
+    fn database(&self) -> Outcome {
+        let Some(dir) = &self.facts.db_dir else { return Outcome::ok("No separate database folder") };
+        match drives::remove(dir) {
+            Ok(note) => Outcome::ok(note),
             Err(e) => Outcome::fail(format!("{e:#}")),
         }
     }
@@ -113,16 +147,34 @@ impl Uninstaller {
     }
 
     fn data(&self) -> Outcome {
-        let home = &self.layout.home;
-        if !home.exists() {
+        let keep = self.facts.db_dir.as_deref().filter(|d| !self.options.delete_db && d.exists());
+        let dirs = [&self.layout.secure, &self.layout.home];
+        if dirs.iter().all(|d| !d.exists()) {
             return Outcome::ok("Nothing left to delete");
         }
-        match fs::remove_dir_all(home) {
-            Ok(()) => Outcome::ok("Settings, history and quarantine deleted"),
-            Err(e) => {
-                sys::remove_later(home.clone());
-                Outcome::fail(format!("some files were in use and will be removed in a moment ({e})"))
+        let mut busy = Vec::new();
+        let mut kept = false;
+        for dir in dirs {
+            match remove_except(dir, keep) {
+                Ok(k) => kept |= k,
+                Err(e) => {
+                    if keep.is_none() {
+                        sys::remove_later(dir.clone());
+                    }
+                    busy.push(format!("{} ({e})", dir.display()));
+                }
             }
+        }
+        if !busy.is_empty() {
+            return Outcome::fail(format!(
+                "some files were in use and will be removed in a moment: {}",
+                busy.join("; ")
+            ));
+        }
+        if kept {
+            Outcome::ok("Settings, history and quarantine deleted; the detection database was kept")
+        } else {
+            Outcome::ok("Settings, history and quarantine deleted")
         }
     }
 
@@ -169,6 +221,7 @@ impl Uninstaller {
                 Ok(()) => Outcome::ok("Removed from Installed apps"),
                 Err(e) => Outcome::fail(format!("{e:#}")),
             },
+            "database" => self.database(),
             "data" => self.data(),
             "files" => self.files(),
             other => Outcome::fail(format!("unknown step {other}")),

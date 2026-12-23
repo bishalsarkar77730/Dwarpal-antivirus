@@ -1,10 +1,11 @@
 use super::args::{DevCmd, HooksCmd, InstallArgs, PackageManager, ProjectCmd};
 use super::commands::{EXIT_OK, EXIT_THREATS};
+use super::secrets as secrets_cli;
 use anyhow::{bail, Context, Result};
 use dwarpal::alerts;
 use dwarpal::config::Home;
 use dwarpal::devguard::install::{self, Manager, Options};
-use dwarpal::devguard::{git, DevGuard, Report, Severity};
+use dwarpal::devguard::{git, secrets, DevGuard, Report, Severity};
 use dwarpal::logging;
 use dwarpal::protection::Quarantine;
 use dwarpal::runtime::guardian::{self, Integrity};
@@ -164,14 +165,16 @@ fn hooks(home: &Home, cmd: HooksCmd) -> Result<i32> {
             let exe = hook_exe(home)?;
             let template = git::install_global(&exe, home)?;
             println!("Installed Dwarpal hooks into the git template directory {}", template.display());
-            println!("Every future `git clone` and `git init` gets them automatically.");
+            println!("Every future `git clone` and `git init` gets them automatically, including the pre-commit");
+            println!("secret check that stops API keys, tokens and passwords from being committed.");
             println!("Existing repositories: run `dwarpal dev hooks install` inside each one (or `git init` again).");
         }
         HooksCmd::Install { path, global: false } => {
             let repo = git::repo_root(&normalize(&path))?;
             let dir = install_repo_hooks(home, &repo)?;
             println!("Installed Dwarpal hooks for {} in {}", repo.display(), dir.display());
-            println!("Code arriving through pull, merge, rebase and checkout is scanned automatically.");
+            println!("Code arriving through pull, merge, rebase and checkout is scanned automatically,");
+            println!("and every commit is checked for API keys, tokens and passwords first.");
         }
         HooksCmd::Uninstall { global: true, .. } => {
             git::uninstall_global(home)?;
@@ -239,6 +242,9 @@ fn project(home: &Home, cmd: ProjectCmd) -> Result<i32> {
 }
 
 pub fn hook_run(home: Option<PathBuf>, kind: &str, args: &[String]) -> i32 {
+    if kind == git::PRE_COMMIT {
+        return commit_hook(home);
+    }
     match panic::catch_unwind(AssertUnwindSafe(|| hook_check(home, kind, args))) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => eprintln!("dwarpal: hook check failed ({e:#}); your git operation was not affected"),
@@ -282,4 +288,53 @@ fn hook_check(home: Option<PathBuf>, kind: &str, args: &[String]) -> Result<()> 
     }
     println!("========================\n");
     Ok(())
+}
+
+fn commit_hook(home: Option<PathBuf>) -> i32 {
+    match panic::catch_unwind(AssertUnwindSafe(|| commit_check(home))) {
+        Ok(Ok(true)) => git::EXIT_COMMIT_BLOCKED,
+        Ok(Ok(false)) => EXIT_OK,
+        Ok(Err(e)) => {
+            eprintln!("dwarpal: secret check failed ({e:#}); the commit was not blocked");
+            EXIT_OK
+        }
+        Err(_) => {
+            eprintln!("dwarpal: secret check crashed; the commit was not blocked");
+            EXIT_OK
+        }
+    }
+}
+
+fn commit_check(home: Option<PathBuf>) -> Result<bool> {
+    if std::env::var_os(git::SKIP_HOOK_ENV).is_some() {
+        return Ok(false);
+    }
+    let home = Home::resolve(home)?;
+    let cfg = home.load_config()?.secrets;
+    if !cfg.enabled {
+        return Ok(false);
+    }
+    logging::init(&home, "hook", false);
+    let started = Instant::now();
+    let repo = git::repo_root(&std::env::current_dir()?)?;
+    let report = secrets::scan_staged(&cfg, &repo)?;
+    log::info!(
+        "pre-commit secret check in {}: {} file(s), {} finding(s) in {} ms",
+        repo.display(),
+        report.files_scanned,
+        report.findings.len(),
+        started.elapsed().as_millis()
+    );
+    if report.findings.is_empty() {
+        return Ok(false);
+    }
+    eprint!("{}", secrets_cli::commit_message(&report, cfg.block_commits));
+    let level = if cfg.block_commits { "critical" } else { "warning" };
+    let action = if cfg.block_commits { "commit blocked" } else { "commit allowed" };
+    for f in &report.findings {
+        let subject = format!("{}:{}", f.path, f.line);
+        let detail = format!("{} {} in {} ({action})", f.description, f.redacted, repo.display());
+        alerts::record(&home, level, "git-hook", &subject, &detail);
+    }
+    Ok(cfg.block_commits)
 }

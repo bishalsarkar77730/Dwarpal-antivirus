@@ -1,8 +1,7 @@
 use crate::config::Home;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 
 const MAX_ALERT_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -60,14 +59,20 @@ pub fn record_kind(home: &Home, kind: &str, level: &str, subject: &str, detail: 
 }
 
 fn write(home: &Home, alert: Alert) {
+    use crate::platform::safepath::{self, Area};
     let path = home.alerts_file();
     if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_ALERT_BYTES) {
-        let _ = fs::rename(&path, path.with_extension("jsonl.1"));
+        let rotated = path.with_extension("jsonl.1");
+        if safepath::privileged() {
+            let _ = safepath::rename(&path, &rotated, Area::Anywhere);
+        } else {
+            let _ = fs::rename(&path, rotated);
+        }
     }
-    if let (Ok(line), Ok(mut f)) =
-        (serde_json::to_string(&alert), OpenOptions::new().create(true).append(true).open(&path))
-    {
-        let _ = writeln!(f, "{line}");
+    if let Ok(line) = serde_json::to_string(&alert) {
+        if let Err(e) = safepath::append_line(&path, &line) {
+            log::warn!("could not record an alert in {}: {e:#}", path.display());
+        }
     }
 }
 

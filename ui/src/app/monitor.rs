@@ -3,16 +3,17 @@ use super::tray::TrayState;
 use super::{AppEvent, Shared};
 use dwarpal::alerts::Alert;
 use dwarpal::config::Home;
-use dwarpal::platform::perf::GameDetector;
-use dwarpal::platform::process_alive;
-use dwarpal::util::read_pid;
+use dwarpal::platform::perf::{self, GameDetector};
+use dwarpal::platform::service;
+use dwarpal::protection::idlescan;
+use dwarpal_ui::text::{t, tf, tn};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(1500);
 
@@ -32,11 +33,20 @@ fn is_healed(a: &Alert) -> bool {
 }
 
 fn needs_attention(a: &Alert) -> bool {
-    a.level == "critical" && matches!(a.kind.as_str(), "threat" | "heal-failed" | "dns" | "firewall" | "dev" | "web")
+    match a.level.as_str() {
+        "critical" => true,
+        "warning" => {
+            matches!(
+                a.kind.as_str(),
+                "persistence" | "privacy" | "usb" | "extension" | "pup" | "stealer" | "ransomware"
+            )
+        }
+        _ => false,
+    }
 }
 
 fn worth_notifying(a: &Alert) -> bool {
-    needs_attention(a) || is_healed(a)
+    needs_attention(a) || is_healed(a) || matches!(a.kind.as_str(), "usb" | "scan")
 }
 
 fn read_from(home: &Home, offset: u64) -> (Vec<Alert>, u64) {
@@ -63,47 +73,82 @@ fn file_name(subject: &str) -> String {
     Path::new(subject).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| subject.to_string())
 }
 
-fn summary(events: &[Alert]) -> (String, String, bool) {
-    let threats: Vec<&Alert> = events.iter().filter(|a| is_threat(a)).collect();
-    let healed = events.iter().filter(|a| is_healed(a)).count();
-    let other: Vec<&Alert> = events.iter().filter(|a| !is_threat(a) && !is_healed(a)).collect();
-    let alert = events.iter().any(needs_attention);
-    if events.len() == 1 {
-        let a = &events[0];
-        let (title, body) = if is_threat(a) {
-            let blocked = a.quarantine_id.is_some();
-            (
-                if blocked { "Threat blocked" } else { "Threat found" },
-                format!("{}: {}", file_name(&a.subject), a.detail),
-            )
-        } else if is_healed(a) {
-            ("File repaired", format!("{} was changed and has been restored.", file_name(&a.subject)))
-        } else {
-            match a.kind.as_str() {
-                "dns" => ("DNS change blocked", a.detail.clone()),
-                "firewall" => ("Firewall tampering stopped", a.detail.clone()),
-                "web" => ("Website redirect blocked", a.detail.clone()),
-                "dev" => ("Malicious code in a project", format!("{}: {}", file_name(&a.subject), a.detail)),
-                _ => ("Dwarpal needs your attention", a.detail.clone()),
-            }
-        };
-        return (title.into(), body, alert);
-    }
-    let mut parts = Vec::new();
-    if !threats.is_empty() {
-        parts.push(format!("{} threat{} blocked", threats.len(), if threats.len() == 1 { "" } else { "s" }));
-    }
-    if healed > 0 {
-        parts.push(format!("{healed} file{} repaired", if healed == 1 { "" } else { "s" }));
-    }
-    if !other.is_empty() {
-        parts.push(format!("{} other alert{}", other.len(), if other.len() == 1 { "" } else { "s" }));
-    }
-    ("Dwarpal handled several events".into(), format!("{}. Open Dwarpal to review.", parts.join(", ")), alert)
+fn first_line(text: &str) -> String {
+    text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_string()
 }
 
-fn alive(path: &Path) -> bool {
-    read_pid(path).is_some_and(process_alive)
+fn single(a: &Alert) -> (String, String) {
+    let critical = a.level == "critical";
+    if is_threat(a) {
+        let key = if a.quarantine_id.is_some() { "note.threat.blocked" } else { "note.threat.found" };
+        return (t(key).into(), format!("{}: {}", file_name(&a.subject), a.detail));
+    }
+    if is_healed(a) {
+        return (t("note.healed").into(), tf("note.healed.body", &[("name", &file_name(&a.subject))]));
+    }
+    let detail = first_line(&a.detail);
+    match a.kind.as_str() {
+        "dns" => (t("note.dns").into(), detail),
+        "firewall" => (t("note.firewall").into(), detail),
+        "web" => (t("note.web").into(), detail),
+        "dev" => (t("note.dev").into(), format!("{}: {detail}", file_name(&a.subject))),
+        "ransomware" => (t("note.ransomware").into(), detail),
+        "stealer" if critical => (t("note.stealer").into(), a.subject.clone()),
+        "stealer" => (t("note.stealer.warning").into(), a.subject.clone()),
+        "persistence" if critical => (t("note.persistence.critical").into(), a.subject.clone()),
+        "persistence" => (t("note.persistence").into(), a.subject.clone()),
+        "usb" if critical || a.level == "warning" => (t("note.usb.threat").into(), a.subject.clone()),
+        "usb" => (t("note.usb").into(), a.subject.clone()),
+        "privacy" => (t("note.privacy").into(), detail),
+        "clipboard" => (t("note.clipboard").into(), detail),
+        "extension" => (t("note.extension").into(), a.subject.clone()),
+        "pup" => (t("note.pup").into(), a.subject.clone()),
+        "scan" => (t("note.scan").into(), detail),
+        _ => (t("note.attention").into(), detail),
+    }
+}
+
+fn summary(events: &[Alert]) -> (String, String, bool) {
+    let threats = events.iter().filter(|a| is_threat(a)).count();
+    let healed = events.iter().filter(|a| is_healed(a)).count();
+    let other = events.len() - threats - healed;
+    let alert = events.iter().any(needs_attention);
+    if events.len() == 1 {
+        let (title, body) = single(&events[0]);
+        return (title, body, alert);
+    }
+    let mut parts = Vec::new();
+    if threats > 0 {
+        parts.push(tn("note.many.threats", threats));
+    }
+    if healed > 0 {
+        parts.push(tn("note.many.healed", healed));
+    }
+    if other > 0 {
+        parts.push(tn("note.many.other", other));
+    }
+    (t("note.many").into(), tf("note.many.body", &[("parts", &parts.join(", "))]), alert)
+}
+
+#[derive(Debug, Default)]
+struct Heartbeat {
+    last: Option<Instant>,
+}
+
+impl Heartbeat {
+    fn due(&self, gaming: bool) -> bool {
+        gaming && self.last.is_none_or(|t| t.elapsed() >= perf::HEARTBEAT_EVERY)
+    }
+
+    fn update(&mut self, home: &Home, gaming: bool) {
+        if self.due(gaming) {
+            if perf::write_heartbeat(home).is_ok() {
+                self.last = Some(Instant::now());
+            }
+        } else if !gaming && self.last.take().is_some() {
+            perf::clear_heartbeat(home);
+        }
+    }
 }
 
 fn run(shared: &Arc<Shared>) {
@@ -123,6 +168,7 @@ fn run(shared: &Arc<Shared>) {
     }
     let cfg = home.load_config().unwrap_or_default();
     let mut games = GameDetector::new(&cfg.performance);
+    let mut heartbeat = Heartbeat::default();
     let mut queued: Vec<Alert> = Vec::new();
     let mut tick: u64 = 0;
     loop {
@@ -135,8 +181,14 @@ fn run(shared: &Arc<Shared>) {
             }
         }
         offset = next;
-        let running = alive(&home.guardian_pid_file()) && alive(&home.engine_pid_file());
+        let running = service::protection_running(&home);
         let gaming = games.active();
+        heartbeat.update(&home, gaming);
+        if tick % 3 == 1 {
+            if let Some(idle) = idlescan::session_idle_secs() {
+                let _ = idlescan::write_idle_heartbeat(&home, idle);
+            }
+        }
         let (unseen, was_gaming) = match shared.state.lock() {
             Ok(mut st) => {
                 st.threats += fresh.iter().filter(|a| is_threat(a)).count();
@@ -153,26 +205,19 @@ fn run(shared: &Arc<Shared>) {
         if !queued.is_empty() && !gaming {
             let (title, mut body, alert) = summary(&queued);
             if was_gaming {
-                body = format!("While you were playing: {body}");
+                body = tf("note.while_gaming", &[("body", &body)]);
             }
             shared.send(AppEvent::Notify { title, body, alert });
             queued.clear();
         }
         let (state, tip) = if unseen > 0 {
-            (
-                TrayState::Alert,
-                format!(
-                    "Dwarpal - {unseen} alert{} need{} your attention",
-                    if unseen == 1 { "" } else { "s" },
-                    if unseen == 1 { "s" } else { "" }
-                ),
-            )
+            (TrayState::Alert, tn("tray.tip.alerts", unseen))
         } else if !running {
-            (TrayState::Off, "Dwarpal - protection is off".to_string())
+            (TrayState::Off, t("tray.tip.off").to_string())
         } else if gaming {
-            (TrayState::Protected, "Dwarpal - protected (game mode)".to_string())
+            (TrayState::Protected, t("tray.tip.gaming").to_string())
         } else {
-            (TrayState::Protected, "Dwarpal - you're protected".to_string())
+            (TrayState::Protected, t("tray.tip.on").to_string())
         };
         shared.send(AppEvent::Tray(state, tip));
         if shared.window_open.load(Ordering::SeqCst) && (tick.is_multiple_of(2) || !fresh.is_empty()) {
@@ -225,6 +270,42 @@ mod tests {
         let (_, body, alert) = summary(&events);
         assert!(body.contains("2 threats blocked") && body.contains("1 file repaired"), "{body}");
         assert!(alert);
+    }
+
+    #[test]
+    fn heartbeat_is_written_while_gaming_and_cleared_after() {
+        let dir = std::env::temp_dir().join(format!("dwarpal-hb-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let home = Home::resolve(Some(dir.clone())).unwrap();
+        let path = perf::heartbeat_path(&home);
+        let mut hb = Heartbeat::default();
+        hb.update(&home, false);
+        assert!(!path.exists());
+        hb.update(&home, true);
+        assert!(path.exists());
+        assert!(!hb.due(true));
+        hb.update(&home, false);
+        assert!(!path.exists());
+        assert!(hb.due(true));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn new_kinds_get_their_own_titles() {
+        let (title, body, alert) = summary(&[Alert {
+            subject: "Password stealer stopped: evil.exe".into(),
+            ..super::tests::alert(
+                "stealer",
+                "critical",
+                "evil.exe read your cookies.\n\nWhat to do now:\n- change passwords",
+            )
+        }]);
+        assert_eq!(title, "Password stealer stopped");
+        assert_eq!(body, "Password stealer stopped: evil.exe");
+        assert!(alert);
+        let (title, body, _) = summary(&[super::tests::alert("clipboard", "critical", "UPI ID swapped\nmore")]);
+        assert_eq!(title, "Clipboard swap blocked");
+        assert_eq!(body, "UPI ID swapped");
     }
 
     #[test]

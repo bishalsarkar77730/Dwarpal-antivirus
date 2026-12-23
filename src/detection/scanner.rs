@@ -1,10 +1,14 @@
 use crate::config::{Config, Home};
+use crate::detection::feeds;
+use crate::detection::hashdb::HashDb;
 use crate::detection::signatures::{SignatureDb, SignatureFile};
+use crate::detection::yara::YaraRules;
 use crate::util::{sha256_bytes, sha256_file};
 use anyhow::Result;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone)]
@@ -22,6 +26,9 @@ pub struct Scanner {
     home_root: PathBuf,
     exclude: Vec<String>,
     trusted: HashSet<String>,
+    feed_hashes: Option<Arc<HashDb>>,
+    yara: Option<Arc<YaraRules>>,
+    db_version: u64,
 }
 
 const EXECUTABLE_EXT: &[&str] =
@@ -33,6 +40,7 @@ const DOCUMENT_EXT: &[&str] = &[
 impl Scanner {
     pub fn new(home: &Home, cfg: &Config) -> Result<Self> {
         let sigs = SignatureFile::load_or_builtin(&home.signatures_path())?;
+        let loaded = feeds::load(home, &cfg.detection);
         Ok(Self {
             db: SignatureDb::new(&sigs)?,
             threshold: cfg.heuristic_threshold,
@@ -40,7 +48,25 @@ impl Scanner {
             home_root: home.root.clone(),
             exclude: cfg.exclude.iter().map(|e| e.to_lowercase()).collect(),
             trusted: cfg.trusted.iter().map(|h| h.to_lowercase()).collect(),
+            feed_hashes: loaded.hashes,
+            yara: loaded.yara,
+            db_version: loaded.version,
         })
+    }
+
+    pub fn db_version(&self) -> u64 {
+        self.db_version
+    }
+
+    pub fn feed_counts(&self) -> (usize, usize) {
+        (self.feed_hashes.as_ref().map_or(0, |h| h.len()), self.yara.as_ref().map_or(0, |y| y.count()))
+    }
+
+    fn hash_threat(&self, sha: &str) -> Option<String> {
+        if let Some(t) = self.db.lookup_hash(sha) {
+            return Some(t.to_string());
+        }
+        self.feed_hashes.as_ref().and_then(|h| h.lookup(sha))
     }
 
     pub fn db(&self) -> &SignatureDb {
@@ -68,13 +94,20 @@ impl Scanner {
             if self.trusted.contains(&sha) {
                 return Ok(Verdict::Clean);
             }
-            return Ok(match self.db.lookup_hash(&sha) {
-                Some(t) => Verdict::Malicious { threat: t.to_string() },
+            return Ok(match self.hash_threat(&sha) {
+                Some(threat) => Verdict::Malicious { threat },
                 None => Verdict::Clean,
             });
         }
         let data = fs::read(path)?;
-        Ok(self.scan_bytes(path, &data))
+        let verdict = self.scan_bytes(path, &data);
+        if matches!(verdict, Verdict::Suspicious { .. })
+            && data.starts_with(b"MZ")
+            && crate::protection::persistence::trust::verify(path).is_signed()
+        {
+            return Ok(Verdict::Clean);
+        }
+        Ok(verdict)
     }
 
     pub fn scan_bytes(&self, path: &Path, data: &[u8]) -> Verdict {
@@ -82,11 +115,14 @@ impl Scanner {
         if self.trusted.contains(&sha) {
             return Verdict::Clean;
         }
-        if let Some(t) = self.db.lookup_hash(&sha) {
-            return Verdict::Malicious { threat: t.to_string() };
+        if let Some(threat) = self.hash_threat(&sha) {
+            return Verdict::Malicious { threat };
         }
         if let Some(t) = self.db.find_pattern(data) {
             return Verdict::Malicious { threat: t.to_string() };
+        }
+        if let Some(threat) = self.yara.as_ref().and_then(|y| y.scan(data)) {
+            return Verdict::Malicious { threat };
         }
         let mut score = 0;
         let mut reasons = Vec::new();

@@ -1,5 +1,6 @@
 use super::AppEvent;
 use anyhow::{bail, Result};
+use dwarpal_ui::text::t;
 use dwarpal_ui::win::{wide, WM_DWARPAL_SHOW};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -29,6 +30,7 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 static PROXY: OnceLock<Mutex<EventLoopProxy<AppEvent>>> = OnceLock::new();
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(true);
+static CLICK_ROUTE: Mutex<String> = Mutex::new(String::new());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayState {
@@ -60,6 +62,16 @@ fn fill(dst: &mut [u16], s: &str) {
     dst[w.len()] = 0;
 }
 
+fn click_route() -> String {
+    CLICK_ROUTE.lock().ok().map(|r| r.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| "activity".into())
+}
+
+fn set_click_route(route: &str) {
+    if let Ok(mut r) = CLICK_ROUTE.lock() {
+        *r = route.to_string();
+    }
+}
+
 fn load_icon(id: u16, metric: i32) -> HICON {
     unsafe {
         let size = GetSystemMetrics(metric);
@@ -89,16 +101,16 @@ fn show_menu(hwnd: HWND) {
             return;
         }
         let items: [(usize, &str); 3] = [
-            (ID_OPEN, "Open Dwarpal"),
-            (ID_SCAN, "Quick scan"),
-            (ID_TOGGLE, if RUNNING.load(Ordering::SeqCst) { "Pause protection" } else { "Turn protection on" }),
+            (ID_OPEN, t("tray.open")),
+            (ID_SCAN, t("tray.quick_scan")),
+            (ID_TOGGLE, if RUNNING.load(Ordering::SeqCst) { t("tray.pause") } else { t("tray.resume") }),
         ];
         for (id, label) in items {
             let text = wide(label);
             AppendMenuW(menu, MF_STRING, id, text.as_ptr());
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        let exit = wide("Close tray icon (protection keeps running)");
+        let exit = wide(t("tray.exit"));
         AppendMenuW(menu, MF_STRING, ID_EXIT, exit.as_ptr());
         SetMenuDefaultItem(menu, ID_OPEN as u32, 0);
         let mut pt = POINT { x: 0, y: 0 };
@@ -130,7 +142,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         match (lparam as u32) & 0xFFFF {
             NIN_SELECT | NIN_KEYSELECT => send(AppEvent::Open(None)),
             WM_CONTEXTMENU => show_menu(hwnd),
-            NIN_BALLOONUSERCLICK => send(AppEvent::Open(Some("activity".into()))),
+            NIN_BALLOONUSERCLICK => send(AppEvent::Open(Some(click_route()))),
             _ => {}
         }
         return 0;
@@ -161,7 +173,7 @@ impl Tray {
             RegisterClassExW(&wc);
             let msg = wide("TaskbarCreated");
             TASKBAR_CREATED.store(RegisterWindowMessageW(msg.as_ptr()), Ordering::SeqCst);
-            let title = wide("Dwarpal");
+            let title = wide(t("app.name"));
             CreateWindowExW(
                 0,
                 class.as_ptr(),
@@ -185,7 +197,7 @@ impl Tray {
             small: [load_icon(1, SM_CXSMICON), load_icon(2, SM_CXSMICON), load_icon(3, SM_CXSMICON)],
             large: [load_icon(1, SM_CXICON), load_icon(2, SM_CXICON), load_icon(3, SM_CXICON)],
             state: TrayState::Protected,
-            tip: "Dwarpal".into(),
+            tip: t("app.name").into(),
         };
         tray.add();
         Ok(tray)
@@ -230,6 +242,16 @@ impl Tray {
     }
 
     pub fn notify(&self, title: &str, body: &str, alert: bool) {
+        set_click_route("activity");
+        self.balloon(title, body, alert);
+    }
+
+    pub fn notify_to(&self, title: &str, body: &str, route: &str) {
+        set_click_route(route);
+        self.balloon(title, body, false);
+    }
+
+    fn balloon(&self, title: &str, body: &str, alert: bool) {
         let mut d = self.data();
         d.uFlags = NIF_INFO;
         fill(&mut d.szInfoTitle, title);

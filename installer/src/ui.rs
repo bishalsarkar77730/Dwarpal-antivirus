@@ -1,11 +1,11 @@
-use crate::install::Installer;
+use crate::install::{Installer, Updater};
 use crate::plan::{InstallOptions, Launch, Layout, Mode, UninstallOptions};
 use crate::uninstall::{self, Uninstaller};
-use crate::{payload, probe, sys};
+use crate::{drives, payload, probe, sys};
 use dwarpal_ui::shell::{self, Asset, Spec, Surface};
 use dwarpal_ui::win;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 use tao::event::{Event, WindowEvent};
@@ -46,6 +46,7 @@ fn boot(launch: &Launch, layout: &Layout) -> Value {
     match launch.mode {
         Mode::Install => {
             let git = probe::git().is_some();
+            let db = drives::default_dir(layout);
             json!({
                 "mode": "install",
                 "version": version,
@@ -54,8 +55,15 @@ fn boot(launch: &Launch, layout: &Layout) -> Value {
                 "upgrade": layout.cli().is_file(),
                 "git": git,
                 "defaults": InstallOptions::recommended(git, false),
+                "db": drives::describe(&db, layout),
             })
         }
+        Mode::Update => json!({
+            "mode": "update",
+            "version": version,
+            "programDir": program_dir,
+            "payload": payload::present(),
+        }),
         Mode::Uninstall => {
             let facts = uninstall::facts(layout);
             json!({
@@ -65,6 +73,8 @@ fn boot(launch: &Launch, layout: &Layout) -> Value {
                 "dnsManaged": facts.dns_managed,
                 "dnsLabel": facts.dns_label,
                 "purge": UninstallOptions::default().purge,
+                "dbDir": facts.db_dir.as_ref().filter(|d| d.exists()).map(|d| d.display().to_string()),
+                "deleteDb": UninstallOptions::default().delete_db,
             })
         }
     }
@@ -95,6 +105,7 @@ fn start_job(proxy: &EventLoopProxy<Ev>, job: impl FnOnce(&dyn Fn(Value)) + Send
 }
 
 struct Session {
+    mode: Mode,
     layout: Layout,
     proxy: EventLoopProxy<Ev>,
     surface: Option<Surface>,
@@ -112,6 +123,25 @@ impl Session {
                 self.ready = true;
                 if let Some(docs) = self.docs.take() {
                     self.push(&docs);
+                }
+                if self.mode == Mode::Update && !self.started && payload::present() {
+                    let updater = Updater::new(self.layout.clone());
+                    self.begin();
+                    start_job(&self.proxy, move |emit| {
+                        updater.run(emit);
+                    });
+                }
+            }
+            "pickDb" if !self.started => {
+                let start = msg["current"].as_str().map(PathBuf::from);
+                let owner = self.surface.as_ref().map(|s| s.hwnd()).unwrap_or_default();
+                if let Some(dir) = drives::pick_folder(owner, start.as_deref()) {
+                    self.push(&drives::describe(&dir, &self.layout));
+                }
+            }
+            "useDb" if !self.started => {
+                if let Some(dir) = msg["dir"].as_str().filter(|d| !d.is_empty()) {
+                    self.push(&drives::describe(Path::new(dir), &self.layout));
                 }
             }
             "win.ready" => {
@@ -136,7 +166,13 @@ impl Session {
             }
             "install" if !self.started && payload::present() => {
                 let options: InstallOptions = serde_json::from_value(msg["options"].clone()).unwrap_or_default();
-                let installer = Installer { layout: self.layout.clone(), options, documents: probe::documents() };
+                let db_dir = msg["dbDir"]
+                    .as_str()
+                    .filter(|d| !d.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|d| drives::describe(d, &self.layout)["ok"] == true);
+                let installer =
+                    Installer { layout: self.layout.clone(), options, documents: probe::documents(), db_dir };
                 self.begin();
                 start_job(&self.proxy, move |emit| {
                     installer.run(emit);
@@ -181,8 +217,12 @@ pub fn run(launch: Launch, layout: Layout) -> i32 {
     let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let ipc_proxy = proxy.clone();
-    let title = if launch.mode == Mode::Install { "Dwarpal Setup" } else { "Remove Dwarpal" };
-    let (width, height) = (700.0, 680.0);
+    let title = match launch.mode {
+        Mode::Install => "Dwarpal Setup",
+        Mode::Update => "Updating Dwarpal",
+        Mode::Uninstall => "Remove Dwarpal",
+    };
+    let (width, height) = if launch.mode == Mode::Update { (460.0, 300.0) } else { (700.0, 680.0) };
     let dark = !win::system_light();
     let mut boot = boot(&launch, &layout);
     if let Some(obj) = boot.as_object_mut() {
@@ -224,8 +264,16 @@ pub fn run(launch: Launch, layout: Layout) -> i32 {
             let _ = docs_proxy.send_event(Ev::Docs(json!({ "type": "docs", "on": on, "note": note })));
         });
     }
-    let mut session =
-        Session { layout, proxy, surface: Some(surface), busy: false, started: false, ready: false, docs: None };
+    let mut session = Session {
+        mode: launch.mode,
+        layout,
+        proxy,
+        surface: Some(surface),
+        busy: false,
+        started: false,
+        ready: false,
+        docs: None,
+    };
     event_loop.run(move |event, _target, flow| {
         *flow = ControlFlow::Wait;
         let quit = match event {

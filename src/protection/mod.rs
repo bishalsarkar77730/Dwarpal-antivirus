@@ -1,5 +1,12 @@
+pub mod clipboard;
+pub mod extensions;
+pub mod idlescan;
 pub mod persistence;
+pub mod privacy;
+pub mod pup;
 pub mod quarantine;
+pub mod remote;
+pub mod stealer;
 pub mod tripwire;
 pub mod usb;
 pub mod vault;

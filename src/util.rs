@@ -30,6 +30,14 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if crate::platform::safepath::privileged() {
+        let text = serde_json::to_string_pretty(value)?;
+        return crate::platform::safepath::write_atomic(
+            path,
+            text.as_bytes(),
+            crate::platform::safepath::Area::Anywhere,
+        );
+    }
     let tmp = path.with_extension("json.tmp");
     {
         let mut f = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
@@ -41,6 +49,9 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 pub fn write_atomic(dest: &Path, data: &[u8]) -> Result<()> {
+    if crate::platform::safepath::privileged() {
+        return crate::platform::safepath::write_atomic(dest, data, crate::platform::safepath::Area::Anywhere);
+    }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }

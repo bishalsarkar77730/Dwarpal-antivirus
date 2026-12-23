@@ -1,5 +1,6 @@
 use crate::config::{Config, Home};
 use crate::detection::scanner::{Scanner, Verdict};
+use crate::platform::safepath::{self, Area};
 use crate::util::{normalize, read_json, sha256_bytes, sha256_file, write_atomic, write_json_atomic};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -55,11 +56,17 @@ pub struct Vault {
     objects: PathBuf,
     manifest_path: PathBuf,
     max_bytes: u64,
+    home: Home,
 }
 
 impl Vault {
     pub fn new(home: &Home, cfg: &Config) -> Self {
-        Self { objects: home.objects_dir(), manifest_path: home.manifest_path(), max_bytes: cfg.max_protect_bytes }
+        Self {
+            objects: home.objects_dir(),
+            manifest_path: home.manifest_path(),
+            max_bytes: cfg.max_protect_bytes,
+            home: home.clone(),
+        }
     }
 
     pub fn load(&self) -> Result<Manifest> {
@@ -75,7 +82,7 @@ impl Vault {
     }
 
     fn store(&self, path: &Path) -> Result<FileRecord> {
-        let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let data = safepath::read_no_follow(path)?;
         let sha = sha256_bytes(&data);
         let obj = self.objects.join(&sha);
         if !obj.exists() {
@@ -93,7 +100,7 @@ impl Vault {
         if dest.is_dir() {
             bail!("{} was replaced by a directory", dest.display());
         }
-        write_atomic(dest, &data)
+        safepath::write_atomic(dest, &data, Area::UserData)
     }
 
     pub fn protect(&self, root: &Path, scanner: &Scanner) -> Result<ProtectReport> {
@@ -109,6 +116,8 @@ impl Vault {
         m.roots.retain(|r| !r.starts_with(&root));
         m.roots.push(root.clone());
 
+        let decoys: HashSet<PathBuf> =
+            crate::protection::tripwire::TripwireState::load(&self.home).decoys.into_iter().map(|d| d.path).collect();
         let mut rep = ProtectReport::default();
         for entry in WalkDir::new(&root).follow_links(false) {
             let entry = match entry {
@@ -118,7 +127,7 @@ impl Vault {
                     continue;
                 }
             };
-            if !entry.file_type().is_file() || scanner.is_excluded(entry.path()) {
+            if !entry.file_type().is_file() || scanner.is_excluded(entry.path()) || decoys.contains(entry.path()) {
                 continue;
             }
             let path = entry.path();

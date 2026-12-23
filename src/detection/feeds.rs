@@ -1,8 +1,1013 @@
-use crate::config::Home;
+use crate::config::{Config, Home};
+use crate::detection::bazaar;
+use crate::detection::hashdb::{self, Entry, HashDb};
+use crate::detection::location::{self, dir_size, NEEDED_BYTES};
+use crate::detection::yara::{self, YaraRules};
+use crate::detection::yarapack::{self, RepoInfo};
+use crate::util::{read_json, sha256_bytes, sha256_file, write_atomic};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, SystemTime};
+
+pub use crate::detection::location::{check_location, LocationInfo};
+
+pub const HASHES_FILE: &str = "hashes.bin";
+pub const RULES_FILE: &str = "rules.yar";
+const LEGACY_FILES: &[&str] = &["rules.yarc"];
+const KNOWN_FILES: &[&str] = &[HASHES_FILE, RULES_FILE];
+const PART_FILE: &str = ".malwarebazaar-full.part";
+const MAX_FULL_FEED: u64 = 1024 * 1024 * 1024;
+const MAX_SMALL_FEED: u64 = 128 * 1024 * 1024;
+const MAX_RULE_PACK: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DetectionConfig {
+    pub hashes: bool,
+    pub yara: bool,
+    pub update_hours: u64,
+    pub full_refresh_days: u64,
+    pub abuse_ch_auth_key: String,
+    pub hash_full_url: String,
+    pub hash_recent_url: String,
+    pub extra_hash_feeds: Vec<String>,
+    pub max_hashes: usize,
+    pub yara_url: String,
+    pub yara_max_bytes: u64,
+    pub yara_timeout_ms: u64,
+    pub yara_disabled_rules: Vec<String>,
+    pub data_dir: Option<PathBuf>,
+    pub location_confirmed: bool,
+}
+
+impl Default for DetectionConfig {
+    fn default() -> Self {
+        Self {
+            hashes: true,
+            yara: true,
+            update_hours: 24,
+            full_refresh_days: 30,
+            abuse_ch_auth_key: String::new(),
+            hash_full_url: "https://mb-api.abuse.ch/v2/files/exports/{auth_key}/full.csv.zip".into(),
+            hash_recent_url: "https://mb-api.abuse.ch/v2/files/exports/{auth_key}/recent.csv".into(),
+            extra_hash_feeds: vec![],
+            max_hashes: 3_000_000,
+            yara_url: "https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-core.zip".into(),
+            yara_max_bytes: 32 * 1024 * 1024,
+            yara_timeout_ms: 5000,
+            yara_disabled_rules: vec![],
+            data_dir: None,
+            location_confirmed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileRecord {
+    pub sha256: String,
+    pub size: u64,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct DetectionConfig {}
+pub struct DbManifest {
+    pub version: u64,
+    pub dir: Option<PathBuf>,
+    pub files: BTreeMap<String, FileRecord>,
+    pub updated: Option<String>,
+    pub updated_unix: u64,
+    pub last_attempt_unix: u64,
+    pub last_error: Option<String>,
+    pub hashes_unix: u64,
+    pub hashes_full_unix: u64,
+    pub hash_count: usize,
+    pub hash_sources: Vec<String>,
+    pub yara_unix: u64,
+    pub yara_release: Option<String>,
+    pub yara_rules: usize,
+    pub yara_rejected: usize,
+    pub yara_repos: Vec<RepoInfo>,
+}
 
-pub fn guard(_home: Home) {}
+impl DbManifest {
+    pub fn load(home: &Home) -> Self {
+        read_json(&manifest_path(home)).unwrap_or_default()
+    }
+
+    pub fn save(&self, home: &Home) -> Result<()> {
+        home.write_secure_json(&manifest_path(home), self)
+    }
+
+    fn bump(&mut self) {
+        self.version = unix_millis().max(self.version + 1);
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UpdateReport {
+    pub hashes: usize,
+    pub hashes_added: usize,
+    pub yara_rules: usize,
+    pub yara_rejected: usize,
+    pub changed: bool,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DbStatus {
+    pub dir: PathBuf,
+    pub location_confirmed: bool,
+    pub version: u64,
+    pub updated: Option<String>,
+    pub last_error: Option<String>,
+    pub hashes_enabled: bool,
+    pub yara_enabled: bool,
+    pub auth_key_set: bool,
+    pub auth_key_needed: bool,
+    pub hash_count: usize,
+    pub yara_rules: usize,
+    pub yara_release: Option<String>,
+    pub size_on_disk: u64,
+    pub free_bytes: Option<u64>,
+    pub needed_bytes: u64,
+    pub files: Vec<FileStatus>,
+    pub hash_sources: Vec<String>,
+    pub yara_repos: Vec<RepoInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FileStatus {
+    pub name: String,
+    pub size: u64,
+    pub intact: bool,
+}
+
+pub fn manifest_path(home: &Home) -> PathBuf {
+    home.secure_path("db-manifest.json")
+}
+
+fn lock_path(home: &Home) -> PathBuf {
+    home.secure_path("db-update.lock")
+}
+
+pub fn db_dir(home: &Home, cfg: &DetectionConfig) -> PathBuf {
+    cfg.data_dir.clone().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| home.secure_path("db"))
+}
+
+pub fn version(home: &Home) -> u64 {
+    DbManifest::load(home).version
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+struct UpdateLock(PathBuf);
+
+impl UpdateLock {
+    fn take(home: &Home) -> Result<Self> {
+        let path = lock_path(home);
+        if !home.is_hardened() {
+            fs::create_dir_all(home.secure_root())?;
+        }
+        let stale = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(3 * 3600));
+        if stale {
+            let _ = fs::remove_file(&path);
+        }
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                let _ = write!(f, "{}", std::process::id());
+                Ok(Self(path))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                Err(crate::config::needs_admin_error(format!(
+                    "the detection database is protected; {} can only be changed by an administrator",
+                    path.display()
+                )))
+            }
+            Err(_) => bail!("another detection database update or move is already running"),
+        }
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn verified_read(dir: &Path, manifest: &DbManifest, name: &str) -> Option<Vec<u8>> {
+    let rec = manifest.files.get(name)?;
+    let path = dir.join(name);
+    let data = fs::read(&path).ok()?;
+    if data.len() as u64 != rec.size || !sha256_bytes(&data).eq_ignore_ascii_case(&rec.sha256) {
+        log::warn!(
+            "detection database file {} does not match its manifest; ignoring it until the next update",
+            path.display()
+        );
+        return None;
+    }
+    Some(data)
+}
+
+fn file_intact(dir: &Path, rec: &FileRecord, name: &str) -> bool {
+    let path = dir.join(name);
+    fs::metadata(&path).is_ok_and(|m| m.len() == rec.size)
+        && sha256_file(&path).is_ok_and(|s| s.eq_ignore_ascii_case(&rec.sha256))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Loaded {
+    pub hashes: Option<Arc<HashDb>>,
+    pub yara: Option<Arc<YaraRules>>,
+    pub version: u64,
+}
+
+type CacheKey = (PathBuf, PathBuf, u64, bool, bool, u64, u64, Vec<String>);
+
+#[derive(Default)]
+struct CacheSlot {
+    key: Option<CacheKey>,
+    hashes: Weak<HashDb>,
+    yara: Weak<YaraRules>,
+}
+
+static CACHE: Mutex<Option<CacheSlot>> = Mutex::new(None);
+
+pub fn load(home: &Home, cfg: &DetectionConfig) -> Loaded {
+    let manifest = DbManifest::load(home);
+    if manifest.version == 0 {
+        return Loaded::default();
+    }
+    let dir = db_dir(home, cfg);
+    let key: CacheKey = (
+        home.root.clone(),
+        dir.clone(),
+        manifest.version,
+        cfg.hashes,
+        cfg.yara,
+        cfg.yara_max_bytes,
+        cfg.yara_timeout_ms,
+        cfg.yara_disabled_rules.clone(),
+    );
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = guard.get_or_insert_with(CacheSlot::default);
+    if slot.key.as_ref() == Some(&key) {
+        let hashes = slot.hashes.upgrade();
+        let yara = slot.yara.upgrade();
+        let hashes_ok = !cfg.hashes || hashes.is_some() || !manifest.files.contains_key(HASHES_FILE);
+        let yara_ok = !cfg.yara || yara.is_some() || !manifest.files.contains_key(RULES_FILE);
+        if hashes_ok && yara_ok {
+            return Loaded { hashes, yara, version: manifest.version };
+        }
+    }
+    let hashes = if cfg.hashes { load_hashes(&dir, &manifest) } else { None };
+    let yara = if cfg.yara { load_yara(&dir, &manifest, cfg) } else { None };
+    slot.key = Some(key);
+    slot.hashes = hashes.as_ref().map(Arc::downgrade).unwrap_or_default();
+    slot.yara = yara.as_ref().map(Arc::downgrade).unwrap_or_default();
+    Loaded { hashes, yara, version: manifest.version }
+}
+
+fn load_hashes(dir: &Path, manifest: &DbManifest) -> Option<Arc<HashDb>> {
+    let data = verified_read(dir, manifest, HASHES_FILE)?;
+    match HashDb::from_bytes(&dir.join(HASHES_FILE), &data) {
+        Ok(db) if !db.is_empty() => Some(Arc::new(db)),
+        Ok(_) => None,
+        Err(e) => {
+            log::warn!("hash database unreadable: {e:#}");
+            None
+        }
+    }
+}
+
+fn load_yara(dir: &Path, manifest: &DbManifest, cfg: &DetectionConfig) -> Option<Arc<YaraRules>> {
+    let src = verified_read(dir, manifest, RULES_FILE)?;
+    let src = String::from_utf8_lossy(&src);
+    let mut disabled = builtin_disabled_rules();
+    disabled.extend(cfg.yara_disabled_rules.iter().cloned());
+    let (trimmed, dropped) = yarapack::drop_rules(&src, &disabled);
+    let compiled = if dropped > 0 {
+        YaraRules::compile(&trimmed).or_else(|e| {
+            log::warn!("YARA rules failed to compile without the disabled rules ({e:#}); loading all of them");
+            YaraRules::compile(&src)
+        })
+    } else {
+        YaraRules::compile(&src)
+    };
+    let rules = compiled.map_err(|e| log::warn!("YARA rules failed to compile: {e:#}")).ok()?;
+    let rules = rules.with_limits(cfg.yara_max_bytes, Duration::from_millis(cfg.yara_timeout_ms.max(100)));
+    (rules.count() > 0).then(|| Arc::new(rules))
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(30))
+        .timeout_read(Duration::from_secs(90))
+        .user_agent("Dwarpal-Detection")
+        .build()
+}
+
+fn redact(url: &str, key: &str) -> String {
+    if key.is_empty() {
+        url.to_string()
+    } else {
+        url.replace(key, "<auth-key>")
+    }
+}
+
+fn resolve_url(url: &str, key: &str) -> Option<String> {
+    if url.contains("{auth_key}") {
+        (!key.is_empty()).then(|| url.replace("{auth_key}", key))
+    } else {
+        Some(url.to_string())
+    }
+}
+
+fn download_bytes(url: &str, cap: u64) -> Result<(Vec<u8>, String)> {
+    let resp = agent().get(url).call()?;
+    let final_url = resp.get_url().to_string();
+    let mut data = Vec::new();
+    resp.into_reader().take(cap + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > cap {
+        bail!("download is larger than {} MB", cap / (1024 * 1024));
+    }
+    Ok((data, final_url))
+}
+
+fn download_to(url: &str, dest: &Path, cap: u64, progress: &mut dyn FnMut(&str)) -> Result<u64> {
+    let resp = agent().get(url).call()?;
+    let total: Option<u64> = resp.header("Content-Length").and_then(|v| v.parse().ok());
+    let mut reader = resp.into_reader().take(cap + 1);
+    let mut out = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done = 0u64;
+    let mut shown = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        done += n as u64;
+        if done > cap {
+            bail!("download is larger than {} MB", cap / (1024 * 1024));
+        }
+        if done - shown >= 16 * 1024 * 1024 {
+            shown = done;
+            progress(&match total {
+                Some(t) => format!("  downloaded {} of {} MB", done >> 20, t >> 20),
+                None => format!("  downloaded {} MB", done >> 20),
+            });
+        }
+    }
+    out.sync_all()?;
+    Ok(done)
+}
+
+fn store(dir: &Path, manifest: &mut DbManifest, name: &str, data: &[u8]) -> Result<bool> {
+    let sha = sha256_bytes(data);
+    let same = manifest.files.get(name).is_some_and(|r| r.sha256 == sha && r.size == data.len() as u64);
+    if same && file_intact(dir, &manifest.files[name], name) {
+        return Ok(false);
+    }
+    let rec = record(dir, name, data)?;
+    manifest.files.insert(name.to_string(), rec);
+    Ok(true)
+}
+
+fn record(dir: &Path, name: &str, data: &[u8]) -> Result<FileRecord> {
+    write_atomic(&dir.join(name), data)?;
+    Ok(FileRecord { sha256: sha256_bytes(data), size: data.len() as u64 })
+}
+
+struct HashOutcome {
+    count: usize,
+    added: usize,
+    full: bool,
+    changed: bool,
+    sources: Vec<String>,
+}
+
+fn update_hashes(
+    dir: &Path,
+    cfg: &DetectionConfig,
+    manifest: &mut DbManifest,
+    progress: &mut dyn FnMut(&str),
+) -> Result<Option<HashOutcome>> {
+    let key = cfg.abuse_ch_auth_key.trim();
+    let existing: Option<Vec<Entry>> =
+        verified_read(dir, manifest, HASHES_FILE).and_then(|d| hashdb::decode_entries(&d).ok());
+    let had = existing.as_ref().map_or(0, Vec::len);
+    let full_due = existing.is_none()
+        || unix_now().saturating_sub(manifest.hashes_full_unix) >= cfg.full_refresh_days.max(1) * 86400;
+    let mut sources = Vec::new();
+    let mut fresh: Vec<Entry> = Vec::new();
+    let mut full = false;
+    let mut got = false;
+    let main_url = if full_due { &cfg.hash_full_url } else { &cfg.hash_recent_url };
+    match resolve_url(main_url, key) {
+        None => sources.push(
+            "MalwareBazaar: skipped, it needs a free abuse.ch Auth-Key (get one at https://auth.abuse.ch/ and run `dwarpal db auth-key <KEY>`)"
+                .to_string(),
+        ),
+        Some(url) if !main_url.is_empty() => {
+            let shown = redact(&url, key);
+            progress(&format!("Downloading MalwareBazaar {} list", if full_due { "full" } else { "recent" }));
+            let result = if full_due {
+                let part = dir.join(PART_FILE);
+                let r = download_to(&url, &part, MAX_FULL_FEED, progress).and_then(|_| {
+                    progress("  reading hashes");
+                    bazaar::parse_any(File::open(&part)?, &mut fresh, cfg.max_hashes)
+                });
+                let _ = fs::remove_file(&part);
+                r
+            } else {
+                download_bytes(&url, MAX_SMALL_FEED)
+                    .and_then(|(d, _)| bazaar::parse_any(Cursor::new(d), &mut fresh, cfg.max_hashes))
+            };
+            match result {
+                Ok(n) if n > 0 || !full_due => {
+                    sources.push(format!("{shown}: {n} hashes"));
+                    full = full_due;
+                    got = true;
+                }
+                Ok(_) => sources.push(format!("{shown}: no hashes found")),
+                Err(e) => sources.push(format!("{shown}: failed ({})", redact(&format!("{e:#}"), key))),
+            }
+        }
+        Some(_) => {}
+    }
+    for feed in &cfg.extra_hash_feeds {
+        let Some(url) = resolve_url(feed, key) else { continue };
+        let shown = redact(&url, key);
+        progress(&format!("Downloading {shown}"));
+        match download_bytes(&url, MAX_SMALL_FEED)
+            .and_then(|(d, _)| bazaar::parse_any(Cursor::new(d), &mut fresh, cfg.max_hashes))
+        {
+            Ok(n) => {
+                sources.push(format!("{shown}: {n} hashes"));
+                got = true;
+            }
+            Err(e) => sources.push(format!("{shown}: failed ({e:#})")),
+        }
+    }
+    if !got {
+        let failed: Vec<&String> = sources.iter().filter(|s| s.contains(": failed (")).collect();
+        if !failed.is_empty() {
+            bail!("{}", failed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; "));
+        }
+        manifest.hash_sources = sources;
+        return Ok(None);
+    }
+    let mut merged = if full { Vec::new() } else { existing.unwrap_or_default() };
+    let before = merged.len();
+    merged.extend(fresh);
+    if merged.len() > cfg.max_hashes {
+        let cut = merged.len() - cfg.max_hashes;
+        merged.drain(..cut);
+    }
+    progress(&format!("Writing {} hashes", merged.len()));
+    let bytes = hashdb::encode(merged);
+    let count = hashdb::count_in(&bytes);
+    if count == 0 {
+        bail!("the downloaded hash lists contained no usable hashes");
+    }
+    let changed = store(dir, manifest, HASHES_FILE, &bytes)?;
+    let added = if full { count.saturating_sub(had) } else { count.saturating_sub(before) };
+    Ok(Some(HashOutcome { count, added, full, changed, sources }))
+}
+
+fn pack_date(source: &str) -> Option<String> {
+    source
+        .lines()
+        .take(40)
+        .find_map(|l| l.trim().trim_start_matches('*').trim().strip_prefix("Creation Date:"))
+        .map(|d| d.trim().to_string())
+}
+
+fn release_tag(final_url: &str) -> Option<String> {
+    let (_, rest) = final_url.split_once("/releases/download/")?;
+    rest.split('/').next().map(str::to_string)
+}
+
+pub fn builtin_disabled_rules() -> Vec<String> {
+    yara::DISABLED.iter().map(|s| s.to_string()).collect()
+}
+
+struct YaraOutcome {
+    rules: usize,
+    rejected: usize,
+    release: Option<String>,
+    changed: bool,
+    repos: Vec<RepoInfo>,
+}
+
+fn extract_rules(zip_bytes: &[u8]) -> Result<String> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(zip_bytes)).context("opening YARA rule pack")?;
+    for i in 0..zip.len() {
+        let f = zip.by_index(i)?;
+        if f.is_file() && f.name().to_ascii_lowercase().ends_with(".yar") {
+            let mut text = String::new();
+            f.take(MAX_RULE_PACK).read_to_string(&mut text)?;
+            return Ok(text);
+        }
+    }
+    bail!("the YARA rule pack contains no .yar file")
+}
+
+fn update_yara(
+    dir: &Path,
+    cfg: &DetectionConfig,
+    manifest: &mut DbManifest,
+    progress: &mut dyn FnMut(&str),
+) -> Result<YaraOutcome> {
+    progress("Downloading YARA Forge core rules");
+    let (zip, final_url) = download_bytes(&cfg.yara_url, MAX_RULE_PACK)?;
+    let release_from_url = release_tag(&final_url);
+    let source = extract_rules(&zip)?;
+    let release = pack_date(&source).or(release_from_url);
+    drop(zip);
+    let mut disabled = builtin_disabled_rules();
+    disabled.extend(cfg.yara_disabled_rules.iter().cloned());
+    let pack = yarapack::parse(&source, &disabled);
+    drop(source);
+    progress(&format!(
+        "  {} rules allowed for commercial use from {} of {} repositories; compiling",
+        pack.rules.len(),
+        pack.repos.iter().filter(|r| r.included).count(),
+        pack.repos.len()
+    ));
+    let (good, rejected) = yara::validate(&pack.imports, &pack.rules);
+    let chosen: Vec<&yarapack::RuleChunk> = good.iter().map(|i| &pack.rules[*i]).collect();
+    let text = yarapack::render(&pack.imports, &chosen);
+    let compiled = YaraRules::compile(&text)?;
+    let count = compiled.count();
+    if count == 0 {
+        bail!("no YARA rules compiled");
+    }
+    drop(compiled);
+    let mut changed = store(dir, manifest, RULES_FILE, text.as_bytes())?;
+    for name in LEGACY_FILES {
+        changed |= manifest.files.remove(*name).is_some();
+        let _ = fs::remove_file(dir.join(name));
+    }
+    Ok(YaraOutcome { rules: count, rejected, release, changed, repos: pack.repos })
+}
+
+fn require_db_write(home: &Home, dir: &Path) -> Result<()> {
+    home.require_secure_write("Changing the detection database")?;
+    if dir.is_dir() && !crate::platform::secure::can_write(dir) {
+        return Err(crate::config::needs_admin_error(format!(
+            "the detection database folder {} is protected; only an administrator or the Dwarpal service can update it",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn pin_db_dir(dir: &Path) -> Result<Option<crate::platform::safepath::Pinned>> {
+    if !crate::platform::safepath::privileged() {
+        return Ok(None);
+    }
+    crate::platform::safepath::check_chain(dir)?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(Some(crate::platform::safepath::pin(dir, crate::platform::safepath::Area::UserData)?))
+}
+
+pub fn update(home: &Home, cfg: &DetectionConfig, progress: &mut dyn FnMut(&str)) -> Result<UpdateReport> {
+    let dir = db_dir(home, cfg);
+    require_db_write(home, &dir)?;
+    let _lock = UpdateLock::take(home)?;
+    let _pinned = pin_db_dir(&dir)?;
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut manifest = DbManifest::load(home);
+    if manifest.dir.as_deref().is_some_and(|d| d != dir) {
+        manifest.files.clear();
+    }
+    manifest.dir = Some(dir.clone());
+    manifest.last_attempt_unix = unix_now();
+    let mut report = UpdateReport::default();
+    let mut errors = Vec::new();
+    let mut succeeded = false;
+    if cfg.hashes {
+        match update_hashes(&dir, cfg, &mut manifest, progress) {
+            Ok(Some(o)) => {
+                report.hashes = o.count;
+                report.hashes_added = o.added;
+                report.changed |= o.changed;
+                succeeded = true;
+                manifest.hash_count = o.count;
+                manifest.hashes_unix = unix_now();
+                if o.full {
+                    manifest.hashes_full_unix = unix_now();
+                }
+                report.notes.extend(o.sources.iter().cloned());
+                manifest.hash_sources = o.sources;
+            }
+            Ok(None) => {
+                report.hashes = manifest.hash_count;
+                report.notes.extend(manifest.hash_sources.iter().cloned());
+            }
+            Err(e) => errors.push(format!("hashes: {e:#}")),
+        }
+    }
+    if cfg.yara {
+        match update_yara(&dir, cfg, &mut manifest, progress) {
+            Ok(o) => {
+                report.yara_rules = o.rules;
+                report.yara_rejected = o.rejected;
+                report.changed |= o.changed;
+                succeeded = true;
+                manifest.yara_rules = o.rules;
+                manifest.yara_rejected = o.rejected;
+                manifest.yara_release = o.release;
+                manifest.yara_repos = o.repos;
+                manifest.yara_unix = unix_now();
+            }
+            Err(e) => {
+                report.yara_rules = manifest.yara_rules;
+                errors.push(format!("YARA: {e:#}"));
+            }
+        }
+    }
+    if report.changed {
+        manifest.bump();
+    }
+    if succeeded {
+        manifest.updated = Some(crate::util::now());
+        manifest.updated_unix = unix_now();
+    }
+    manifest.last_error = (!errors.is_empty()).then(|| errors.join("; "));
+    report.notes.extend(errors.iter().cloned());
+    manifest.save(home)?;
+    if !succeeded && !errors.is_empty() {
+        bail!("detection database update failed ({}); the previous database is kept", errors.join("; "));
+    }
+    Ok(report)
+}
+
+pub fn status(home: &Home, cfg: &DetectionConfig, verify: bool) -> DbStatus {
+    let manifest = DbManifest::load(home);
+    let dir = db_dir(home, cfg);
+    let files: Vec<FileStatus> = manifest
+        .files
+        .iter()
+        .map(|(name, rec)| FileStatus {
+            name: name.clone(),
+            size: fs::metadata(dir.join(name)).map(|m| m.len()).unwrap_or(0),
+            intact: if verify { file_intact(&dir, rec, name) } else { dir.join(name).is_file() },
+        })
+        .collect();
+    let free = location::free_bytes(&dir).or_else(|| dir.parent().and_then(location::free_bytes));
+    DbStatus {
+        dir: dir.clone(),
+        location_confirmed: cfg.location_confirmed,
+        version: manifest.version,
+        updated: manifest.updated.clone(),
+        last_error: manifest.last_error.clone(),
+        hashes_enabled: cfg.hashes,
+        yara_enabled: cfg.yara,
+        auth_key_set: !cfg.abuse_ch_auth_key.trim().is_empty(),
+        auth_key_needed: cfg.hashes
+            && cfg.abuse_ch_auth_key.trim().is_empty()
+            && (cfg.hash_full_url.contains("{auth_key}") || cfg.hash_recent_url.contains("{auth_key}")),
+        hash_count: manifest.hash_count,
+        yara_rules: manifest.yara_rules,
+        yara_release: manifest.yara_release.clone(),
+        size_on_disk: dir_size(&dir),
+        free_bytes: free,
+        needed_bytes: NEEDED_BYTES,
+        files,
+        hash_sources: manifest.hash_sources.clone(),
+        yara_repos: manifest.yara_repos.clone(),
+    }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let n = |p: &Path| crate::util::normalize(p).to_string_lossy().to_lowercase();
+    n(a) == n(b)
+}
+
+pub fn confirm_location(home: &Home) -> Result<Config> {
+    let mut cfg = home.load_config()?;
+    let dir = db_dir(home, &cfg.detection);
+    location::check_location(&dir)?;
+    if !cfg.detection.location_confirmed {
+        cfg.detection.location_confirmed = true;
+        home.save_config(&cfg)?;
+    }
+    Ok(cfg)
+}
+
+pub fn relocate(home: &Home, new_dir: &Path) -> Result<()> {
+    home.require_secure_write("Moving the detection database")?;
+    let _lock = UpdateLock::take(home)?;
+    let mut cfg = home.load_config()?;
+    let old = db_dir(home, &cfg.detection);
+    let target = new_dir.to_path_buf();
+    let mut manifest = DbManifest::load(home);
+    let current: u64 = manifest.files.values().map(|r| r.size).sum();
+    location::check_location_for(&target, NEEDED_BYTES.max(current.saturating_mul(2)))?;
+    if same_dir(&old, &target) {
+        cfg.detection.data_dir = Some(target);
+        cfg.detection.location_confirmed = true;
+        return home.save_config(&cfg);
+    }
+    let _pinned = pin_db_dir(&target)?;
+    let mut moved = Vec::new();
+    for (name, rec) in manifest.files.clone() {
+        let src = old.join(&name);
+        if !file_intact(&old, &rec, &name) {
+            log::warn!("{} does not match the manifest; it will be downloaded again", src.display());
+            manifest.files.remove(&name);
+            continue;
+        }
+        let tmp = target.join(format!(".{name}.moving"));
+        fs::copy(&src, &tmp).with_context(|| format!("copying {} to {}", src.display(), tmp.display()))?;
+        if !file_intact(&target, &rec, &format!(".{name}.moving")) {
+            let _ = fs::remove_file(&tmp);
+            for m in &moved {
+                let _ = fs::remove_file(target.join(m));
+            }
+            bail!("the copy of {name} in {} is damaged; nothing was moved", target.display());
+        }
+        let dest = target.join(&name);
+        crate::util::clear_readonly(&dest);
+        fs::rename(&tmp, &dest).with_context(|| format!("placing {}", dest.display()))?;
+        moved.push(name);
+    }
+    protect_db_dir(home, &target);
+    cfg.detection.data_dir = Some(target.clone());
+    cfg.detection.location_confirmed = true;
+    home.save_config(&cfg)?;
+    manifest.dir = Some(target);
+    manifest.bump();
+    manifest.save(home)?;
+    for name in KNOWN_FILES.iter().chain(LEGACY_FILES).chain([PART_FILE].iter()) {
+        let p = old.join(name);
+        if p.is_file() {
+            crate::util::clear_readonly(&p);
+            let _ = fs::remove_file(&p);
+        }
+    }
+    let _ = fs::remove_dir(&old);
+    Ok(())
+}
+
+pub fn protect_db_dir(home: &Home, dir: &Path) {
+    if !home.is_hardened() || !crate::platform::is_elevated() || !dir.is_dir() {
+        return;
+    }
+    if crate::platform::secure::is_trusted(dir) {
+        return;
+    }
+    match crate::platform::secure::protect_tree(dir, crate::platform::secure::PROTECTED_SDDL) {
+        Ok(n) => log::info!("protected the detection database folder {} ({n} items)", dir.display()),
+        Err(e) => log::warn!("could not protect the detection database folder {}: {e:#}", dir.display()),
+    }
+}
+
+fn due(manifest: &DbManifest, cfg: &DetectionConfig, now: u64) -> bool {
+    let every = cfg.update_hours.max(1) * 3600;
+    let retry = if manifest.last_error.is_some() { every.min(2 * 3600) } else { every };
+    now.saturating_sub(manifest.last_attempt_unix) >= retry
+}
+
+pub fn guard(home: Home) {
+    let started = Instant::now();
+    let mut last_check: Option<Instant> = None;
+    loop {
+        if home.stop_flag().exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(5));
+        if started.elapsed() < Duration::from_secs(300)
+            || last_check.is_some_and(|t| t.elapsed() < Duration::from_secs(900))
+        {
+            continue;
+        }
+        last_check = Some(Instant::now());
+        let Ok(cfg) = home.load_config() else { continue };
+        let d = &cfg.detection;
+        if !d.location_confirmed || (!d.hashes && !d.yara) {
+            continue;
+        }
+        if !due(&DbManifest::load(&home), d, unix_now()) {
+            continue;
+        }
+        if crate::platform::perf::GameDetector::new(&cfg.performance).active() {
+            log::debug!("detection update postponed: a game is running");
+            continue;
+        }
+        match update(&home, d, &mut |m| log::debug!("{m}")) {
+            Ok(r) => log::info!("detection database updated: {} hashes, {} YARA rules", r.hashes, r.yara_rules),
+            Err(e) => log::warn!("detection database update failed: {e:#}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn home() -> (tempfile::TempDir, Home) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home { root: dir.path().join("home") };
+        fs::create_dir_all(&home.root).unwrap();
+        (dir, home)
+    }
+
+    fn install_hashes(home: &Home, cfg: &DetectionConfig, shas: &[[u8; 32]]) -> PathBuf {
+        let dir = db_dir(home, cfg);
+        fs::create_dir_all(&dir).unwrap();
+        let entries: Vec<Entry> = shas.iter().map(|s| Entry { sha256: *s, family: "Test".into() }).collect();
+        let bytes = hashdb::encode(entries);
+        let mut m = DbManifest::load(home);
+        m.files.insert(HASHES_FILE.into(), record(&dir, HASHES_FILE, &bytes).unwrap());
+        m.dir = Some(dir.clone());
+        m.hash_count = shas.len();
+        m.bump();
+        m.save(home).unwrap();
+        dir
+    }
+
+    #[test]
+    fn default_dir_is_under_home() {
+        let (_t, home) = home();
+        let mut cfg = DetectionConfig::default();
+        assert_eq!(db_dir(&home, &cfg), home.root.join("db"));
+        cfg.data_dir = Some(PathBuf::from(r"D:\Dwarpal"));
+        assert_eq!(db_dir(&home, &cfg), PathBuf::from(r"D:\Dwarpal"));
+        assert!(!cfg.location_confirmed);
+    }
+
+    #[test]
+    fn loads_verified_hashes_and_rejects_tampering() {
+        let (_t, home) = home();
+        let cfg = DetectionConfig { yara: false, ..Default::default() };
+        assert_eq!(version(&home), 0);
+        let dir = install_hashes(&home, &cfg, &[[7u8; 32]]);
+        let v = version(&home);
+        assert!(v > 0);
+        let loaded = load(&home, &cfg);
+        assert_eq!(
+            loaded.hashes.as_ref().unwrap().lookup(&hex::encode([7u8; 32])).as_deref(),
+            Some("MalwareBazaar.Test")
+        );
+        drop(loaded);
+        let mut bytes = fs::read(dir.join(HASHES_FILE)).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(dir.join(HASHES_FILE), &bytes).unwrap();
+        let mut m = DbManifest::load(&home);
+        m.bump();
+        m.save(&home).unwrap();
+        assert!(load(&home, &cfg).hashes.is_none());
+        assert!(version(&home) > v);
+    }
+
+    #[test]
+    fn scanner_uses_feeds_and_honours_trust() {
+        use crate::detection::{Scanner, Verdict};
+        let (_t, home) = home();
+        let mut cfg = Config::default();
+        let bad = b"pretend sample bytes for the hash feed".to_vec();
+        let sha = sha256_bytes(&bad);
+        let mut raw = [0u8; 32];
+        hex::decode_to_slice(&sha, &mut raw).unwrap();
+        let dir = install_hashes(&home, &cfg.detection, &[raw]);
+        let rules = "rule Dwarpal_Test_Marker\n{\n\tmeta:\n\t\tauthor = \"Tester\"\n\tstrings:\n\t\t$a = \"DWARPAL-FEED-YARA-MARKER\"\n\tcondition:\n\t\t$a\n}\n";
+        let mut m = DbManifest::load(&home);
+        m.files.insert(RULES_FILE.into(), record(&dir, RULES_FILE, rules.as_bytes()).unwrap());
+        m.bump();
+        m.save(&home).unwrap();
+        let scanner = Scanner::new(&home, &cfg).unwrap();
+        assert_eq!(scanner.feed_counts(), (1, 1));
+        assert_eq!(scanner.db_version(), version(&home));
+        match scanner.scan_bytes(Path::new("a.bin"), &bad) {
+            Verdict::Malicious { threat } => assert_eq!(threat, "MalwareBazaar.Test"),
+            v => panic!("{v:?}"),
+        }
+        match scanner.scan_bytes(Path::new("b.txt"), b"xx DWARPAL-FEED-YARA-MARKER xx") {
+            Verdict::Malicious { threat } => assert_eq!(threat, "YARA.Dwarpal_Test_Marker (rule by Tester)"),
+            v => panic!("{v:?}"),
+        }
+        cfg.trusted.push(sha);
+        let trusting = Scanner::new(&home, &cfg).unwrap();
+        assert!(matches!(trusting.scan_bytes(Path::new("a.bin"), &bad), Verdict::Clean));
+        cfg.detection.yara_disabled_rules = vec!["dwarpal_test_marker".into()];
+        assert_eq!(Scanner::new(&home, &cfg).unwrap().feed_counts(), (1, 0));
+        cfg.detection.yara = false;
+        cfg.detection.hashes = false;
+        let off = Scanner::new(&home, &cfg).unwrap();
+        assert_eq!(off.feed_counts(), (0, 0));
+    }
+
+    #[test]
+    fn relocates_files_and_updates_config() {
+        let (t, home) = home();
+        let cfg = DetectionConfig::default();
+        let old = install_hashes(&home, &cfg, &[[3u8; 32], [4u8; 32]]);
+        let target = t.path().join("Dwarpal");
+        let before = version(&home);
+        assert!(relocate(&home, Path::new("relative-db")).is_err());
+        assert!(!Path::new("relative-db").exists());
+        relocate(&home, &target).unwrap();
+        assert!(target.join(HASHES_FILE).is_file());
+        assert!(!old.join(HASHES_FILE).exists());
+        let saved = home.load_config().unwrap();
+        assert_eq!(saved.detection.data_dir.as_deref(), Some(target.as_path()));
+        assert!(saved.detection.location_confirmed);
+        assert!(version(&home) > before);
+        let loaded = load(&home, &saved.detection);
+        assert!(loaded.hashes.unwrap().lookup(&hex::encode([4u8; 32])).is_some());
+        assert!(!lock_path(&home).exists());
+    }
+
+    fn serve(body: &'static str, hits: usize) -> String {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(hits).flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let mut s = stream;
+                let _ =
+                    write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        format!("http://{addr}/feed.csv")
+    }
+
+    #[test]
+    fn updates_from_a_feed_and_skips_unchanged_data() {
+        let (_t, home) = home();
+        let body = "# \"first_seen_utc\",\"sha256_hash\",\"signature\"\n\"2026-12-20\", \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"Lumma\"\n";
+        let url = serve(body, 2);
+        let cfg =
+            DetectionConfig { yara: false, hash_full_url: url.clone(), hash_recent_url: url, ..Default::default() };
+        let mut lines = Vec::new();
+        let first = update(&home, &cfg, &mut |m| lines.push(m.to_string())).unwrap();
+        assert_eq!((first.hashes, first.hashes_added, first.changed), (1, 1, true));
+        assert!(!lines.is_empty());
+        let v = version(&home);
+        assert!(v > 0);
+        assert_eq!(load(&home, &cfg).hashes.unwrap().lookup(&"a".repeat(64)).as_deref(), Some("MalwareBazaar.Lumma"));
+        let second = update(&home, &cfg, &mut |_| {}).unwrap();
+        assert!(!second.changed);
+        assert_eq!(version(&home), v);
+        assert!(DbManifest::load(&home).updated.is_some());
+    }
+
+    #[test]
+    fn lock_is_exclusive() {
+        let (_t, home) = home();
+        let a = UpdateLock::take(&home).unwrap();
+        assert!(UpdateLock::take(&home).is_err());
+        drop(a);
+        assert!(UpdateLock::take(&home).is_ok());
+    }
+
+    #[test]
+    fn urls_need_a_key_when_templated() {
+        assert_eq!(resolve_url("https://x/{auth_key}/a.csv", ""), None);
+        assert_eq!(resolve_url("https://x/{auth_key}/a.csv", "k1").as_deref(), Some("https://x/k1/a.csv"));
+        assert_eq!(resolve_url("https://x/a.txt", "").as_deref(), Some("https://x/a.txt"));
+        assert_eq!(redact("https://x/k1/a.csv", "k1"), "https://x/<auth-key>/a.csv");
+        assert_eq!(pack_date("/*\n * Name: core\n * Creation Date: 2026-12-20\n */").as_deref(), Some("2026-12-20"));
+        assert_eq!(
+            release_tag("https://github.com/YARAHQ/yara-forge/releases/download/20261220/yara-forge-rules-core.zip")
+                .as_deref(),
+            Some("20261220")
+        );
+    }
+
+    #[test]
+    fn schedules_updates() {
+        let cfg = DetectionConfig::default();
+        let mut m = DbManifest { last_attempt_unix: 1_000_000, ..Default::default() };
+        assert!(!due(&m, &cfg, 1_000_000 + 3600));
+        assert!(due(&m, &cfg, 1_000_000 + 24 * 3600));
+        m.last_error = Some("x".into());
+        assert!(due(&m, &cfg, 1_000_000 + 2 * 3600));
+    }
+}
