@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.2] - 2026-12-24
+
+### Fixed
+- **Update now** for the detection database asks for administrator permission when the database folder is protected, instead of failing with "Access is denied".
+- The MalwareBazaar hash list (about 235 MB) now downloads in full. abuse.ch closes each connection after about 30 seconds, so the download resumes where it stopped. The ETag check makes sure every piece comes from the same version of the file, and it starts over if the file changed.
+
+## [0.4.1] - 2026-12-23
+
+### Fixed
+- Empty terminal windows no longer appear at startup or when opening pages. The engine and app now always hide the console window of the tools they run (`schtasks`, `git`, `cargo`, `go`, `powershell`).
+- No more flicker the first time each page is opened. The page now appears once, with its data, instead of showing a loading state and then redrawing.
+- Pages scroll again when the window is smaller than the content. Before, long pages were cut off at the bottom of the window.
+- The installer's progress bar is thicker, and its percentage is shown in full. Before, it was cut in half.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
@@ -46,8 +60,6 @@
   - The guardian, vault and decoy checks compare size and timestamps first, with a full hash pass every 6 hours.
 - The behaviour monitor uses about 0.03% of one core instead of 1.7%, checks half as often during games, and never opens anti-cheat processes in their normal install folders.
 - Memory is bounded: about 36 MB private when idle, down from 48 MB.
-- Fixed empty terminal windows appearing at startup and when opening pages. The engine and app now always hide the console window of the tools they run (`schtasks`, `git`, `cargo`, `go`, `powershell`).
-- Fixed a flicker the first time each page is opened. The page now appears once, with its data, instead of showing a loading state and then redrawing.
 
 ## [0.3.0] - 2026-12-23
 

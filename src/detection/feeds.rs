@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -349,31 +349,105 @@ fn download_bytes(url: &str, cap: u64) -> Result<(Vec<u8>, String)> {
     Ok((data, final_url))
 }
 
+const MAX_STALLED_RESUMES: u32 = 5;
+const MAX_RESUMES: u32 = 400;
+
 fn download_to(url: &str, dest: &Path, cap: u64, progress: &mut dyn FnMut(&str)) -> Result<u64> {
-    let resp = agent().get(url).call()?;
-    let total: Option<u64> = resp.header("Content-Length").and_then(|v| v.parse().ok());
-    let mut reader = resp.into_reader().take(cap + 1);
+    let agent = agent();
     let mut out = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = 0u64;
     let mut shown = 0u64;
+    let mut total: Option<u64> = None;
+    let mut etag: Option<String> = None;
+    let mut resumes = 0u32;
+    let mut stalled = 0u32;
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+        let mut req = agent.get(url);
+        if done > 0 {
+            req = req.set("Range", &format!("bytes={done}-"));
+            if let Some(tag) = &etag {
+                req = req.set("If-Range", tag);
+            }
         }
-        out.write_all(&buf[..n])?;
-        done += n as u64;
-        if done > cap {
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(_) if done > 0 && resumes < MAX_RESUMES && stalled < MAX_STALLED_RESUMES => {
+                resumes += 1;
+                stalled += 1;
+                std::thread::sleep(Duration::from_secs(u64::from(stalled)));
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let partial = resp.status() == 206;
+        if done > 0 && !partial {
+            out.set_len(0)?;
+            out.seek(std::io::SeekFrom::Start(0))?;
+            done = 0;
+            shown = 0;
+        }
+        if partial {
+            let start = resp
+                .header("Content-Range")
+                .and_then(|v| v.strip_prefix("bytes "))
+                .and_then(|v| v.split('-').next())
+                .and_then(|v| v.parse::<u64>().ok());
+            if start != Some(done) {
+                bail!("the server resumed the download at the wrong place");
+            }
+        } else {
+            total = resp.header("Content-Length").and_then(|v| v.parse().ok());
+            etag = resp.header("ETag").filter(|t| !t.starts_with("W/")).map(str::to_string);
+        }
+        if total.is_some_and(|t| t > cap) {
             bail!("download is larger than {} MB", cap / (1024 * 1024));
         }
-        if done - shown >= 16 * 1024 * 1024 {
-            shown = done;
-            progress(&match total {
-                Some(t) => format!("  downloaded {} of {} MB", done >> 20, t >> 20),
-                None => format!("  downloaded {} MB", done >> 20),
-            });
+        let before = done;
+        let mut reader = resp.into_reader().take(cap + 1 - done.min(cap));
+        let ended = loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(n) => {
+                    out.write_all(&buf[..n])?;
+                    done += n as u64;
+                    if done > cap {
+                        bail!("download is larger than {} MB", cap / (1024 * 1024));
+                    }
+                    if done - shown >= 16 * 1024 * 1024 {
+                        shown = done;
+                        progress(&match total {
+                            Some(t) => format!("  downloaded {} of {} MB", done >> 20, t >> 20),
+                            None => format!("  downloaded {} MB", done >> 20),
+                        });
+                    }
+                }
+                Err(_) => break false,
+            }
+        };
+        let complete = match total {
+            Some(t) => done >= t,
+            None => ended,
+        };
+        if complete {
+            break;
         }
+        if etag.is_none() || total.is_none() {
+            bail!("the download was cut off after {} MB and this server cannot resume it", done >> 20);
+        }
+        if done > before {
+            stalled = 0;
+        } else {
+            stalled += 1;
+        }
+        resumes += 1;
+        if resumes > MAX_RESUMES || stalled >= MAX_STALLED_RESUMES {
+            bail!("the download kept being cut off; got {} of {} MB", done >> 20, total.unwrap_or(0) >> 20);
+        }
+        std::thread::sleep(Duration::from_millis(500 * u64::from(stalled + 1)));
+    }
+    if total.is_some_and(|t| done != t) {
+        bail!("the download is incomplete: got {done} of {} bytes", total.unwrap_or(0));
     }
     out.sync_all()?;
     Ok(done)
@@ -706,7 +780,15 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 pub fn confirm_location(home: &Home) -> Result<Config> {
     let mut cfg = home.load_config()?;
     let dir = db_dir(home, &cfg.detection);
-    location::check_location(&dir)?;
+    if let Err(e) = location::check_location(&dir) {
+        if crate::config::permission_denied(&e) {
+            return Err(crate::config::needs_admin_error(format!(
+                "the detection database folder {} is protected; only an administrator or the Dwarpal service can update it",
+                dir.display()
+            )));
+        }
+        return Err(e);
+    }
     if !cfg.detection.location_confirmed {
         cfg.detection.location_confirmed = true;
         home.save_config(&cfg)?;
@@ -956,6 +1038,80 @@ mod tests {
             }
         });
         format!("http://{addr}/feed.csv")
+    }
+
+    fn serve_choppy(
+        versions: Vec<Vec<u8>>,
+        chunk: usize,
+        switch_after: usize,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                let (tag, body) =
+                    if n < switch_after { ("\"v1\"", &versions[0]) } else { ("\"v2\"", &versions[versions.len() - 1]) };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let mut from = None;
+                let mut if_range = None;
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("range: bytes=") {
+                        from = v.trim().trim_end_matches('-').parse::<usize>().ok();
+                    }
+                    if lower.starts_with("if-range:") {
+                        if_range = Some(line[9..].trim().to_string());
+                    }
+                    line.clear();
+                }
+                let from = from.filter(|_| if_range.as_deref() == Some(tag));
+                let mut s = stream;
+                let start = from.unwrap_or(0);
+                let head = match from {
+                    Some(f) => format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {f}-{}/{}\r\nETag: {tag}\r\nConnection: close\r\n\r\n",
+                        body.len() - f,
+                        body.len() - 1,
+                        body.len()
+                    ),
+                    None => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {tag}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", body.len()),
+                };
+                let _ = s.write_all(head.as_bytes());
+                let end = (start + chunk).min(body.len());
+                let _ = s.write_all(&body[start..end]);
+            }
+        });
+        (format!("http://{addr}/full.zip"), hits)
+    }
+
+    #[test]
+    fn resumes_a_download_the_server_keeps_cutting_off() {
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let (url, hits) = serve_choppy(vec![body.clone()], 30_000, usize::MAX);
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("part");
+        let n = download_to(&url, &dest, MAX_FULL_FEED, &mut |_| {}).unwrap();
+        assert_eq!(n, body.len() as u64);
+        assert_eq!(fs::read(&dest).unwrap(), body);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 7);
+    }
+
+    #[test]
+    fn starts_over_when_the_file_changes_between_pieces() {
+        let old: Vec<u8> = vec![1u8; 90_000];
+        let new: Vec<u8> = (0..120_000u32).map(|i| (i % 7) as u8).collect();
+        let (url, _) = serve_choppy(vec![old, new.clone()], 40_000, 2);
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("part");
+        let n = download_to(&url, &dest, MAX_FULL_FEED, &mut |_| {}).unwrap();
+        assert_eq!(n, new.len() as u64);
+        assert_eq!(fs::read(&dest).unwrap(), new);
     }
 
     #[test]

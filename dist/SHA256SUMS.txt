@@ -1,1 +1,1 @@
-5b2be4f42f87be9b170ed7a36dc62e8c8f86118275743509ad23be9c16ecced2  DwarpalSetup-0.4.0.exe
+4d792415e5d497dc6c219645fc15e79ba01061e49c72842beb4d0baae5f47db7  DwarpalSetup-0.4.2.exe

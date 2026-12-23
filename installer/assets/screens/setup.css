@@ -70,9 +70,10 @@ input:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
 .privacy { display: flex; align-items: center; gap: 8px; color: var(--ink-3); font-size: 12px; line-height: 16px; }
 .privacy .ic { width: 14px; height: 14px; }
 
-.meter { display: flex; align-items: center; gap: 12px; }
-.meter .progress { flex: 1; }
-.meter #pct { min-width: 36px; text-align: right; }
+.install-meter { display: flex; align-items: center; gap: 16px; margin: 4px 0 2px; }
+.install-meter .progress { flex: 1; height: 10px; border-radius: 5px; }
+.install-meter .progress i { border-radius: 5px; }
+.install-meter #pct { min-width: 52px; text-align: right; font: 600 18px/24px "Segoe UI Variable Display", "Segoe UI", sans-serif; color: var(--ink); font-variant-numeric: tabular-nums; }
 
 .steps { list-style: none; margin: 0; padding: 4px 16px; }
 .step { display: flex; align-items: flex-start; gap: 12px; padding: 8px 0; border-top: 1px solid var(--stroke); color: var(--ink-3); }

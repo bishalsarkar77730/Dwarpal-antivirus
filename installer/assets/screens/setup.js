@@ -143,7 +143,7 @@ function updating() {
   document.body.classList.add("busy", "compact");
   view(
     `<div id="head">${intro("Updating Dwarpal", `Installing version ${BOOT.version || ""}. Your settings stay as they are.`)}</div>
-    <div class="meter"><div class="progress"><i id="bar"></i></div><span class="num faint small" id="pct">0%</span></div>
+    <div class="install-meter"><div class="progress"><i id="bar"></i></div><span class="num faint small" id="pct">0%</span></div>
     <p class="faint small" id="now">Getting ready\u2026</p>
     <ol class="steps" id="steps" hidden></ol>
     <div id="after"></div>`,
@@ -173,7 +173,7 @@ function working() {
   const line = INSTALL ? "This usually takes less than a minute." : "Undoing the changes Dwarpal made to Windows.";
   view(
     `<div id="head">${intro(title, line)}</div>
-    <div class="meter"><div class="progress"><i id="bar"></i></div><span class="num faint small" id="pct">0%</span></div>
+    <div class="install-meter"><div class="progress"><i id="bar"></i></div><span class="num faint small" id="pct">0%</span></div>
     <ol class="glass steps" id="steps"></ol>
     <div id="after"></div>`,
     `<span class="faint small" id="note">Please keep this window open.</span><div class="actions" id="band-actions"></div>`
