@@ -182,20 +182,20 @@ pub fn start(exe: &Path, sources: &[String], settings: Settings) -> Result<Worke
         let (child, links) = match win::spawn(exe, lanes, memory, *cage) {
             Ok(started) => started,
             Err(e) => {
-                log::debug!("the scan process did not start with {cage:?} protection: {e}");
+                log::warn!("the scan process did not start with {cage:?} protection: {e}");
                 error = StartError::Sandbox(e.to_string());
                 continue;
             }
         };
         let wires = links.into_iter().map(|l| Wire::new(Box::new(l) as Box<dyn Link>)).collect();
-        match greet(wires, Box::new(child), sources, settings, !cage.contained()) {
+        match greet(wires, Box::new(child), sources, settings, cage.reduced()) {
             Ok(worker) => {
                 log::debug!("the scan process runs with {cage:?} protection");
                 return Ok(worker);
             }
             Err(StartError::Rules(e)) => return Err(StartError::Rules(e)),
             Err(StartError::Sandbox(e)) => {
-                log::debug!("the scan process did not start with {cage:?} protection: {e}");
+                log::warn!("the scan process did not start with {cage:?} protection: {e}");
                 error = StartError::Sandbox(e);
             }
         }

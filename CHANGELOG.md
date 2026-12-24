@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1] - 2026-12-24
+
+### Fixed
+- Starting a scan no longer shows "dwarpal.exe - Application Error (0xc0000142)". The Wi-Fi check added in 0.6.0 made the locked-down scan process load Windows' screen libraries, which it isn't allowed to use. It started with a weaker lock in the app and not at all in the background service, where files were checked inside Dwarpal itself.
+- The background service no longer thinks a game is always running. It was holding back repair sweeps, Defender second checks, deep archive checks, internet use by app and automatic full scans. Real games and full-screen apps still pause them.
+- Dwarpal now tells you when the scan process runs with anything less than its strictest lock.
+
 ## [0.6.0] - 2026-12-24
 
 ### Added

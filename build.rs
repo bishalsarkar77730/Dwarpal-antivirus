@@ -14,7 +14,7 @@ fn main() {
     }
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
-        for dll in ["user32", "shell32", "rstrtmgr"] {
+        for dll in ["user32", "shell32", "rstrtmgr", "ole32"] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
         }
     }

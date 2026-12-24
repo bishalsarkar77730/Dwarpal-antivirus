@@ -7,7 +7,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{
@@ -28,6 +28,9 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
     PIPE_ACCESS_DUPLEX,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    GetErrorMode, SetErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE,
 };
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -102,7 +105,11 @@ pub enum Cage {
 pub const CAGES: &[Cage] = &[Cage::Strict, Cage::Container, Cage::Restricted];
 
 impl Cage {
-    pub fn contained(self) -> bool {
+    pub fn reduced(self) -> bool {
+        self != Cage::Strict
+    }
+
+    fn contained(self) -> bool {
         self != Cage::Restricted
     }
 
@@ -112,6 +119,28 @@ impl Cage {
         } else {
             BASIC_MITIGATIONS
         }
+    }
+}
+
+static ERROR_MODE: Mutex<()> = Mutex::new(());
+
+struct Quiet {
+    before: THREAD_ERROR_MODE,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Quiet {
+    fn start() -> Self {
+        let turn = ERROR_MODE.lock().unwrap_or_else(|e| e.into_inner());
+        let before = unsafe { GetErrorMode() };
+        unsafe { SetErrorMode(before | SEM_FAILCRITICALERRORS) };
+        Self { before, _turn: turn }
+    }
+}
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        unsafe { SetErrorMode(self.before) };
     }
 }
 
@@ -500,6 +529,7 @@ pub fn spawn(exe: &Path, lanes: usize, memory: u64, cage: Cage) -> io::Result<(C
     for h in &handles {
         unsafe { SetHandleInformation(*h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
     }
+    let quiet = Quiet::start();
     let ok = unsafe {
         CreateProcessAsUserW(
             raw(&token),
@@ -516,6 +546,7 @@ pub fn spawn(exe: &Path, lanes: usize, memory: u64, cage: Cage) -> io::Result<(C
         )
     };
     let failed = (ok == 0).then(|| last("starting the scan process"));
+    drop(quiet);
     drop(clients);
     if let Some(e) = failed {
         return Err(e);

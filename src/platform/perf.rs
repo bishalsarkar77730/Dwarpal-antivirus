@@ -7,6 +7,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 const RECHECK: Duration = Duration::from_secs(10);
+#[cfg(windows)]
+const SERVICES_SESSION: u32 = 0;
 pub const HEARTBEAT_FILE: &str = "gaming.heartbeat";
 pub const HEARTBEAT_FRESH: Duration = Duration::from_secs(10);
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(4);
@@ -203,9 +205,24 @@ pub fn trim_memory() {}
 #[cfg(windows)]
 pub fn fullscreen_app_active() -> bool {
     use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
+    if !has_screen(own_session()) {
+        return false;
+    }
     let mut state = 0;
     let hr = unsafe { SHQueryUserNotificationState(&mut state) };
     hr == 0 && matches!(state, 2..=4)
+}
+
+#[cfg(windows)]
+fn has_screen(session: Option<u32>) -> bool {
+    session.is_some_and(|s| s != SERVICES_SESSION)
+}
+
+#[cfg(windows)]
+fn own_session() -> Option<u32> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut session = 0;
+    (unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } != 0).then_some(session)
 }
 
 #[cfg(unix)]
@@ -298,6 +315,15 @@ mod tests {
         assert!(!heartbeat_fresh_at(&path, SystemTime::now() - Duration::from_secs(60)));
         clear_heartbeat(&home);
         assert!(!path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_service_never_takes_its_hidden_session_for_a_game() {
+        assert!(!has_screen(Some(SERVICES_SESSION)));
+        assert!(!has_screen(None));
+        assert!(has_screen(Some(1)));
+        assert!(own_session().is_some());
     }
 
     #[cfg(windows)]

@@ -28,7 +28,7 @@ fn the_scanner_uses_the_scan_process() {
     let found = scanner.scan_bytes(Path::new("a.txt"), b"SANDBOX-TEST-MARKER");
     assert!(matches!(found, Verdict::Malicious { threat } if threat == "YARA.Marker (rule by Ana)"));
     let status = sandbox::status(&home, true);
-    assert_eq!(status.mode, Mode::On, "{status:?}");
+    assert_eq!(status.mode, Mode::On, "the strictest lock has to work: {status:?}");
     let pid = status.worker_pid.unwrap();
     assert!(pid != std::process::id() && process_alive(pid));
     drop(scanner);
