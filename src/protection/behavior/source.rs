@@ -30,6 +30,85 @@ impl Kind {
 
 pub const SNAPSHOT_EVERY: Duration = Duration::from_millis(500);
 pub const SNAPSHOT_GAMING: Duration = Duration::from_millis(1000);
+pub const FLUSH_EVERY: Duration = Duration::from_millis(45);
+pub const FLUSH_GAMING: Duration = Duration::from_millis(250);
+
+pub fn flush_every(gaming: bool) -> Duration {
+    if gaming {
+        FLUSH_GAMING
+    } else {
+        FLUSH_EVERY
+    }
+}
+
+#[derive(Debug)]
+pub struct Beat {
+    every: Duration,
+    next: Instant,
+}
+
+impl Beat {
+    pub fn new(every: Duration, now: Instant) -> Self {
+        Self { every, next: now + every }
+    }
+
+    pub fn set(&mut self, every: Duration, now: Instant) {
+        if self.every != every {
+            *self = Self::new(every, now);
+        }
+    }
+
+    pub fn wait(&self, now: Instant) -> Duration {
+        self.next.saturating_duration_since(now)
+    }
+
+    pub fn due(&mut self, now: Instant) -> bool {
+        if now < self.next {
+            return false;
+        }
+        self.next += self.every;
+        if self.next <= now {
+            self.next = now + self.every;
+        }
+        true
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+#[derive(Debug, Default)]
+pub struct Games {
+    names: Vec<String>,
+    running: Vec<(u32, String)>,
+}
+
+impl Games {
+    pub fn new(names: &[String], processes: &HashMap<u32, (u32, String)>) -> Self {
+        let names = names.iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
+        let mut games = Self { names, running: Vec::new() };
+        for (pid, (_, image)) in processes {
+            games.note(*pid, image);
+        }
+        games
+    }
+
+    pub fn note(&mut self, pid: u32, image: &str) -> bool {
+        let file = file_name(image);
+        let Some(name) = self.names.iter().find(|n| n.eq_ignore_ascii_case(file)) else { return false };
+        self.running.push((pid, name.clone()));
+        true
+    }
+
+    pub fn refresh(&mut self, image_of: impl Fn(u32) -> Option<String>) {
+        self.running.retain(|(pid, name)| image_of(*pid).is_some_and(|i| file_name(&i).eq_ignore_ascii_case(name)));
+    }
+
+    pub fn running(&self) -> bool {
+        !self.running.is_empty()
+    }
+}
 
 #[derive(Debug, Default)]
 struct Pace {
@@ -237,6 +316,7 @@ fn snapshot_loop(tx: SyncSender<Start>, stop: Arc<AtomicBool>, dropped: Arc<Atom
         }
         if primed && times == snap.create_times() {
             diff(&prev, &snap.seen, &mut fresh);
+            fresh.sort_unstable_by_key(|&i| snap.seen[i].stamp);
             for &i in &fresh {
                 let s = &snap.seen[i];
                 let created = if times { s.stamp } else { 0 };
@@ -616,6 +696,7 @@ mod etw {
             let thread = std::thread::Builder::new()
                 .name("behavior-etw".into())
                 .spawn(move || {
+                    let _boost = crate::platform::perf::Boost::watchful();
                     let h = PROCESSTRACE_HANDLE { Value: value };
                     unsafe { ProcessTrace(&h, 1, std::ptr::null(), std::ptr::null()) };
                 })
@@ -647,6 +728,22 @@ mod etw {
     }
 }
 
+#[cfg(all(test, windows, target_pointer_width = "64"))]
+pub fn is_frozen(pid: u32) -> bool {
+    const THREAD: usize = 80;
+    const WAITING: u32 = 5;
+    const SUSPENDED: u32 = 5;
+    let mut snap = Snapshot { checked: true, full: true, ..Snapshot::default() };
+    assert!(snap.refresh());
+    let Some(s) = snap.seen.iter().find(|s| s.pid == pid) else { return false };
+    let threads = snap.u32_at(s.at + 4) as usize;
+    let held = |i: usize| {
+        let at = s.at + FULL.entry + i * THREAD;
+        snap.u32_at(at + 68) == WAITING && snap.u32_at(at + 72) == SUSPENDED
+    };
+    threads > 0 && (0..threads).all(held)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,6 +769,50 @@ mod tests {
         assert_eq!(fresh.len(), 4);
         diff(&now, &[], &mut fresh);
         assert!(fresh.is_empty());
+    }
+
+    #[test]
+    fn flush_rhythm_holds_when_idle_and_when_busy() {
+        assert_eq!(flush_every(false), FLUSH_EVERY);
+        assert_eq!(flush_every(true), Duration::from_millis(250));
+        assert!((40..=50).contains(&FLUSH_EVERY.as_millis()));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut idle = Beat::new(FLUSH_EVERY, t0);
+        let (mut now, mut flushes) = (t0, 0);
+        while now < at(900) {
+            now += idle.wait(now);
+            flushes += idle.due(now) as u32;
+        }
+        assert_eq!(flushes, 20);
+        let mut busy = Beat::new(FLUSH_EVERY, t0);
+        let flushes = (0..900).filter(|ms| busy.due(at(*ms))).count();
+        assert_eq!(flushes, 19);
+        let mut late = Beat::new(FLUSH_EVERY, t0);
+        assert!(late.due(at(2000)), "one flush after a long pause");
+        assert!(!late.due(at(2001)), "no burst to catch up");
+        assert!(late.due(at(2045)));
+        late.set(FLUSH_EVERY, at(2046));
+        assert_eq!(late.wait(at(2045)), FLUSH_EVERY, "the same pace does not restart the beat");
+        late.set(FLUSH_GAMING, at(2050));
+        assert!(!late.due(at(2299)) && late.due(at(2300)));
+    }
+
+    #[test]
+    fn games_slow_the_flush_until_they_exit() {
+        let names = ["cs2.exe".to_string(), " ".to_string()];
+        let before = HashMap::from([(7, (1, "CS2.exe".to_string())), (8, (1, "explorer.exe".to_string()))]);
+        let mut games = Games::new(&names, &before);
+        assert!(games.running());
+        games.refresh(|pid| (pid == 7).then(|| r"D:\Steam\cs2.exe".to_string()));
+        assert!(games.running());
+        games.refresh(|_| Some(r"C:\x\node.exe".to_string()));
+        assert!(!games.running(), "the PID now belongs to another program");
+        assert!(!games.note(9, r"\Device\HarddiskVolume3\x\node.exe"));
+        assert!(!games.note(9, ""));
+        assert!(games.note(9, r"\Device\HarddiskVolume3\Steam\cs2.exe") && games.running());
+        games.refresh(|_| None);
+        assert!(!games.running());
     }
 
     #[test]

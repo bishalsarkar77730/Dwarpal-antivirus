@@ -123,6 +123,18 @@ pub fn thread_in_background() -> bool {
     THREAD_BACKGROUND.with(Cell::get) != THREAD_NORMAL
 }
 
+#[cfg(windows)]
+fn watchful_level(class: u32) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+    };
+    if class == BELOW_NORMAL_PRIORITY_CLASS || class == IDLE_PRIORITY_CLASS {
+        THREAD_PRIORITY_HIGHEST
+    } else {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    }
+}
+
 #[derive(Debug)]
 pub struct Boost {
     previous: i32,
@@ -132,8 +144,19 @@ pub struct Boost {
 impl Boost {
     #[cfg(windows)]
     pub fn urgent() -> Self {
+        Self::raise(windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST)
+    }
+
+    #[cfg(windows)]
+    pub fn watchful() -> Self {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetPriorityClass};
+        Self::raise(watchful_level(unsafe { GetPriorityClass(GetCurrentProcess()) }))
+    }
+
+    #[cfg(windows)]
+    fn raise(level: i32) -> Self {
         use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_MODE_BACKGROUND_END, THREAD_PRIORITY_HIGHEST,
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
         };
         let state = THREAD_BACKGROUND.with(|b| b.replace(THREAD_NORMAL));
         unsafe {
@@ -142,7 +165,7 @@ impl Boost {
                 SetThreadPriority(me, THREAD_MODE_BACKGROUND_END);
             }
             let previous = GetThreadPriority(me);
-            SetThreadPriority(me, THREAD_PRIORITY_HIGHEST);
+            SetThreadPriority(me, level);
             Boost { previous, state }
         }
     }
@@ -150,6 +173,11 @@ impl Boost {
     #[cfg(unix)]
     pub fn urgent() -> Self {
         Boost { previous: 0, state: THREAD_NORMAL }
+    }
+
+    #[cfg(unix)]
+    pub fn watchful() -> Self {
+        Self::urgent()
     }
 }
 
@@ -343,6 +371,27 @@ mod tests {
             }
             assert!(thread_in_background());
             assert_eq!(current(), before);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watching_threads_never_rise_above_ordinary_programs_in_the_service() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        };
+        assert_eq!(watchful_level(BELOW_NORMAL_PRIORITY_CLASS), THREAD_PRIORITY_HIGHEST);
+        assert_eq!(watchful_level(NORMAL_PRIORITY_CLASS), THREAD_PRIORITY_ABOVE_NORMAL);
+        std::thread::spawn(|| {
+            let current = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            {
+                let _boost = Boost::watchful();
+                assert!(current() > THREAD_PRIORITY_NORMAL);
+            }
+            assert_eq!(current(), THREAD_PRIORITY_NORMAL);
         })
         .join()
         .unwrap();

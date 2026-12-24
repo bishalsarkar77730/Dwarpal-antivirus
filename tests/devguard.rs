@@ -1,10 +1,15 @@
 mod common;
 
 use common::Sandbox;
+use dwarpal::devguard::rules::{is_code, CodeRules};
 use dwarpal::devguard::{git, DevGuard, Severity};
+use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
+use walkdir::WalkDir;
 
 fn guard(sb: &Sandbox) -> DevGuard {
     DevGuard::new(&sb.home, &sb.cfg, true).unwrap()
@@ -192,4 +197,76 @@ fn hooks_preserve_existing_scripts() {
     assert!(kept.contains("echo hi"));
     assert!(!kept.contains("hook-run"));
     assert!(!dir.join("post-checkout").exists());
+}
+
+#[test]
+fn decoded_code_in_other_languages_is_critical() {
+    let sb = Sandbox::new();
+    let guard = guard(&sb);
+    let run = ["ev", "al"].concat();
+    let php = ["<?php\n$c = base64", "_decode($x);\n", &run, "($c);\n"].concat();
+    let vue = ["<script>\nconst c = at", "ob(x);\n", &run, "(c);\n</script>\n"].concat();
+    let java =
+        ["class A { void a() {\n byte[] b = Base64.get", "Decoder().decode(X);\n define", "Class(n, b, 0, 9); } }\n"]
+            .concat();
+    for (name, text, line) in [("a.php", php, 3), ("App.vue", vue, 3), ("A.java", java, 3)] {
+        let found = guard.scan_blob(name, None, name, text.as_bytes()).unwrap();
+        assert_eq!(found.severity, Severity::Critical, "{found:?}");
+        assert!(found.reasons.iter().any(|r| r.contains(&format!("line {line}"))), "{found:?}");
+    }
+    for (name, text) in [
+        ("a.php", "<?php\n$user = json_decode(base64_decode($x));\n$db->exec($sql);\n"),
+        ("App.vue", "<script>\nconst user = JSON.parse(atob(token));\n/a/.exec(user.name);\n</script>\n"),
+        ("A.java", "class A { Class<?> a(String n) throws Exception { return Class.forName(n); } }\n"),
+    ] {
+        assert!(guard.scan_blob(name, None, name, text.as_bytes()).is_none(), "{name}");
+    }
+}
+
+const EARLIER_EXT: &str =
+    " js mjs cjs jsx ts tsx mts cts py pyw pth rs sh bash zsh ps1 psm1 bat cmd vbs vbe wsf hta rb php pl lua go json ";
+const NEW_REASONS: [&str; 3] = ["unpacks hidden (encoded)", "downloads text and", "web shell:"];
+
+fn new_finding(rules: &CodeRules, path: &Path) -> Option<(u32, String)> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let data = fs::read(path).ok()?;
+    let ext = name.rsplit_once('.').map(|(_, e)| format!(" {} ", e.to_ascii_lowercase())).unwrap_or_default();
+    let known = EARLIER_EXT.contains(&ext);
+    let hits = rules.analyze(&name, &data);
+    let score: u32 = hits.iter().map(|h| h.score).sum();
+    let fresh = hits.iter().any(|h| NEW_REASONS.iter().any(|r| h.desc.starts_with(r)));
+    let reasons: Vec<String> = hits.iter().map(ToString::to_string).collect();
+    (fresh || (!known && score >= 20)).then(|| (score, reasons.join("; ")))
+}
+
+#[test]
+#[ignore = "reads the folders in DWARPAL_CORPUS (separated by ;) and lists findings that only the newer rules give"]
+fn newer_rules_on_real_code() {
+    let folders = std::env::var("DWARPAL_CORPUS").unwrap_or_default();
+    let rules = CodeRules::new().unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+    for root in folders.split(';').filter(|f| !f.is_empty()) {
+        let start = Instant::now();
+        let files: Vec<PathBuf> = WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file() && is_code(&e.file_name().to_string_lossy()))
+            .filter(|e| e.metadata().is_ok_and(|m| m.len() <= 16 << 20))
+            .map(|e| e.into_path())
+            .collect();
+        let mut found: Vec<(u32, String, PathBuf)> = pool.install(|| {
+            files.par_iter().filter_map(|f| new_finding(&rules, f).map(|(s, r)| (s, r, f.clone()))).collect()
+        });
+        found.sort_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(&b.2)));
+        let critical = found.iter().filter(|f| f.0 >= 50).count();
+        println!("== {root}: {} files, {} new, {critical} critical, {:?}", files.len(), found.len(), start.elapsed());
+        let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+        for ext in files.iter().filter_map(|f| f.extension()) {
+            *kinds.entry(ext.to_string_lossy().to_ascii_lowercase()).or_default() += 1;
+        }
+        println!("{kinds:?}");
+        for (score, reasons, path) in found {
+            println!("{score}  {}  {reasons}", path.display());
+        }
+    }
 }

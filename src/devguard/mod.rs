@@ -1,4 +1,5 @@
 pub mod archive;
+mod decoded;
 pub mod deps;
 pub mod git;
 pub mod install;

@@ -14,7 +14,7 @@ pub use status::{publish_to, status, Mode, Status};
 
 use crate::config::Home;
 use crate::detection::unpack::{self, Plan, Walked};
-use crate::detection::yara::YaraRules;
+use crate::detection::yara::{Match, YaraRules};
 use crate::platform::perf;
 use anyhow::Result;
 use host::{Fault, Settings, StartError, Trouble, Worker};
@@ -69,7 +69,18 @@ pub enum Check {
     Skipped,
     Clear,
     Found(String),
+    Doubtful(String),
     Incomplete(String),
+}
+
+impl From<Match> for Check {
+    fn from(m: Match) -> Self {
+        if m.sure {
+            Check::Found(m.threat)
+        } else {
+            Check::Doubtful(m.threat)
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -403,7 +414,7 @@ impl Content {
                 None => break,
                 Some(Backend::Local(_)) if last.is_some() => break,
                 Some(Backend::Local(rules)) => {
-                    return rules.and_then(|r| r.scan_file_data(path, data)).map_or(Check::Clear, Check::Found);
+                    return rules.and_then(|r| r.scan_file_data(path, data)).map_or(Check::Clear, Check::from);
                 }
                 Some(Backend::Worker(w)) => match w.scan(&name, data, last.is_some()) {
                     Ok(check) => return check,

@@ -8,7 +8,7 @@ use dwarpal::detection::feeds;
 use dwarpal::devguard::{git, secrets};
 use dwarpal::platform::checkup;
 use dwarpal::protection::extensions::{self, ScanOptions};
-use dwarpal::protection::idlescan::{self, Outcome};
+use dwarpal::protection::idlescan::{self, AlreadyRunning, Outcome, Start};
 use dwarpal::protection::tripwire::{self, TripwireState};
 use dwarpal::protection::usb::{self, drives};
 use dwarpal::protection::{clipboard, persistence, privacy, pup, scripts, stealer};
@@ -53,7 +53,7 @@ pub fn handle(shared: &Arc<Shared>, cmd: &str, args: &Value) -> Result<Value> {
             Ok(Value::Null)
         }
         "full.status" => full_status(shared),
-        "full.run" => full_run(shared),
+        "full.run" => full_run(shared, args["fresh"].as_bool().unwrap_or(false)),
         "full.stop" => {
             shared.full_cancel.store(true, Ordering::SeqCst);
             Ok(Value::Null)
@@ -350,18 +350,19 @@ fn full_status(shared: &Shared) -> Result<Value> {
     Ok(v)
 }
 
-fn full_run(shared: &Arc<Shared>) -> Result<Value> {
+fn full_run(shared: &Arc<Shared>, fresh: bool) -> Result<Value> {
     if idlescan::scan_running(&shared.home) || shared.full_running.swap(true, Ordering::SeqCst) {
         bail!("{}", t("full.busy"));
     }
     shared.full_cancel.store(false, Ordering::SeqCst);
+    let start = if fresh { Start::Fresh } else { Start::Continue };
     let s = Arc::clone(shared);
     thread::spawn(move || {
         background_thread();
         s.push(json!({ "type": "full", "phase": "running" }));
         let mut last = Instant::now() - Duration::from_secs(1);
         let stop = Arc::clone(&s.full_cancel);
-        let result = idlescan::run_now(&s.home, &stop, &mut |p| {
+        let result = idlescan::run_now(&s.home, start, &stop, &mut |p| {
             if last.elapsed() >= Duration::from_millis(400) {
                 last = Instant::now();
                 s.push(json!({ "type": "full", "phase": "running", "progress": p }));
@@ -372,7 +373,10 @@ fn full_run(shared: &Arc<Shared>) -> Result<Value> {
                 json!({ "type": "full", "phase": "done", "files": files, "threats": threats })
             }
             Ok(Outcome::Paused(reason)) => json!({ "type": "full", "phase": "paused", "reason": reason }),
-            Err(e) => json!({ "type": "full", "phase": "error", "error": format!("{e:#}") }),
+            Err(e) => {
+                let error = if e.is::<AlreadyRunning>() { t("full.busy").to_string() } else { format!("{e:#}") };
+                json!({ "type": "full", "phase": "error", "error": error })
+            }
         };
         s.full_running.store(false, Ordering::SeqCst);
         s.push(event);

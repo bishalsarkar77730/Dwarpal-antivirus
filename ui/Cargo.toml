@@ -1,6 +1,6 @@
 [package]
 name = "dwarpal-ui"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 description = "Dwarpal desktop app: dashboard window and system tray"
 license = "MIT"

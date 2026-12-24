@@ -1,5 +1,6 @@
 use super::safety::{same_process, Identity};
 use serde::Serialize;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Info {
@@ -43,11 +44,27 @@ pub fn verify_then(id: &Identity, observed: Option<(u64, String)>, own_pid: u32)
     }
 }
 
+const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+
+pub fn filetime_now() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    UNIX_EPOCH_AS_FILETIME + (since.as_nanos() / 100) as u64
+}
+
+pub fn millis_between(created: u64, now: u64) -> u64 {
+    now.saturating_sub(created) / 10_000
+}
+
 #[cfg(windows)]
 pub use win::*;
 
 #[cfg(not(windows))]
 pub fn query(_pid: u32) -> Option<Info> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn created_at(_pid: u32) -> Option<u64> {
     None
 }
 
@@ -220,6 +237,13 @@ mod win {
         })
     }
 
+    pub fn created_at(pid: u32) -> Option<u64> {
+        if pid <= 4 {
+            return None;
+        }
+        Handle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION).and_then(|h| created(&h)).filter(|c| *c != 0)
+    }
+
     pub fn image_path(pid: u32) -> Option<String> {
         if pid <= 4 {
             return None;
@@ -357,6 +381,13 @@ mod tests {
         assert_eq!(verify_then(&sys, Some((42, r"C:\x\a.exe".into())), 1), Err(Outcome::Denied));
     }
 
+    #[test]
+    fn ages_never_go_below_zero() {
+        assert_eq!(millis_between(1_000_000, 1_300_000), 30);
+        assert_eq!(millis_between(1_300_000, 1_000_000), 0);
+        assert!(created_at(0).is_none() && created_at(4).is_none());
+    }
+
     #[cfg(windows)]
     #[test]
     fn suspend_resume_and_kill_own_child() {
@@ -374,6 +405,9 @@ mod tests {
         assert_eq!(info.pid, pid);
         assert_eq!(info.ppid, std::process::id());
         assert!(info.created > 0);
+        assert_eq!(created_at(pid), Some(info.created));
+        let age = millis_between(info.created, filetime_now());
+        assert!((150..30_000).contains(&age), "{age}");
         assert!(info.image.to_lowercase().ends_with("ping.exe"), "{}", info.image);
         assert!(info.cmdline.contains("127.0.0.1"), "{}", info.cmdline);
         let ident = Identity { pid, created: info.created, image: info.image.clone() };

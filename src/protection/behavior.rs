@@ -20,7 +20,7 @@ use proc::{Op, Outcome};
 use rules::{plain_path, Action, Engine, Env, Hit, Proc, Rule, Severity};
 use safety::{hands_off, Guardrails, Identity};
 use serde::{Deserialize, Serialize};
-use source::{Kind, Source, Start};
+use source::{flush_every, Beat, Games, Kind, Source, Start};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,6 +37,7 @@ const MAX_CMDLINE: usize = 2000;
 const LOG_CMDLINE: usize = 300;
 const LOG_ONLY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 const PACE_EVERY: Duration = Duration::from_secs(3);
+const LISTEN_FOR: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -508,7 +509,7 @@ impl Tracker {
         if pid <= 4 {
             return None;
         }
-        if let Some(n) = self.nodes.get(&pid) {
+        if let Some(n) = self.nodes.get(&pid).filter(|n| !reused(pid, n)) {
             return Some(n.clone());
         }
         if let Some(image) = untouchable(pid) {
@@ -539,6 +540,13 @@ impl Tracker {
             n.seen.is_some_and(|s| now.duration_since(s) < Duration::from_secs(120))
                 || (!hands_off(&n.image) && platform::process_alive(*pid))
         });
+    }
+}
+
+fn reused(pid: u32, known: &Node) -> bool {
+    match proc::image_path(pid) {
+        Some(now) if spared(&now, proc::removable_drive) => plain_path(&now) != plain_path(&known.image),
+        _ => proc::created_at(pid).is_some_and(|c| c != known.created),
     }
 }
 
@@ -756,7 +764,10 @@ impl Monitor {
             return;
         }
         crate::protection::keyboard::launch::note(&p);
-        self.runguard.observe(&p, &self.rails, &mut self.env);
+        let tracker = &mut self.tracker;
+        self.runguard.observe(&p, &self.rails, &mut self.env, &mut |created, ppid| {
+            tracker.parent_of(created, ppid).map(|n| (n.ppid, n.created))
+        });
         self.launch_check(&p);
         let hits = self.engine.evaluate(&p, &mut self.env);
         if !hits.is_empty() {
@@ -1020,29 +1031,45 @@ fn run(home: &Home, cfg: Config, rt: &mut Runtime, scope: Option<u32>) -> Result
         _ => String::new(),
     };
     save_runtime(home, rt);
+    let etw = source.kind() == Kind::Etw;
+    let watched = |names: &[String]| if etw { Games::new(names, &source::processes()) } else { Games::default() };
+    let mut games = watched(&mon.cfg.performance.game_processes);
+    let mut gaming = false;
+    let mut beat = Beat::new(flush_every(gaming), Instant::now());
+    let _boost = platform::perf::Boost::watchful();
     let mut last_tick = Instant::now();
-    let mut last_flush = Instant::now();
     let mut last_reload = Instant::now();
     let mut last_pace: Option<Instant> = None;
     let heartbeat = platform::perf::heartbeat_path(home);
     loop {
-        match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(s) => mon.handle(s),
+        let wait = if etw { beat.wait(Instant::now()).min(LISTEN_FOR) } else { LISTEN_FOR };
+        match rx.recv_timeout(wait) {
+            Ok(s) => {
+                if etw && games.note(s.pid, &s.image) {
+                    last_pace = None;
+                }
+                mon.handle(s);
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => bail!("the process event source stopped"),
         }
-        if source.kind() == Kind::Etw && last_flush.elapsed() >= Duration::from_millis(250) {
-            last_flush = Instant::now();
+        if etw && beat.due(Instant::now()) {
             source.flush();
         }
-        if source.kind() == Kind::Snapshot && last_pace.is_none_or(|t| t.elapsed() >= PACE_EVERY) {
+        if last_pace.is_none_or(|t| t.elapsed() >= PACE_EVERY) {
             last_pace = Some(Instant::now());
-            let gaming = mon.cfg.performance.game_mode
-                && (source.game_running() || platform::perf::heartbeat_fresh_at(&heartbeat, SystemTime::now()));
-            if gaming != (source.interval() == source::SNAPSHOT_GAMING) {
-                info!("behavior monitor: checking for new processes every {} ms", if gaming { 1000 } else { 500 });
+            games.refresh(proc::image_path);
+            let now_gaming = mon.cfg.performance.game_mode
+                && (games.running()
+                    || source.game_running()
+                    || platform::perf::heartbeat_fresh_at(&heartbeat, SystemTime::now()));
+            if now_gaming != gaming {
+                gaming = now_gaming;
+                source.set_gaming(gaming);
+                beat.set(flush_every(gaming), Instant::now());
+                let every = if etw { flush_every(gaming) } else { source.interval() };
+                info!("behavior monitor: checking for new processes every {} ms", every.as_millis());
             }
-            source.set_gaming(gaming);
         }
         if last_tick.elapsed() >= Duration::from_secs(1) {
             last_tick = Instant::now();
@@ -1072,6 +1099,7 @@ fn run(home: &Home, cfg: Config, rt: &mut Runtime, scope: Option<u32>) -> Result
                     print = next;
                     mon.reconfigure(fresh);
                     source.set_games(&mon.cfg.performance.game_processes);
+                    games = watched(&mon.cfg.performance.game_processes);
                 }
             }
         }
@@ -1455,7 +1483,7 @@ mod tests {
         assert!(!mon.resolve(&named).unwrap().cmdline.is_empty(), "a name alone must not exempt a process");
         let dir = std::env::current_exe().unwrap().parent().unwrap().join("spare-test");
         std::fs::create_dir_all(&dir).unwrap();
-        let fake = dir.join("BEService.exe");
+        let fake = dir.join("faceit-sample.exe");
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
         std::fs::copy(Path::new(&root).join(r"System32\PING.EXE"), &fake).unwrap();
         let mut child = std::process::Command::new(&fake)
@@ -1465,7 +1493,7 @@ mod tests {
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(200));
-        let s = Start { pid: child.id(), ppid: me, image: "BEService.exe".into(), created: 0 };
+        let s = Start { pid: child.id(), ppid: me, image: "faceit-sample.exe".into(), created: 0 };
         let p = mon.resolve(&s).unwrap();
         let _ = child.kill();
         let _ = child.wait();
@@ -1474,6 +1502,34 @@ mod tests {
         assert_eq!(p.created, 0);
         assert_eq!(plain_path(&p.image), plain_path(&fake.to_string_lossy()));
         assert_eq!(Identity::of(&p).created, 0, "it can never be suspended or stopped");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reused_pid_is_not_mistaken_for_its_old_owner() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "20", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let old = Node { ppid: 1, created: 5, image: r"C:\Steam\steam.exe".into(), ..Node::default() };
+        let mut t = Tracker::default();
+        t.nodes.insert(pid, old.clone());
+        t.nodes.insert(0x7fff_fff0, old.clone());
+        let now = t.parent_of(u64::MAX, pid).unwrap();
+        let started = Instant::now();
+        for _ in 0..200 {
+            t.parent_of(u64::MAX, pid).unwrap();
+        }
+        println!("a parent lookup costs {:?}", started.elapsed() / 200);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(now.image.to_lowercase().ends_with("ping.exe"), "{}", now.image);
+        assert_eq!(now.ppid, std::process::id());
+        assert_eq!(t.parent_of(u64::MAX, pid).unwrap().created, now.created, "it is remembered after it ends");
+        assert_eq!(t.parent_of(9, 0x7fff_fff0).unwrap().image, old.image);
     }
 
     #[test]

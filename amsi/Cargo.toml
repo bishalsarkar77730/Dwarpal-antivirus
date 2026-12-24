@@ -1,6 +1,6 @@
 [package]
 name = "dwarpal-amsi"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 description = "Dwarpal script scanner: hands scripts to the Dwarpal service before Windows runs them"
 license = "MIT"

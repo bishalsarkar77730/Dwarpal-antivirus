@@ -40,6 +40,13 @@ pub const TOOLS: &[&str] = &[
     "nmake",
     "cmake",
     "docker-compose",
+    "dart",
+    "flutter",
+    "perl",
+    "lua",
+    "tsx",
+    "ts-node",
+    "nodemon",
 ];
 
 const INSTALLERS: &[&str] =
@@ -99,6 +106,9 @@ pub fn tool_name(stem: &str, extra: &[String]) -> Option<&'static str> {
     if versioned(stem, "pip") {
         return Some("pip");
     }
+    if versioned(stem, "lua") {
+        return Some("lua");
+    }
     extra.iter().any(|e| stem_of(e).eq_ignore_ascii_case(stem)).then_some("tool")
 }
 
@@ -140,22 +150,33 @@ impl<'a> Iterator for Tokens<'a> {
     }
 }
 
-fn shell_target(cmdline: &str) -> Option<&str> {
+fn one_program(text: &str) -> bool {
+    let Some(end) = text.find([' ', '\t']) else { return !text.is_empty() };
+    text[..end].contains(['\\', '/']) && SHIM_EXTS.iter().any(|e| strip_ci(text, e).is_some())
+}
+
+fn without_outer_quotes(command: &str) -> &str {
+    let text = command.trim();
+    let Some(body) = text.strip_prefix('"') else { return text };
+    if one_program(&body[..body.find('"').unwrap_or(body.len())]) {
+        return text;
+    }
+    body.strip_suffix('"').unwrap_or(body)
+}
+
+fn shell_command(cmdline: &str) -> Option<&str> {
     let mut it = tokens(cmdline);
     it.next()?;
-    let mut after_switch = false;
-    for t in it {
-        if after_switch {
-            if t.eq_ignore_ascii_case("call") {
-                continue;
-            }
-            return Some(t);
-        }
-        if t.eq_ignore_ascii_case("/c") || t.eq_ignore_ascii_case("/k") || t.eq_ignore_ascii_case("/r") {
-            after_switch = true;
+    while let Some(t) = it.next() {
+        if ["/c", "/k", "/r"].iter().any(|s| t.eq_ignore_ascii_case(s)) {
+            return Some(without_outer_quotes(it.rest));
         }
     }
     None
+}
+
+fn shell_target(cmdline: &str) -> Option<&str> {
+    tokens(shell_command(cmdline)?).find(|t| !t.eq_ignore_ascii_case("call"))
 }
 
 pub fn classify(image: &str, cmdline: &str, extra: &[String]) -> Option<Tool> {
@@ -175,16 +196,8 @@ pub fn classify(image: &str, cmdline: &str, extra: &[String]) -> Option<Tool> {
 }
 
 fn program_args(tool: Tool, cmdline: &str) -> Vec<&str> {
-    let all: Vec<&str> = tokens(cmdline).collect();
-    let start = if tool.via_shell {
-        all.iter()
-            .position(|t| t.eq_ignore_ascii_case("/c") || t.eq_ignore_ascii_case("/k") || t.eq_ignore_ascii_case("/r"))
-            .map(|i| i + 1)
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let mut rest: Vec<&str> = all.into_iter().skip(start).collect();
+    let command = if tool.via_shell { shell_command(cmdline).unwrap_or(cmdline) } else { cmdline };
+    let mut rest: Vec<&str> = tokens(command).collect();
     if rest.first().is_some_and(|t| t.eq_ignore_ascii_case("call")) {
         rest.remove(0);
     }
@@ -276,7 +289,14 @@ mod tests {
         assert_eq!(c(r"C:\x\gradlew.bat", ""), Some("gradlew"));
         assert_eq!(c(r"C:\Windows\System32\notepad.exe", "notepad"), None);
         assert_eq!(c(r"C:\Games\VALORANT.exe", ""), None);
-        assert_eq!(c(r"C:\x\nodemon.exe", ""), None);
+        assert_eq!(c(r"C:\x\nodemon.exe", ""), Some("nodemon"));
+        assert_eq!(c(r"C:\x\nodejs-helper.exe", ""), None);
+        for name in ["dart", "flutter", "perl", "lua", "tsx", "ts-node"] {
+            assert_eq!(c(&format!(r"C:\x\{name}.exe"), ""), Some(name));
+            assert_eq!(c(r"C:\Windows\System32\cmd.exe", &format!("cmd /d /s /c {name}.cmd main")), Some(name));
+        }
+        assert_eq!(c(r"C:\lua\lua5.4.exe", ""), Some("lua"));
+        assert_eq!(c(r"C:\x\luac.exe", ""), None);
         assert_eq!(classify(r"C:\x\tox.exe", "", &["tox".into()]).map(|t| t.name), Some("tool"));
     }
 
@@ -291,6 +311,30 @@ mod tests {
         assert_eq!(c(r"C:\Windows\System32\cmd.exe", "cmd.exe"), None);
         assert_eq!(c(r"C:\Docker\docker.exe", "docker compose up -d"), Some("docker compose"));
         assert_eq!(c(r"C:\Docker\docker.exe", "docker ps"), None);
+    }
+
+    #[test]
+    fn quoted_shell_commands_are_unwrapped() {
+        let shell = r"C:\WINDOWS\system32\cmd.exe";
+        let said = |cmd: &str| classify(shell, cmd, &[]).map(|t| describe(t, cmd));
+        for cmd in [
+            r#"cmd /d /s /c "npm.cmd run dev""#,
+            r#"C:\WINDOWS\system32\cmd.exe /d /s /c "npm run dev""#,
+            r#"cmd /d /s /c npm.cmd run dev"#,
+            r#"cmd /d /s /c "call npm.cmd run dev""#,
+            r#"cmd /c "C:\Program Files\nodejs\npm.cmd" run dev"#,
+            r#"cmd /d /s /c ""C:\Program Files\nodejs\npm.cmd" run dev""#,
+            r#"cmd /d /s /c "C:\nodejs\npm.cmd run dev""#,
+        ] {
+            assert_eq!(said(cmd).as_deref(), Some("npm run dev"), "{cmd}");
+        }
+        assert_eq!(said(r#"cmd /c "C:\Program Files\nodejs\npm.cmd""#).as_deref(), Some("npm"));
+        assert_eq!(said(r#"cmd /c "npm.cmd" run "my app""#).as_deref(), Some("npm run my app"));
+        assert_eq!(said(r#"cmd /d /s /c "node server.js && echo "x"""#).as_deref(), Some("node server.js echo x"));
+        assert_eq!(said(r#"cmd /d /s /c "echo npm run dev""#), None);
+        assert_eq!(said(r#"cmd /c """#), None);
+        let install = r#"cmd /d /s /c "npm.cmd install express""#;
+        assert!(is_installer(classify(shell, install, &[]).unwrap(), install));
     }
 
     #[test]

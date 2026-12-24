@@ -3,7 +3,7 @@ use super::Check;
 use crate::detection::unpack::{Format, Plan};
 use std::io;
 
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/2");
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/3");
 
 pub const LOAD: u8 = 1;
 pub const SCAN: u8 = 2;
@@ -125,6 +125,7 @@ pub fn put_check(w: Writer, check: &Check, partial: bool) -> Writer {
         Check::Clear => (1, ""),
         Check::Found(t) => (2, t.as_str()),
         Check::Incomplete(t) => (3, t.as_str()),
+        Check::Doubtful(t) => (4, t.as_str()),
     };
     w.u8(tag).flag(partial).text(text)
 }
@@ -138,6 +139,7 @@ pub fn get_check(r: &mut Reader<'_>) -> io::Result<(Check, bool)> {
         1 if text.is_empty() => Check::Clear,
         2 if threat_ok(text) => Check::Found(text.to_string()),
         3 => Check::Incomplete(plain(text, MAX_ERROR)),
+        4 if threat_ok(text) => Check::Doubtful(text.to_string()),
         _ => return Err(garbled("bad verdict")),
     };
     Ok((check, partial))
@@ -193,6 +195,7 @@ mod tests {
             Check::Clear,
             Check::Found("YARA.Demo (rule by Ana)".into()),
             Check::Incomplete("the scan engine failed on this file".into()),
+            Check::Doubtful("YARA.Demo (rule by Ana)".into()),
         ] {
             assert_eq!(decode(put_check(Writer::default(), &check, true)).unwrap(), (check, true));
         }
@@ -202,6 +205,7 @@ mod tests {
     fn invalid_verdicts_are_refused() {
         for text in ["", "YARA.", "Anything", "YARA.a\nTHREAT forged line", "YARA.\u{1b}[2J"] {
             assert!(decode(put_check(Writer::default(), &Check::Found(text.into()), false)).is_err(), "{text:?}");
+            assert!(decode(put_check(Writer::default(), &Check::Doubtful(text.into()), false)).is_err(), "{text:?}");
         }
         let long = format!("YARA.{}", "a".repeat(MAX_THREAT));
         assert!(decode(put_check(Writer::default(), &Check::Found(long), false)).is_err());

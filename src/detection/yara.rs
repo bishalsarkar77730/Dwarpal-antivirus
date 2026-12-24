@@ -11,12 +11,30 @@ pub const DISABLED: &[&str] = &[];
 
 const MAX_AUTHOR: usize = 200;
 const WEB_PAGE_RULES: &str = "ELCEEF_HTML_Smuggling_";
+const BATCH_START_RULE: &str = "ELCEEF_BAT_Begin_Substring_Env";
+const BATCH_START: usize = 128;
+const MAX_PATH_CUTS: usize = 2;
+const DRIVE_OR_SLASH: &[&str] = &["0,1%", "0,2%", "0,3%", "0,-1%"];
+const SURE_SCORE: i64 = 70;
 const SCRIPT_SOURCE_EXT: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "map", "json"];
 
 fn is_script_source(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| SCRIPT_SOURCE_EXT.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+fn only_trims_a_path(data: &[u8]) -> bool {
+    let start = String::from_utf8_lossy(&data[..data.len().min(BATCH_START)]);
+    let cuts: Vec<_> = start.split(":~").skip(1).collect();
+    (1..=MAX_PATH_CUTS).contains(&cuts.len())
+        && cuts.iter().all(|cut| DRIVE_OR_SLASH.iter().any(|known| cut.starts_with(known)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Match {
+    pub threat: String,
+    pub sure: bool,
 }
 
 pub struct YaraRules {
@@ -90,23 +108,21 @@ impl YaraRules {
     }
 
     pub fn scan(&self, data: &[u8]) -> Option<String> {
-        self.scan_except(data, &|_| false)
+        self.examine_except(data, &|_| false).0.map(|m| m.threat)
     }
 
-    pub fn scan_file_data(&self, path: &Path, data: &[u8]) -> Option<String> {
+    pub fn scan_file_data(&self, path: &Path, data: &[u8]) -> Option<Match> {
         self.examine(path, data).0
     }
 
-    pub fn examine(&self, path: &Path, data: &[u8]) -> (Option<String>, bool) {
+    pub fn examine(&self, path: &Path, data: &[u8]) -> (Option<Match>, bool) {
         let source = is_script_source(path);
-        self.examine_except(data, &|rule| source && rule.starts_with(WEB_PAGE_RULES))
+        self.examine_except(data, &|rule| {
+            (source && rule.starts_with(WEB_PAGE_RULES)) || (rule == BATCH_START_RULE && only_trims_a_path(data))
+        })
     }
 
-    fn scan_except(&self, data: &[u8], skip: &dyn Fn(&str) -> bool) -> Option<String> {
-        self.examine_except(data, skip).0
-    }
-
-    fn examine_except(&self, data: &[u8], skip: &dyn Fn(&str) -> bool) -> (Option<String>, bool) {
+    fn examine_except(&self, data: &[u8], skip: &dyn Fn(&str) -> bool) -> (Option<Match>, bool) {
         if data.len() as u64 > self.max_bytes || data.is_empty() {
             return (None, false);
         }
@@ -121,8 +137,18 @@ impl YaraRules {
         }
     }
 
-    fn first_threat(&self, result: boreal::scanner::ScanResult<'_>, skip: &dyn Fn(&str) -> bool) -> Option<String> {
-        let rule = result.rules.into_iter().find(|r| r.matched && !skip(r.name))?;
+    fn is_sure(&self, metadatas: &[boreal::Metadata]) -> bool {
+        let score = metadatas.iter().find_map(|m| match m.value {
+            MetadataValue::Integer(n) if self.scanner.get_string_symbol(m.name) == "score" => Some(n),
+            _ => None,
+        });
+        score.is_none_or(|n| n >= SURE_SCORE)
+    }
+
+    fn first_threat(&self, result: boreal::scanner::ScanResult<'_>, skip: &dyn Fn(&str) -> bool) -> Option<Match> {
+        let hits: Vec<_> = result.rules.into_iter().filter(|r| r.matched && !skip(r.name)).collect();
+        let certain = hits.iter().position(|r| self.is_sure(r.metadatas));
+        let rule = hits.get(certain.unwrap_or(0))?;
         let author = rule.metadatas.iter().find_map(|m| {
             if self.scanner.get_string_symbol(m.name) != "author" {
                 return None;
@@ -135,10 +161,11 @@ impl YaraRules {
         let author = author.map(|a| {
             a.trim().chars().take(MAX_AUTHOR).map(|c| if c.is_control() { ' ' } else { c }).collect::<String>()
         });
-        Some(match author.filter(|a| !a.trim().is_empty()) {
+        let threat = match author.filter(|a| !a.trim().is_empty()) {
             Some(a) => format!("YARA.{} (rule by {})", rule.name, a.trim()),
             None => format!("YARA.{}", rule.name),
-        })
+        };
+        Some(Match { threat, sure: certain.is_some() })
     }
 }
 
@@ -154,7 +181,8 @@ mod tests {
         let rules = YaraRules::compile(&format!("{page}{other}")).unwrap();
         for name in ["jspdf.es.js", "jspdf.es.js.map", "a.MJS"] {
             assert_eq!(rules.scan_file_data(Path::new(name), b"MARK-PAGE"), None, "{name}");
-            assert_eq!(rules.scan_file_data(Path::new(name), b"MARK-PAGE MARK-OTHER").as_deref(), Some("YARA.Other"));
+            let found = rules.scan_file_data(Path::new(name), b"MARK-PAGE MARK-OTHER");
+            assert_eq!(found, Some(Match { threat: "YARA.Other".into(), sure: true }));
         }
         for name in ["invoice.html", "invoice.htm", "mail.eml", "noext"] {
             assert!(rules.scan_file_data(Path::new(name), b"MARK-PAGE").is_some(), "{name}");
@@ -162,6 +190,36 @@ mod tests {
     }
 
     const RULES: &str = "import \"pe\"\n\nrule Test_Marker\n{\n\tmeta:\n\t\tauthor = \"Alice\"\n\tstrings:\n\t\t$a = \"DWARPAL-YARA-TEST-MARKER\"\n\tcondition:\n\t\t$a\n}\n\nrule Test_Pe\n{\n\tcondition:\n\t\tuint16(0) == 0x5A4D and pe.number_of_sections > 200\n}\n";
+
+    #[test]
+    fn weak_rules_only_hint_and_never_hide_a_strong_one() {
+        let rule = |name: &str, score: &str, mark: &str| {
+            format!("rule {name} {{ meta: {score} strings: $a = \"{mark}\" condition: $a }}\n")
+        };
+        let source = [
+            rule("Weak", "score = 65", "MARK-WEAK"),
+            rule("Strong", "score = 75", "MARK-STRONG"),
+            rule("Plain", "author = \"x\"", "MARK-PLAIN"),
+        ];
+        let rules = YaraRules::compile(&source.concat()).unwrap();
+        let found = |data: &[u8]| rules.examine(Path::new("a.bin"), data).0.map(|m| (m.threat, m.sure));
+        assert_eq!(found(b"MARK-WEAK"), Some(("YARA.Weak".into(), false)));
+        assert_eq!(found(b"MARK-WEAK MARK-STRONG"), Some(("YARA.Strong".into(), true)));
+        assert_eq!(found(b"MARK-PLAIN"), Some(("YARA.Plain (rule by x)".into(), true)));
+        assert_eq!(found(b"nothing"), None);
+    }
+
+    #[test]
+    fn taking_the_drive_letter_in_a_batch_file_is_normal() {
+        let rule = format!("rule {BATCH_START_RULE} {{ strings: $a = \"echo off\" condition: $a }}\n");
+        let rules = YaraRules::compile(&rule).unwrap();
+        let found = |text: &str| rules.examine(Path::new("install.bat"), text.as_bytes()).0.is_some();
+        assert!(!found("@echo off\r\nset cur_path=%~dp0\r\nset drv=%cur_path:~0,2%\r\n%drv%\r\n"));
+        assert!(!found("@echo off\r\nset here=%~dp0\r\nset here=%here:~0,-1%\r\n"));
+        assert!(found("@echo off\r\n%x:~14,1%%x:~0,1%%x:~7,1% a=b\r\n"));
+        assert!(found("@echo off\r\n%a:~0,1%%b:~0,1%%c:~0,1% x\r\n"));
+        assert!(found("@echo off\r\nset a=1\r\n"));
+    }
 
     #[test]
     fn compiles_and_scans_with_limits() {

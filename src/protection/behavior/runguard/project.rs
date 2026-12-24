@@ -42,6 +42,22 @@ pub const SKIP_DIRS: &[&str] = &[
 
 pub const MAX_FILES: usize = 200_000;
 
+const CACHE_DIRS: &[&str] =
+    &["node_modules", "site-packages", ".rustup", ".gradle", ".m2", ".nuget", ".pnpm-store", ".pub-cache", "npm-cache"];
+
+const CACHE_PAIRS: &[(&str, &str)] = &[
+    (".cargo", "registry"),
+    (".cargo", "git"),
+    ("pkg", "mod"),
+    ("pip", "cache"),
+    ("uv", "cache"),
+    ("pnpm", "store"),
+    ("yarn", "cache"),
+    ("pub", "cache"),
+];
+
+const CRATE_SOURCES: &[&str] = &["index.crates.io-", "github.com-"];
+
 fn has_manifest(dir: &Path) -> bool {
     if MANIFESTS.iter().any(|m| dir.join(m).is_file()) {
         return true;
@@ -82,6 +98,26 @@ pub fn find_root(start: &Path, stops: &[PathBuf]) -> Option<PathBuf> {
 pub fn under(path: &Path, dir: &Path) -> bool {
     let (p, d) = (key(path), key(dir));
     !d.is_empty() && (p == d || p.starts_with(&format!("{d}\\")))
+}
+
+pub fn within(key: &str, dir: &str) -> bool {
+    !dir.is_empty() && key.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+}
+
+pub fn package_cache(key: &str) -> bool {
+    let mut before = "";
+    let mut last = "";
+    for part in key.split('\\') {
+        if CACHE_DIRS.contains(&part)
+            || CACHE_PAIRS.contains(&(last, part))
+            || (before == "registry" && last == "src" && CRATE_SOURCES.iter().any(|s| part.starts_with(s)))
+        {
+            return true;
+        }
+        before = last;
+        last = part;
+    }
+    false
 }
 
 pub fn system_dirs() -> Vec<PathBuf> {
@@ -206,6 +242,40 @@ mod tests {
         fs::write(dotnet.join("Api.csproj"), "<Project/>").unwrap();
         assert!(same_dir(&find_root(&dotnet, &stops).unwrap(), &dotnet));
         assert!(find_root(Path::new("C:\\"), &stops).is_none());
+    }
+
+    #[test]
+    fn package_caches_are_recognised_by_whole_folder_names() {
+        let cached = |p: &str| package_cache(&key(Path::new(p)));
+        for p in [
+            r"C:\Users\a\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.200",
+            r"E:\cargo-home\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.200",
+            r"C:\Users\a\.cargo\git\checkouts\x-1\abc",
+            r"C:\Users\a\.rustup\toolchains\stable-x86_64-pc-windows-msvc",
+            r"D:\work\app\node_modules\esbuild",
+            r"C:\Python312\Lib\site-packages\numpy",
+            r"C:\Users\a\AppData\Local\pip\cache\wheels",
+            r"C:\Users\a\AppData\Local\npm-cache\_npx\1",
+            r"C:\Users\a\go\pkg\mod\golang.org\x\net",
+            r"C:\Users\a\.gradle\daemon\8.5",
+            r"C:\Users\a\.m2\repository",
+            r"C:\Users\a\.nuget\packages",
+        ] {
+            assert!(cached(p), "{p}");
+        }
+        for p in [
+            r"E:\code\registry\src\app",
+            r"E:\code\my-node_modules\app",
+            r"C:\Users\a\.cargo\bin",
+            r"E:\code\cache",
+            r"E:\code\mod",
+            r"E:\code\app",
+        ] {
+            assert!(!cached(p), "{p}");
+        }
+        assert!(within(r"e:\code\app", r"e:\code\app") && within(r"e:\code\app\src", r"e:\code\app"));
+        assert!(!within(r"e:\code\app2", r"e:\code\app") && !within(r"e:\code", r"e:\code\app"));
+        assert!(!within(r"e:\code", ""));
     }
 
     #[test]

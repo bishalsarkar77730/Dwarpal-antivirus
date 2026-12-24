@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.2] - 2026-12-24
+
+### Added
+- **Start over** for a paused full scan. The Scan page now says where the scan stopped and lets you continue or scan everything again from the beginning. New option: `dwarpal idle-scan run-now --fresh`.
+- **Hidden code in more languages**: the code checks now find encoded or downloaded text that is run as code in PHP, Ruby, Java, Kotlin, Groovy, Scala, C#, F#, VB, Go, Dart, Vue, Svelte, Astro, HTML and EJS files, and when it is done in several steps in Python and JavaScript. PHP web shells are found too.
+
+### Changed
+- **Run guard reacts faster and stops everything**: when it finds bad code in a project, it now also stops every program that code had started, and programs started in the same project wait until the check is done. This fixes `npm run dev` and `npm start` leaving the bad program running. While a game runs, it keeps the slower, lighter pace.
+- Run guard alerts now say how long the code had been running and what else was stopped.
+- Run guard also covers Dart, Flutter, Perl, Lua, tsx, ts-node and nodemon.
+- The number of checked files in a full scan updates about every second instead of every 30 seconds.
+
+### Fixed
+- A program that got the process number of an older, closed one is no longer mistaken for it.
+- The app and the background service can no longer overwrite each other's full scan progress.
+- Batch files that only take the drive letter from a folder path are no longer called a threat. This had quarantined harmless ASUS setup scripts.
+- Rules their own authors mark as less certain now give a warning ("Looks a bit like ...") and no longer quarantine a file by themselves.
+- Libraries made by Rust and C builds (`.rmeta`, `.rlib`, `.lib`, `.a`, `.pdb`) are no longer called suspicious just because they list Windows function names.
+
 ## [0.6.1] - 2026-12-24
 
 ### Fixed

@@ -157,7 +157,7 @@ dwarpal clipboard status | test <TEXT>
 dwarpal checkup [--json] | fix <ID> [--dry-run] | undo <ID> | ignore <ID> | list-ids
 dwarpal extensions scan [--offline] | list | remove <ID> | update | status
 dwarpal pup scan | remove <ID> | reset-browser <BROWSER> | ignore <ID>
-dwarpal idle-scan status | run-now | reset
+dwarpal idle-scan status | run-now [--fresh] | reset
 dwarpal scripts status [--json] | check | test <FILE> | connect | disconnect
 dwarpal behavior status | rules [--json] | test <COMMAND LINE> | allow <RULE> <IMAGE> | log
 dwarpal runguard status | check [PATH] | allow <PATH> | forget <PATH> | log

@@ -257,11 +257,22 @@ const T = {
     "scan.restart.confirm": "Restart now",
     "scan.restart.started": "Windows is restarting to run the scan.",
     "full.title": "Full scan",
-    "full.never": "Not run yet. It runs by itself while the PC is idle and plugged in.",
+    "full.never": "Not run yet.",
+    "full.never.auto": "Not run yet. It runs by itself while the PC is idle.",
+    "full.never.auto.power": "Not run yet. It runs by itself while the PC is idle and plugged in.",
     "full.last": "Last finished {when}: {files}, {threats}.",
     "full.running": "Running · {files} checked",
+    "full.starting": "Starting",
     "full.running.other": "Running in the background",
+    "full.running.other.files": "Running in the background · {files} checked",
     "full.run": "Run now",
+    "full.continue": "Continue",
+    "full.fresh": "Start over",
+    "full.fresh.title": "Start the full scan over?",
+    "full.fresh.body": "{files} already checked will be scanned again from the beginning.",
+    "full.stopped": "Paused at {files}. It continues where it stopped.",
+    "full.auto": "It also continues by itself while the PC is idle.",
+    "full.auto.power": "It also continues by itself while the PC is idle and plugged in.",
     "full.paused": "Full scan paused: {reason}. It continues where it stopped.",
     "full.done": "Full scan finished: {files}, {threats}.",
     "full.waiting": "Waiting: {reason}",
@@ -1120,6 +1131,7 @@ window.__dwarpalReceive = (msg) => {
     paintChrome();
     loadPanic();
     refreshIfChanged();
+    if (here("scan") && S.fullJob?.phase !== "running") refreshFull();
     if (here("scan", "usb") && !S.usbJob?.live) call("usb.status").then(v => { const k = JSON.stringify(v.drives); if (k !== JSON.stringify(S.usb?.drives)) { S.usb = v; render(); } }).catch(() => {});
   } else if (msg.type === "scan") {
     S.scan = Object.assign({}, S.scan || {}, msg);
@@ -1136,7 +1148,7 @@ window.__dwarpalReceive = (msg) => {
     if (msg.phase === "done") toast(t("full.done", { files: tn("unit.file", msg.files), threats: tn("unit.threat", msg.threats) }), !msg.threats, !!msg.threats);
     if (msg.phase === "paused") toast(t("full.paused", { reason: msg.reason }));
     if (msg.phase === "error") toast(msg.error, false, true);
-    if (msg.phase !== "running") call("full.status").then(v => { S.full = v; if (here("scan")) render(); }).catch(() => {});
+    if (msg.phase !== "running") refreshFull();
     if (here("scan")) render();
   } else if (msg.type === "update") {
     S.update = msg.data;
@@ -2148,19 +2160,31 @@ function scanPanel() {
   </div>`;
 }
 
+function refreshFull() {
+  return call("full.status").then(v => { S.full = v; if (here("scan")) renderIfDifferent(); }).catch(() => {});
+}
+function fullIdleText(key, f) {
+  return f.enabled === false ? t(key) : t(f.require_ac_power === false ? `${key}.auto` : `${key}.auto.power`);
+}
+const fullStopped = (f) => t("full.stopped", { files: tn("unit.file", f.progress.files) });
 function fullRow() {
   const f = S.full || {};
   const job = S.fullJob && S.fullJob.phase === "running" ? S.fullJob : null;
   const running = f.running || f.here || !!job;
   const p = (job && job.progress) || f.progress;
-  const line = running ? (p ? t("full.running", { files: tn("unit.file", p.files || 0) }) : t("full.running.other"))
+  const line = running ? (p ? t(f.here || job ? "full.running" : "full.running.other.files", { files: tn("unit.file", p.files || 0) }) : t(f.here || job ? "full.starting" : "full.running.other"))
+    : f.paused ? fullStopped(f)
     : f.last_finished ? t("full.last", { when: when(f.last_finished), files: tn("unit.file", f.last_files || 0), threats: tn("unit.threat", f.last_threats || 0) })
-    : t("full.never");
-  return html`<div class="item wrap"><div class="badge-ic ${running ? "ok" : ""}">${icon("radar")}</div>
+    : fullIdleText("full.never", f);
+  const more = running ? "" : f.paused ? (f.enabled ? t(f.require_ac_power ? "full.auto.power" : "full.auto") : "")
+    : f.waiting_for ? t("full.waiting", { reason: f.waiting_for }) : "";
+  return html`<div class="item wrap full-scan"><div class="badge-ic ${running ? "ok" : ""}">${icon("radar")}</div>
     <div class="body"><div class="title">${t("full.title")}</div><div class="sub">${line}</div>
       ${running && p && p.cursor ? html`<div class="path" title="${p.cursor}">${shortPath(p.cursor, 70)}</div>` : ""}
-      ${!running && f.waiting_for ? html`<div class="sub">${t("full.waiting", { reason: f.waiting_for })}</div>` : ""}</div>
+      ${more ? html`<div class="sub">${more}</div>` : ""}</div>
     ${running ? (f.here || job ? html`<button class="btn sm" data-act="full-stop">${icon("pause")}${t("common.stop")}</button>` : "")
+      : f.paused ? html`<div class="actions"><button class="btn sm" data-act="full-run">${icon("play")}${t("full.continue")}</button>
+        <button class="btn sm ghost" data-act="full-fresh">${icon("refresh")}${t("full.fresh")}</button></div>`
       : html`<button class="btn sm" data-act="full-run">${icon("play")}${t("full.run")}</button>`}</div>`;
 }
 
@@ -2344,7 +2368,7 @@ const PAGES = {
     const trapReady = trapFiles.filter(f => f.intact).length;
     const trapLine = !setting("traps.enabled") || !traps.active ? "" : trapReady < trapFiles.length ? t("pr.traps.partial", { ready: trapReady, files: tn("unit.trap", trapFiles.length) }) : t("pr.traps.active", { files: tn("unit.trap", trapReady) });
     const trapControl = html`<div class="actions">${setting("traps.enabled") && S.details && !traps.active ? html`<span class="pill warn" title="${traps.message || ""}">${t(setting("stealer.enabled") ? "pr.traps.waiting" : "pr.traps.needs")}</span>` : ""}${sw("traps.enabled")}</div>`;
-    const idleLine = !setting("idle_scan.enabled") ? "" : [idle.last_finished ? t("full.last", { when: when(idle.last_finished), files: tn("unit.file", idle.last_files || 0), threats: tn("unit.threat", idle.last_threats || 0) }) : t("full.never"), idle.next_due ? t("pr.full.next", { when: when(idle.next_due) }) : ""].filter(Boolean).join(" ");
+    const idleLine = !setting("idle_scan.enabled") ? "" : [idle.paused ? fullStopped(idle) : idle.last_finished ? t("full.last", { when: when(idle.last_finished), files: tn("unit.file", idle.last_files || 0), threats: tn("unit.threat", idle.last_threats || 0) }) : fullIdleText("full.never", idle), idle.next_due ? t("pr.full.next", { when: when(idle.next_due) }) : ""].filter(Boolean).join(" ");
     const running = st.running;
     return html`
       <div class="glass card">
@@ -2902,6 +2926,14 @@ function lockDone(r) {
 
 async function refreshStatus() { S.status = Object.assign({}, S.status, await call("status")); render(); }
 
+async function startFull(b, fresh) {
+  S.fullJob = { phase: "running" };
+  const r = await act(b, () => call("full.run", { fresh }));
+  if (r === undefined) { S.fullJob = null; await refreshFull(); }
+  else if (fresh && S.full) S.full = Object.assign({}, S.full, { progress: null });
+  if (here("scan")) render();
+}
+
 const ACTIONS = {
   expand: (el) => el.classList.toggle("open"),
   start: (b) => act(b, () => call("protection.start"), t("start.done")).then(() => load(S.page)),
@@ -2931,11 +2963,11 @@ const ACTIONS = {
     if (r && r.action === "quarantined" && S.scan && S.scan.results) { const x = S.scan.results.find(x => x.path === b.dataset.path); if (x) x.outcome = r; render(); }
   }),
   reveal: (b) => call("reveal", { path: b.dataset.path }),
-  "full-run": async (b) => {
-    S.fullJob = { phase: "running" };
-    const r = await act(b, () => call("full.run"));
-    if (r === undefined) S.fullJob = null;
-    render();
+  "full-run": (b) => startFull(b, false),
+  "full-fresh": async (b) => {
+    const files = S.full?.progress?.files || 0;
+    if (files >= 10000 && !await dialog({ title: t("full.fresh.title"), body: t("full.fresh.body", { files: tn("unit.file", files) }), confirm: t("full.fresh") })) return;
+    await startFull(b, true);
   },
   "full-stop": (b) => act(b, () => call("full.stop")),
   "usb-refresh": async (b) => { const v = await act(b, () => call("usb.status")); if (v) { S.usb = v; render(); } },

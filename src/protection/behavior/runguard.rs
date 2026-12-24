@@ -5,7 +5,7 @@ pub mod tools;
 
 use super::proc::{self, Op, Outcome};
 use super::rules::{Env, Proc};
-use super::safety::{Guardrails, Identity};
+use super::safety::{hands_off, Guardrails, Identity};
 use super::{Limiter, RealEnv};
 use crate::alerts;
 use crate::config::{Config, Home};
@@ -20,7 +20,7 @@ use project::Scope;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -35,6 +35,13 @@ const FRESH: Duration = Duration::from_secs(3);
 const MAX_COVERED: usize = 8192;
 const ALERT_WINDOW: Duration = Duration::from_secs(120);
 const GAMING_THREADS: usize = 2;
+const CONDEMNED_FOR: Duration = Duration::from_secs(60);
+const MAX_CONDEMNED: usize = 1024;
+const MAX_MEMBERS: usize = 512;
+const MAX_LINKS: usize = 6;
+const MAX_SWEEPS: usize = 12;
+const SWEEP_FOR: Duration = Duration::from_secs(5);
+const AT_ONCE_MS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -82,6 +89,8 @@ pub struct LogEntry {
     pub waited_ms: u64,
     pub scanned: usize,
     pub first: bool,
+    pub ran_ms: u64,
+    pub also_stopped: usize,
 }
 
 pub fn log_path(home: &Home) -> PathBuf {
@@ -113,27 +122,271 @@ pub fn recent_log(home: &Home, limit: usize) -> Vec<LogEntry> {
     all.into_iter().skip(skip).collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Link {
+    pid: u32,
+    created: u64,
+    verified: bool,
+}
+
+pub type Up<'a> = dyn FnMut(u64, u32) -> Option<(u32, u64)> + 'a;
+
+fn lineage(p: &Proc, most: usize, up: &mut Up<'_>, look: &dyn Fn(u32) -> Option<u64>) -> Vec<Link> {
+    let (mut pid, mut child) = (p.ppid, p.created);
+    let mut out = Vec::new();
+    while out.len() < most && pid > 4 {
+        let Some((ppid, created)) = up(child, pid).filter(|(_, c)| *c != 0) else {
+            out.push(Link { pid, created: 0, verified: false });
+            break;
+        };
+        let real = look(pid);
+        if created > child || real.is_some_and(|r| r != created) {
+            break;
+        }
+        out.push(Link { pid, created, verified: real.is_some() });
+        (pid, child) = (ppid, created);
+    }
+    out
+}
+
+#[derive(Debug, Default)]
+struct Why {
+    project: String,
+    root: String,
+    command: String,
+    file: String,
+    line: usize,
+    reasons: Vec<String>,
+    stopped: Mutex<HashSet<(u32, u64)>>,
+}
+
+impl Why {
+    fn count(&self, id: &Identity) {
+        self.stopped.lock().unwrap_or_else(|e| e.into_inner()).insert((id.pid, id.created));
+    }
+
+    fn others(&self, main: &Identity) -> usize {
+        let stopped = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        stopped.iter().filter(|s| **s != (main.pid, main.created)).count()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Cover {
+    created: u64,
+    root: Arc<str>,
+    job: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Condemned {
+    created: u64,
+    ended: Option<u64>,
+    at: Instant,
+    why: Arc<Why>,
+}
+
+impl Condemned {
+    fn started(&self, link: &Link, child: u64) -> bool {
+        let same = if link.created == 0 { self.created <= child } else { self.created == link.created };
+        same && self.ended.map_or(link.verified, |e| child <= e)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Open {
+    crew: u64,
+    released: bool,
+    frozen: Vec<Identity>,
+    others: Vec<Identity>,
+}
+
+#[derive(Debug, Clone)]
+enum Kin {
+    Stranger,
+    Covered(Arc<str>),
+    Pending(u64, Arc<str>),
+    Condemned(Arc<Why>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Joined {
+    Frozen,
+    Noted,
+    Missing,
+}
+
+#[derive(Debug, Default)]
+struct Book {
+    covered: HashMap<u32, Cover>,
+    open: HashMap<u64, Open>,
+    condemned: HashMap<u32, Condemned>,
+    closed: u64,
+}
+
+impl Book {
+    fn condemn(&mut self, id: &Identity, why: &Arc<Why>, now: Instant) {
+        if self.condemned.len() >= MAX_CONDEMNED {
+            let oldest = self.condemned.iter().min_by_key(|(_, c)| c.at).map(|(pid, _)| *pid);
+            oldest.and_then(|pid| self.condemned.remove(&pid));
+        }
+        let entry = Condemned { created: id.created, ended: None, at: now, why: Arc::clone(why) };
+        self.condemned.insert(id.pid, entry);
+        if self.covered.get(&id.pid).is_some_and(|c| c.created == id.created) {
+            self.covered.remove(&id.pid);
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.condemned.retain(|_, c| now.saturating_duration_since(c.at) < CONDEMNED_FOR);
+    }
+
+    fn kin(&self, child: u64, links: &[Link]) -> Kin {
+        let mut child = child;
+        for (i, link) in links.iter().enumerate() {
+            if let Some(c) = self.condemned.get(&link.pid).filter(|c| c.started(link, child)) {
+                return Kin::Condemned(Arc::clone(&c.why));
+            }
+            let cover = self.covered.get(&link.pid).filter(|c| link.created != 0 && c.created == link.created);
+            if let Some(c) = cover {
+                if self.open.contains_key(&c.job) {
+                    return Kin::Pending(c.job, Arc::clone(&c.root));
+                }
+                if i == 0 && link.verified {
+                    return Kin::Covered(Arc::clone(&c.root));
+                }
+            }
+            child = link.created;
+        }
+        Kin::Stranger
+    }
+}
+
 #[derive(Debug, Default)]
 struct Shared {
-    covered: Mutex<HashMap<u32, u64>>,
+    book: Mutex<Book>,
+    busy: AtomicBool,
     fresh: Mutex<HashMap<String, Instant>>,
 }
 
 impl Shared {
-    fn cover(&self, pid: u32, created: u64) {
-        let mut c = self.covered.lock().unwrap_or_else(|e| e.into_inner());
-        if c.len() >= MAX_COVERED {
-            c.retain(|pid, _| crate::platform::process_alive(*pid));
-            if c.len() >= MAX_COVERED {
-                c.clear();
-            }
-        }
-        c.insert(pid, created);
+    fn with<T>(&self, f: impl FnOnce(&mut Book) -> T) -> T {
+        let mut b = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        let out = f(&mut b);
+        self.busy.store(!b.open.is_empty() || !b.condemned.is_empty(), Ordering::Release);
+        out
     }
 
-    fn covers_parent(&self, ppid: u32, created: u64) -> bool {
-        let c = self.covered.lock().unwrap_or_else(|e| e.into_inner());
-        c.get(&ppid).is_some_and(|pc| *pc != 0 && (created == 0 || *pc <= created))
+    fn busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+
+    fn cover(&self, pid: u32, created: u64, root: &Arc<str>, job: u64) {
+        self.with(|b| {
+            if b.covered.len() >= MAX_COVERED {
+                b.covered.retain(|pid, _| crate::platform::process_alive(*pid));
+                if b.covered.len() >= MAX_COVERED {
+                    b.covered.clear();
+                }
+            }
+            b.covered.insert(pid, Cover { created, root: Arc::clone(root), job });
+        });
+    }
+
+    fn kin(&self, child: u64, links: &[Link]) -> Kin {
+        self.with(|b| {
+            b.expire(Instant::now());
+            b.kin(child, links)
+        })
+    }
+
+    fn open(&self, crew: u64, job: u64, id: &Identity, suspended: bool) -> bool {
+        self.with(|b| {
+            if crew <= b.closed {
+                return false;
+            }
+            let mut open = Open { crew, ..Open::default() };
+            if suspended {
+                open.frozen.push(id.clone());
+            } else {
+                open.others.push(id.clone());
+            }
+            b.open.insert(job, open);
+            true
+        })
+    }
+
+    fn join(&self, job: u64, id: &Identity, freeze: bool) -> Joined {
+        self.with(|b| {
+            let Some(open) = b.open.get_mut(&job) else { return Joined::Missing };
+            if open.frozen.len() + open.others.len() >= MAX_MEMBERS {
+                return Joined::Noted;
+            }
+            if freeze && !open.released && proc::act(id, Op::Suspend).ok() {
+                open.frozen.push(id.clone());
+                Joined::Frozen
+            } else {
+                open.others.push(id.clone());
+                Joined::Noted
+            }
+        })
+    }
+
+    fn release(&self, job: u64) {
+        let held = self.with(|b| {
+            let Some(open) = b.open.get_mut(&job) else { return vec![] };
+            open.released = true;
+            let held = std::mem::take(&mut open.frozen);
+            open.others.extend(held.iter().cloned());
+            held
+        });
+        held.iter().for_each(resume);
+    }
+
+    fn settle(&self, job: u64) {
+        let open = self.with(|b| b.open.remove(&job)).unwrap_or_default();
+        open.frozen.iter().for_each(resume);
+    }
+
+    fn condemn(&self, job: u64, main: &Identity, why: &Arc<Why>) -> Open {
+        self.with(|b| {
+            let open = b.open.remove(&job).unwrap_or_default();
+            let now = Instant::now();
+            for id in open.frozen.iter().chain(&open.others).chain([main]) {
+                b.condemn(id, why, now);
+            }
+            open
+        })
+    }
+
+    fn condemn_one(&self, id: &Identity, why: &Arc<Why>) {
+        self.with(|b| b.condemn(id, why, Instant::now()));
+    }
+
+    fn ended(&self, id: &Identity, killed: Outcome, now: u64) {
+        self.with(|b| {
+            if !b.condemned.get(&id.pid).is_some_and(|c| c.created == id.created) {
+                return;
+            }
+            match killed {
+                Outcome::Mismatch => {
+                    b.condemned.remove(&id.pid);
+                }
+                Outcome::Done | Outcome::Gone => {
+                    b.condemned.entry(id.pid).and_modify(|c| c.ended = Some(now));
+                }
+                Outcome::Denied => {}
+            }
+        });
+    }
+
+    fn close(&self, crew: u64) {
+        let held: Vec<Identity> = self.with(|b| {
+            b.closed = b.closed.max(crew);
+            let gone: Vec<u64> = b.open.iter().filter(|(_, o)| o.crew <= crew).map(|(id, _)| *id).collect();
+            gone.iter().filter_map(|id| b.open.remove(id)).flat_map(|o| o.frozen).collect()
+        });
+        held.iter().for_each(resume);
     }
 
     fn mark_fresh(&self, root: &str) {
@@ -146,6 +399,17 @@ impl Shared {
 
     fn is_fresh(&self, root: &str) -> bool {
         self.fresh.lock().unwrap_or_else(|e| e.into_inner()).get(root).is_some_and(|t| t.elapsed() < FRESH)
+    }
+}
+
+struct Crew {
+    id: u64,
+    shared: Arc<Shared>,
+}
+
+impl Drop for Crew {
+    fn drop(&mut self) {
+        self.shared.close(self.id);
     }
 }
 
@@ -166,6 +430,7 @@ struct Job {
     command: String,
     installer: bool,
     suspended: bool,
+    ran_ms: u64,
     cfg: Arc<Config>,
     queued: Instant,
 }
@@ -183,11 +448,13 @@ struct Done {
 enum Msg {
     Job(Job),
     Done(u64, Done),
+    Late(LogEntry),
     Stop,
 }
 
 #[derive(Debug)]
 struct Worker {
+    crew: u64,
     tx: Sender<Msg>,
     manager: Option<JoinHandle<()>>,
 }
@@ -209,6 +476,7 @@ pub struct RunGuard {
     ignore: Vec<PathBuf>,
     shared: Arc<Shared>,
     worker: Option<Worker>,
+    crews: u64,
     next: u64,
     pub counters: Arc<Counters>,
 }
@@ -237,6 +505,7 @@ impl RunGuard {
             ignore: ignore_dirs(home),
             shared: Arc::new(Shared::default()),
             worker: None,
+            crews: 0,
             next: 0,
             counters: Arc::new(Counters::default()),
         }
@@ -249,7 +518,7 @@ impl RunGuard {
         }
     }
 
-    pub fn observe(&mut self, p: &Proc, rails: &Guardrails, env: &mut dyn Env) {
+    pub fn observe(&mut self, p: &Proc, rails: &Guardrails, env: &mut dyn Env, up: &mut Up<'_>) {
         if !self.cfg.runguard.enabled {
             return;
         }
@@ -257,15 +526,21 @@ impl RunGuard {
         let tool = tools::classify(&p.image, &p.cmdline, &self.cfg.runguard.extra_tools);
         self.counters.hot_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.counters.hot_calls.fetch_add(1, Ordering::Relaxed);
-        let Some(tool) = tool else { return };
-        self.counters.seen.fetch_add(1, Ordering::Relaxed);
+        let busy = self.shared.busy();
+        if tool.is_none() && !busy {
+            return;
+        }
+        if tool.is_some() {
+            self.counters.seen.fetch_add(1, Ordering::Relaxed);
+        }
         if p.pid <= 4 || p.created == 0 {
             return;
         }
-        if self.shared.covers_parent(p.ppid, p.created) {
-            self.shared.cover(p.pid, p.created);
+        let links = lineage(p, if busy { MAX_LINKS } else { 1 }, up, &proc::created_at);
+        if self.follow(p, tool, &links, rails, env) {
             return;
         }
+        let Some(tool) = tool else { return };
         if let Some(why) = rails.protected(p, true, env) {
             debug!("runguard: left {} alone because {why}", p.image);
             return;
@@ -275,6 +550,7 @@ impl RunGuard {
         }
         let ident = Identity::of(p);
         let suspended = proc::act(&ident, Op::Suspend).ok();
+        let ran_ms = proc::millis_between(p.created, proc::filetime_now());
         let resume = |why: &str| {
             if suspended {
                 let o = proc::act(&ident, Op::Resume);
@@ -296,9 +572,9 @@ impl RunGuard {
             resume("the project is in an ignored place");
             return;
         }
-        let root_key = project::key(&root);
-        self.shared.cover(p.pid, p.created);
+        let root_key: Arc<str> = project::key(&root).into();
         if self.shared.is_fresh(&root_key) {
+            self.shared.cover(p.pid, p.created, &root_key, 0);
             resume("checked a moment ago");
             return;
         }
@@ -310,16 +586,107 @@ impl RunGuard {
             command: tools::describe(tool, &p.cmdline),
             installer: tools::is_installer(tool, &p.cmdline),
             suspended,
+            ran_ms,
             cfg: Arc::clone(&self.cfg),
             queued: Instant::now(),
         };
         self.counters.checked.fetch_add(1, Ordering::Relaxed);
-        let worker = self
-            .worker
-            .get_or_insert_with(|| Worker::start(&self.home, Arc::clone(&self.shared), Arc::clone(&self.counters)));
-        if worker.tx.send(Msg::Job(job)).is_err() {
-            self.worker = None;
+        if self.submit(job) {
+            self.shared.cover(p.pid, p.created, &root_key, self.next);
+        } else {
             resume("the run guard worker stopped");
+        }
+    }
+
+    fn submit(&mut self, job: Job) -> bool {
+        for _ in 0..2 {
+            let worker = self.worker.get_or_insert_with(|| {
+                self.crews += 1;
+                Worker::start(&self.home, self.crews, Arc::clone(&self.shared), Arc::clone(&self.counters))
+            });
+            if self.shared.open(worker.crew, job.id, &job.ident, job.suspended) {
+                let _ = worker.tx.send(Msg::Job(job));
+                return true;
+            }
+            self.worker = None;
+        }
+        false
+    }
+
+    fn follow(
+        &mut self,
+        p: &Proc,
+        tool: Option<tools::Tool>,
+        links: &[Link],
+        rails: &Guardrails,
+        env: &mut dyn Env,
+    ) -> bool {
+        for _ in 0..3 {
+            let (root, job) = match self.shared.kin(p.created, links) {
+                Kin::Stranger => return false,
+                Kin::Covered(root) => (root, 0),
+                Kin::Pending(job, root) => (root, job),
+                Kin::Condemned(why) => {
+                    if rails.protected(p, true, env).is_none() && !self.cfg.behavior.is_allowed(RULE_ID, p) {
+                        self.stop_late(p, tool, &why);
+                    }
+                    return true;
+                }
+            };
+            let same = tool.is_some() && self.stays(p, &root);
+            if same {
+                self.shared.cover(p.pid, p.created, &root, job);
+            }
+            if job != 0 {
+                if rails.protected(p, true, env).is_some() || self.cfg.behavior.is_allowed(RULE_ID, p) {
+                    return true;
+                }
+                if self.shared.join(job, &Identity::of(p), same) == Joined::Missing {
+                    continue;
+                }
+            }
+            return same;
+        }
+        false
+    }
+
+    fn stays(&self, p: &Proc, root: &str) -> bool {
+        let Some(dir) = cwd::current_dir(&Identity::of(p)) else { return true };
+        let dir = Path::new(&dir);
+        let k = project::key(dir);
+        if project::within(&k, root) || project::package_cache(&k) {
+            return true;
+        }
+        project::find_root(dir, &self.stops).is_none_or(|r| project::ignored(&r, &self.ignore, &self.cfg.exclude))
+    }
+
+    fn stop_late(&self, p: &Proc, tool: Option<tools::Tool>, why: &Arc<Why>) {
+        let ident = Identity::of(p);
+        let ran_ms = proc::millis_between(p.created, proc::filetime_now());
+        self.shared.condemn_one(&ident, why);
+        let killed = proc::act(&ident, Op::Kill);
+        self.shared.ended(&ident, killed, proc::filetime_now());
+        debug!("runguard: {} ({}) came from {}, which was stopped: {killed:?}", p.image, p.pid, why.command);
+        if !killed.ok() {
+            return;
+        }
+        why.count(&ident);
+        let entry = LogEntry {
+            time: util::now(),
+            project: why.project.clone(),
+            root: why.root.clone(),
+            command: tool.map(|t| tools::describe(t, &p.cmdline)).unwrap_or_else(|| p.name()),
+            pid: p.pid,
+            verdict: "critical".into(),
+            action: "stopped".into(),
+            file: why.file.clone(),
+            line: why.line,
+            reasons: why.reasons.clone(),
+            ran_ms,
+            ..LogEntry::default()
+        };
+        if let Some(w) = &self.worker {
+            let _ = w.tx.send(Msg::Late(entry));
         }
     }
 
@@ -349,12 +716,26 @@ impl RunGuard {
 struct Pending {
     job: Job,
     deadline: Instant,
-    resumed: bool,
+    released: Option<Instant>,
+}
+
+impl Pending {
+    fn held(&self) -> bool {
+        self.job.suspended && self.released.is_none()
+    }
+
+    fn ran_ms(&self) -> u64 {
+        if !self.job.suspended {
+            return proc::millis_between(self.job.ident.created, proc::filetime_now());
+        }
+        self.job.ran_ms + self.released.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0)
+    }
 }
 
 impl Worker {
-    fn start(home: &Home, shared: Arc<Shared>, counters: Arc<Counters>) -> Self {
+    fn start(home: &Home, id: u64, shared: Arc<Shared>, counters: Arc<Counters>) -> Self {
         let (tx, rx) = channel::<Msg>();
+        let crew = Crew { id, shared };
         let (scan_tx, scan_rx) = channel::<Job>();
         let done_tx = tx.clone();
         let h = home.clone();
@@ -378,11 +759,9 @@ impl Worker {
             state.flush();
         });
         let h = home.clone();
-        let manager = thread::Builder::new()
-            .name("runguard".into())
-            .spawn(move || manage(&h, rx, scan_tx, shared, counters))
-            .ok();
-        Self { tx, manager }
+        let manager =
+            thread::Builder::new().name("runguard".into()).spawn(move || manage(&h, rx, scan_tx, crew, counters)).ok();
+        Self { crew: id, tx, manager }
     }
 }
 
@@ -528,36 +907,43 @@ fn run_check(index: &mut Index, root: &Path, scope: Scope, scan: &Scan<'_>, allo
     Done { verdict, alert, open, checked, note: String::new(), allowed }
 }
 
-fn manage(home: &Home, rx: Receiver<Msg>, scan_tx: Sender<Job>, shared: Arc<Shared>, counters: Arc<Counters>) {
+fn manage(home: &Home, rx: Receiver<Msg>, scan_tx: Sender<Job>, crew: Crew, counters: Arc<Counters>) {
+    let _boost = crate::platform::perf::Boost::watchful();
+    let shared = &crew.shared;
     let mut pending: HashMap<u64, Pending> = HashMap::new();
     let mut limiter = Limiter::default();
     loop {
         let wait = pending
             .values()
-            .filter(|p| !p.resumed)
+            .filter(|p| p.released.is_none())
             .map(|p| p.deadline.saturating_duration_since(Instant::now()))
             .min()
             .unwrap_or(Duration::from_secs(30));
         match rx.recv_timeout(wait) {
             Ok(Msg::Job(job)) => {
                 let deadline = job.queued + job.cfg.runguard.timeout();
-                let resumed = !job.suspended;
-                pending.insert(job.id, Pending { job: job.clone(), deadline, resumed });
+                pending.insert(job.id, Pending { job: job.clone(), deadline, released: None });
                 if scan_tx.send(job).is_err() {
                     break;
                 }
             }
             Ok(Msg::Done(id, done)) => {
                 let Some(p) = pending.remove(&id) else { continue };
-                finish(home, p, done, &shared, &counters, &mut limiter);
+                finish(home, p, done, shared, &counters, &mut limiter);
+            }
+            Ok(Msg::Late(entry)) => {
+                let key = format!("late|{}|{}", entry.root, entry.command);
+                if limiter.allow(&key, Instant::now(), ALERT_WINDOW) {
+                    append_log(home, &entry);
+                }
             }
             Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
         let now = Instant::now();
-        for p in pending.values_mut().filter(|p| !p.resumed && p.deadline <= now) {
-            resume(&p.job.ident);
-            p.resumed = true;
+        for p in pending.values_mut().filter(|p| p.released.is_none() && p.deadline <= now) {
+            shared.release(p.job.id);
+            p.released = Some(now);
             info!(
                 "runguard: let {} in {} continue after {} ms; the check goes on in the background",
                 p.job.command,
@@ -565,9 +951,6 @@ fn manage(home: &Home, rx: Receiver<Msg>, scan_tx: Sender<Job>, shared: Arc<Shar
                 p.job.cfg.runguard.timeout().as_millis()
             );
         }
-    }
-    for p in pending.values().filter(|p| !p.resumed) {
-        resume(&p.job.ident);
     }
 }
 
@@ -578,34 +961,144 @@ fn resume(id: &Identity) {
     }
 }
 
-fn kill_tree(root: &Identity, cfg: &Config) -> usize {
-    let procs = super::source::processes();
-    let rails = Guardrails::current(&cfg.exclude);
-    let mut env = RealEnv::new();
-    let mut queue = vec![(root.pid, root.created)];
-    let mut seen = HashSet::new();
-    let mut killed = 0;
-    while let Some((pid, created)) = queue.pop() {
-        if !seen.insert(pid) || seen.len() > 256 {
-            continue;
+type Known = HashMap<u32, (u64, Option<u64>)>;
+
+fn stop_tree(main: &Identity, open: &Open, cfg: &Config, shared: &Shared, why: &Arc<Why>) -> (Outcome, usize) {
+    let until = Instant::now() + SWEEP_FOR;
+    let mut known = Known::new();
+    let stop = |id: &Identity, known: &mut Known| {
+        let killed = proc::act(id, Op::Kill);
+        let now = proc::filetime_now();
+        shared.ended(id, killed, now);
+        if killed != Outcome::Mismatch {
+            known.insert(id.pid, (id.created, (killed != Outcome::Denied).then_some(now)));
         }
-        for (child, (ppid, _)) in procs.iter().filter(|(_, (pp, _))| *pp == pid) {
-            let Some(info) = proc::query(*child) else { continue };
-            if info.ppid != *ppid || info.created == 0 || info.created < created {
-                continue;
-            }
-            let p =
-                Proc { pid: *child, ppid: pid, created: info.created, image: info.image.clone(), ..Proc::default() };
-            if rails.protected(&p, true, &mut env).is_some() {
-                continue;
-            }
-            queue.push((*child, info.created));
-            if proc::act(&Identity::of(&p), Op::Kill).ok() {
-                killed += 1;
-            }
+        killed
+    };
+    let family = family_of(main, open);
+    let killed = stop(main, &mut known);
+    for id in open.frozen.iter().chain(&open.others).filter(|id| *id != main) {
+        if stop(id, &mut known).ok() {
+            why.count(id);
         }
     }
-    killed
+    let rails = Guardrails::current(&cfg.exclude);
+    let mut env = RealEnv::new();
+    let mut spared = HashSet::new();
+    for _ in 0..MAX_SWEEPS {
+        let procs = super::source::processes();
+        let mut found = false;
+        loop {
+            let mut next = children_of(&procs, &known);
+            next.retain(|p| !spared.contains(&(p.pid, p.created)));
+            if next.is_empty() || Instant::now() >= until {
+                break;
+            }
+            for p in next {
+                if rails.protected(&p, true, &mut env).is_some() {
+                    spared.insert((p.pid, p.created));
+                    continue;
+                }
+                let id = Identity::of(&p);
+                shared.condemn_one(&id, why);
+                if matches!(stop(&id, &mut known), Outcome::Done | Outcome::Gone) {
+                    why.count(&id);
+                    found = true;
+                } else {
+                    spared.insert((p.pid, p.created));
+                }
+            }
+        }
+        if !found || Instant::now() >= until {
+            break;
+        }
+    }
+    open.frozen.iter().for_each(resume);
+    for id in &family {
+        if !running(id) {
+            why.count(id);
+        }
+    }
+    (killed, why.others(main))
+}
+
+fn running(id: &Identity) -> bool {
+    crate::platform::process_alive(id.pid) && proc::created_at(id.pid) == Some(id.created)
+}
+
+fn family_of(main: &Identity, open: &Open) -> Vec<Identity> {
+    let procs = super::source::processes();
+    let mut out: Vec<Identity> = open.frozen.iter().chain(&open.others).filter(|id| running(id)).cloned().collect();
+    let mut known: Known = out.iter().chain([main]).map(|id| (id.pid, (id.created, None))).collect();
+    while out.len() < MAX_MEMBERS {
+        let next = children_of(&procs, &known);
+        if next.is_empty() {
+            break;
+        }
+        for p in next {
+            known.insert(p.pid, (p.created, None));
+            out.push(Identity::of(&p));
+        }
+    }
+    out
+}
+
+fn children_of(procs: &HashMap<u32, (u32, String)>, known: &Known) -> Vec<Proc> {
+    procs
+        .iter()
+        .filter(|(_, (ppid, name))| known.contains_key(ppid) && !hands_off(name))
+        .filter_map(|(pid, (ppid, _))| started_by(*pid, *ppid, known))
+        .collect()
+}
+
+fn started_by(pid: u32, ppid: u32, known: &Known) -> Option<Proc> {
+    let (born, ended) = *known.get(&ppid)?;
+    let info = proc::query(pid)?;
+    let already = known.get(&pid).is_some_and(|(created, _)| *created == info.created);
+    let in_time = info.created != 0 && info.created >= born && ended.is_none_or(|e| info.created <= e);
+    (info.ppid == ppid && in_time && !already).then(|| Proc {
+        pid,
+        ppid,
+        created: info.created,
+        image: info.image,
+        ..Proc::default()
+    })
+}
+
+fn spoken(ms: u64) -> String {
+    match ms {
+        0..=949 => format!("0.{} seconds", ((ms + 50) / 100).max(1)),
+        950..=1499 => "1 second".to_string(),
+        _ => format!("{} seconds", (ms + 500) / 1000),
+    }
+}
+
+fn told(killed: Outcome, ran_ms: u64, waited: Option<u64>, others: usize) -> String {
+    let also = match others {
+        0 => String::new(),
+        1 => " Dwarpal also stopped 1 program it had started.".to_string(),
+        n => format!(" Dwarpal also stopped {n} programs it had started."),
+    };
+    let advice =
+        "Check the project before you run it again. If this was real malware, change your important passwords.";
+    let ran = format!(
+        "It had been running for about {} when Dwarpal stopped it, so some of its code may already have run.",
+        spoken(ran_ms)
+    );
+    match (killed, waited) {
+        (Outcome::Done, None) if ran_ms < AT_ONCE_MS && others == 0 => {
+            "Dwarpal stopped it before any of the project's code ran.".to_string()
+        }
+        (Outcome::Done, None) if ran_ms < AT_ONCE_MS => format!("Dwarpal stopped it as soon as it started.{also}"),
+        (Outcome::Done, None) => format!("{ran}{also} {advice}"),
+        (Outcome::Done, Some(secs)) => {
+            format!("The check took longer than {secs} s, so Dwarpal let it start. {ran}{also} {advice}")
+        }
+        (Outcome::Gone, _) => {
+            format!("It had already finished, so some of its code may already have run.{also} {advice}")
+        }
+        _ => format!("Windows didn't let Dwarpal stop it, so it may still be running.{also} {advice}"),
+    }
 }
 
 fn project_name(root: &Path) -> String {
@@ -636,35 +1129,29 @@ fn finish(home: &Home, p: Pending, done: Done, shared: &Shared, counters: &Count
         waited_ms: waited,
         scanned: done.checked.scanned,
         first: done.checked.first,
+        ..LogEntry::default()
     };
     if !done.note.is_empty() {
         debug!("runguard: {}", done.note);
     }
     match done.verdict {
         Verdict::Critical => {
-            let killed = proc::act(&job.ident, Op::Kill);
-            let mut said = Vec::new();
-            if !p.resumed {
-                if !killed.ok() {
-                    resume(&job.ident);
-                }
-                said.push(match killed {
-                    Outcome::Done => "Dwarpal stopped it before any of the project's code ran.".to_string(),
-                    Outcome::Gone => "It had already finished.".to_string(),
-                    _ => "Windows didn't let Dwarpal stop it.".to_string(),
-                });
-            } else {
-                let children = kill_tree(&job.ident, &job.cfg);
-                said.push(match killed {
-                    Outcome::Done => format!(
-                        "The check took longer than {} s, so it had started; Dwarpal stopped it{}.",
-                        job.cfg.runguard.timeout().as_secs(),
-                        if children > 0 { format!(" and {children} program(s) it started") } else { String::new() }
-                    ),
-                    Outcome::Gone => "The check finished after it had already exited.".to_string(),
-                    _ => "Windows didn't let Dwarpal stop it.".to_string(),
-                });
-            }
+            let why = Arc::new(Why {
+                project: name.clone(),
+                root: entry.root.clone(),
+                command: job.command.clone(),
+                file: top.file.clone(),
+                line: top.line,
+                reasons: top.reasons.clone(),
+                stopped: Mutex::default(),
+            });
+            let ran_ms = p.ran_ms();
+            let open = shared.condemn(job.id, &job.ident, &why);
+            let (killed, others) = stop_tree(&job.ident, &open, &job.cfg, shared, &why);
+            let waited = p.released.map(|_| job.cfg.runguard.timeout().as_secs());
+            let mut said = vec![told(killed, ran_ms, waited, others)];
+            entry.ran_ms = ran_ms;
+            entry.also_stopped = others;
             counters.blocked.fetch_add(1, Ordering::Relaxed);
             let mut qid = None;
             if job.cfg.runguard.quarantine_files {
@@ -680,28 +1167,27 @@ fn finish(home: &Home, p: Pending, done: Done, shared: &Shared, counters: &Count
                 }
             }
             entry.action = if killed.ok() {
-                if p.resumed {
-                    "stopped"
-                } else {
+                if p.held() {
                     "blocked"
+                } else {
+                    "stopped"
                 }
             } else {
                 "could not stop"
             }
             .into();
-            let verb = if p.resumed { "Stopped" } else { "Blocked" };
+            let verb = if p.held() { "Blocked" } else { "Stopped" };
             let subject = format!("{verb} {} in {name}", job.command);
             let detail = alert_detail(&done.open, &said.join(" "), &job.root);
             warn!("runguard: {subject}: {}", top.place());
-            let key = format!("{root_key}|{}", top.file);
+            let ran = ran_ms >= AT_ONCE_MS || others > 0;
+            let key = format!("{root_key}|{}|{ran}", top.file);
             if limiter.allow(&key, Instant::now(), ALERT_WINDOW) {
                 alerts::record_kind(home, ALERT_KIND, "critical", &subject, &detail, qid.as_deref());
             }
         }
         Verdict::Warning => {
-            if !p.resumed {
-                resume(&job.ident);
-            }
+            shared.settle(job.id);
             shared.mark_fresh(&root_key);
             entry.action = "allowed to run".into();
             if !done.alert.is_empty() {
@@ -711,9 +1197,7 @@ fn finish(home: &Home, p: Pending, done: Done, shared: &Shared, counters: &Count
             }
         }
         Verdict::Clean => {
-            if !p.resumed {
-                resume(&job.ident);
-            }
+            shared.settle(job.id);
             shared.mark_fresh(&root_key);
             entry.action = if done.allowed { "allowed by you".into() } else { "allowed to run".into() };
         }
@@ -1008,6 +1492,7 @@ mod tests {
             command: "npm run dev".into(),
             installer: false,
             suspended: false,
+            ran_ms: 0,
             cfg: Arc::new(Config::default()),
             queued: Instant::now(),
         };
@@ -1028,7 +1513,7 @@ mod tests {
             allowed: false,
         };
         for _ in 0..2 {
-            let p = Pending { job: job.clone(), deadline: Instant::now(), resumed: true };
+            let p = Pending { job: job.clone(), deadline: Instant::now(), released: None };
             finish(&home, p, done.clone(), &shared, &counters, &mut limiter);
         }
         let found: Vec<_> = alerts::recent(&home, 10).into_iter().filter(|a| a.kind == ALERT_KIND).collect();
@@ -1036,13 +1521,14 @@ mod tests {
         assert_eq!(found[0].level, "critical");
         assert_eq!(found[0].subject, "Stopped npm run dev in my-app");
         assert!(found[0].detail.contains("src/index.js:1"), "{}", found[0].detail);
+        assert!(found[0].detail.starts_with("It had already finished"), "{}", found[0].detail);
         let log = recent_log(&home, 10);
         assert_eq!(log.len(), 2);
         assert_eq!(log[0].file, "src/index.js");
         let clean = Done { verdict: Verdict::Clean, alert: vec![], open: vec![], ..done };
         finish(
             &home,
-            Pending { job: job.clone(), deadline: Instant::now(), resumed: true },
+            Pending { job: job.clone(), deadline: Instant::now(), released: None },
             clean,
             &shared,
             &counters,
@@ -1051,16 +1537,304 @@ mod tests {
         assert!(shared.is_fresh(&project::key(&job.root)));
     }
 
+    fn link(pid: u32, created: u64, verified: bool) -> Link {
+        Link { pid, created, verified }
+    }
+
+    fn ghost(pid: u32, created: u64) -> Identity {
+        Identity { pid, created, image: r"C:\x\node.exe".into() }
+    }
+
+    fn why() -> Arc<Why> {
+        Arc::new(Why { project: "app".into(), command: "npm run dev".into(), ..Why::default() })
+    }
+
     #[test]
-    fn covered_children_and_fresh_projects() {
+    fn only_a_proven_parent_covers_its_child() {
         let s = Shared::default();
-        s.cover(100, 50);
-        assert!(s.covers_parent(100, 60));
-        assert!(!s.covers_parent(100, 40), "a reused parent PID is not trusted");
-        assert!(!s.covers_parent(101, 60));
+        let root: Arc<str> = r"c:\code\app".into();
+        s.cover(100, 50, &root, 0);
+        let covered = |links: &[Link]| matches!(s.kin(60, links), Kin::Covered(r) if r == root);
+        assert!(covered(&[link(100, 50, true)]));
+        assert!(!covered(&[link(100, 55, true)]), "the PID now belongs to another process");
+        assert!(!covered(&[link(100, 50, false)]), "a parent that is gone proves nothing");
+        assert!(!covered(&[link(100, 0, false)]));
+        assert!(!covered(&[link(101, 50, true)]));
+        assert!(!covered(&[link(101, 55, true), link(100, 50, true)]), "an old check covers direct children only");
+        assert!(!covered(&[]));
+        assert!(!s.busy());
         s.mark_fresh("c:\\code\\app");
         assert!(s.is_fresh("c:\\code\\app"));
         assert!(!s.is_fresh("c:\\code\\other"));
+    }
+
+    #[test]
+    fn a_family_tree_stops_at_reused_and_unknown_pids() {
+        let nodes: HashMap<u32, (u32, u64)> = HashMap::from([(30, (20, 300)), (20, (10, 200)), (10, (0, 100))]);
+        let real: HashMap<u32, u64> = HashMap::from([(30, 300), (10, 100)]);
+        let p = Proc { pid: 40, ppid: 30, created: 400, ..Proc::default() };
+        let walk = |p: &Proc, most: usize, real: &HashMap<u32, u64>| {
+            lineage(p, most, &mut |_, pid| nodes.get(&pid).copied(), &|pid| real.get(&pid).copied())
+        };
+        assert_eq!(walk(&p, 6, &real), vec![link(30, 300, true), link(20, 200, false), link(10, 100, true)]);
+        assert_eq!(walk(&p, 1, &real), vec![link(30, 300, true)]);
+        assert!(walk(&p, 6, &HashMap::from([(30, 350)])).is_empty(), "the parent PID was reused");
+        assert!(walk(&Proc { created: 250, ..p.clone() }, 6, &real).is_empty(), "a parent can't be younger");
+        assert_eq!(walk(&Proc { ppid: 77, ..p.clone() }, 6, &real), vec![link(77, 0, false)]);
+        assert!(walk(&Proc { ppid: 4, ..p }, 6, &real).is_empty());
+    }
+
+    #[test]
+    fn descendants_of_a_condemned_process_are_recognised_and_others_are_not() {
+        let s = Shared::default();
+        s.condemn_one(&ghost(100, 50), &why());
+        assert!(s.busy());
+        let doomed = |child: u64, links: &[Link]| matches!(s.kin(child, links), Kin::Condemned(_));
+        assert!(doomed(70, &[link(100, 50, true)]));
+        assert!(!doomed(70, &[link(100, 50, false)]), "it has not ended yet, so its PID proves nothing");
+        s.ended(&ghost(100, 50), Outcome::Done, 80);
+        assert!(doomed(70, &[link(100, 50, false)]));
+        assert!(doomed(80, &[link(100, 0, false)]), "started before the end, even if the parent was never seen");
+        assert!(!doomed(81, &[link(100, 0, false)]), "started after the end, so by a new owner of the PID");
+        assert!(!doomed(90, &[link(100, 50, false)]) && !doomed(90, &[link(100, 50, true)]));
+        assert!(!doomed(40, &[link(100, 0, false)]));
+        assert!(!doomed(90, &[link(100, 85, true)]));
+        assert!(doomed(75, &[link(101, 60, false), link(100, 50, false)]), "through a shell in between");
+        s.ended(&ghost(100, 51), Outcome::Done, 1000);
+        assert!(!doomed(500, &[link(100, 0, false)]), "another process's end changes nothing");
+        s.ended(&ghost(100, 50), Outcome::Mismatch, 90);
+        assert!(!doomed(70, &[link(100, 50, true)]));
+        assert!(!s.busy());
+    }
+
+    #[test]
+    fn condemned_processes_expire_and_are_bounded() {
+        let mut b = Book::default();
+        let t0 = Instant::now();
+        b.condemn(&ghost(1000, 1), &why(), t0);
+        for i in 0..(MAX_CONDEMNED as u32 + 50) {
+            b.condemn(&ghost(2000 + i, 1), &why(), t0 + Duration::from_millis(1 + i as u64));
+        }
+        assert_eq!(b.condemned.len(), MAX_CONDEMNED);
+        assert!(!b.condemned.contains_key(&1000), "the oldest goes first");
+        b.expire(t0 + CONDEMNED_FOR);
+        assert!(!b.condemned.is_empty());
+        b.expire(t0 + CONDEMNED_FOR * 2);
+        assert!(b.condemned.is_empty());
+    }
+
+    #[test]
+    fn pending_jobs_collect_descendants_and_closed_workers_take_none() {
+        let s = Shared::default();
+        let root: Arc<str> = r"c:\code\app".into();
+        assert!(s.open(1, 7, &ghost(0x7fff_fff0, 50), false));
+        s.cover(0x7fff_fff0, 50, &root, 7);
+        let through_a_shell = [link(300, 60, false), link(0x7fff_fff0, 50, false)];
+        assert!(matches!(s.kin(70, &through_a_shell), Kin::Pending(7, _)));
+        assert_eq!(s.join(7, &ghost(0x7fff_fff4, 70), true), Joined::Noted, "a process that is gone is not frozen");
+        assert_eq!(s.join(8, &ghost(0x7fff_fff4, 70), true), Joined::Missing);
+        let open = s.condemn(7, &ghost(0x7fff_fff0, 50), &why());
+        assert_eq!(open.others.len(), 2);
+        assert!(matches!(s.kin(75, &[link(0x7fff_fff4, 70, true)]), Kin::Condemned(_)));
+        assert_eq!(s.join(7, &ghost(0x7fff_fff4, 70), true), Joined::Missing);
+        s.close(1);
+        assert!(!s.open(1, 9, &ghost(0x7fff_fff0, 50), false));
+        assert!(s.open(2, 9, &ghost(0x7fff_fff0, 50), false));
+    }
+
+    #[test]
+    fn alerts_say_how_long_the_code_ran() {
+        let quick = told(Outcome::Done, 12, None, 0);
+        assert_eq!(quick, "Dwarpal stopped it before any of the project's code ran.");
+        let tree = told(Outcome::Done, 12, None, 1);
+        assert!(!tree.contains("before any") && tree.contains("1 program it had started"), "{tree}");
+        let slow = told(Outcome::Done, 240, None, 3);
+        assert!(slow.contains("about 0.2 seconds") && slow.contains("may already have run"), "{slow}");
+        assert!(slow.contains("3 programs") && slow.contains("important passwords"), "{slow}");
+        assert!(!slow.contains("before any"));
+        let late = told(Outcome::Done, 7_300, Some(5), 0);
+        assert!(late.contains("longer than 5 s") && late.contains("about 7 seconds"), "{late}");
+        assert!(told(Outcome::Gone, 12, None, 0).contains("already finished"));
+        assert!(told(Outcome::Denied, 12, None, 0).contains("may still be running"));
+        assert_eq!(spoken(30), "0.1 seconds");
+        assert_eq!(spoken(949), "0.9 seconds");
+        assert_eq!(spoken(1200), "1 second");
+        assert_eq!(spoken(1500), "2 seconds");
+    }
+
+    #[cfg(windows)]
+    struct Pings(Vec<std::process::Child>);
+
+    #[cfg(windows)]
+    impl Drop for Pings {
+        fn drop(&mut self) {
+            for c in &mut self.0 {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn ping(dir: &Path) -> (std::process::Child, Proc) {
+        use std::process::{Command, Stdio};
+        let child = Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        let i = proc::query(child.id()).unwrap();
+        let p = Proc {
+            pid: i.pid,
+            ppid: i.ppid,
+            created: i.created,
+            image: i.image,
+            cmdline: i.cmdline,
+            ..Proc::default()
+        };
+        (child, p)
+    }
+
+    #[cfg(windows)]
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(Instant::now() < until, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(windows)]
+    use super::super::source::is_frozen;
+
+    #[cfg(windows)]
+    fn job_for(id: u64, p: &Proc, suspended: bool, timeout_ms: u64) -> Job {
+        let mut cfg = Config::default();
+        cfg.runguard.timeout_ms = timeout_ms;
+        Job {
+            id,
+            ident: Identity::of(p),
+            root: PathBuf::from(r"C:\code\my-app"),
+            command: "npm run dev".into(),
+            installer: false,
+            suspended,
+            ran_ms: 1,
+            cfg: Arc::new(cfg),
+            queued: Instant::now(),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nothing_stays_frozen_after_a_timeout_a_stop_or_a_dead_worker() {
+        let d = tempfile::tempdir().unwrap();
+        let home = home(d.path());
+        for how in ["timeout", "stop", "dead check", "clean"] {
+            let (a, parent) = ping(d.path());
+            let (b, child) = ping(d.path());
+            let _pings = Pings(vec![a, b]);
+            let shared = Arc::new(Shared::default());
+            let (tx, rx) = channel::<Msg>();
+            let (scan_tx, scan_rx) = channel::<Job>();
+            let crew = Crew { id: 1, shared: Arc::clone(&shared) };
+            let ident = Identity::of(&parent);
+            assert!(proc::act(&ident, Op::Suspend).ok());
+            assert!(shared.open(1, 5, &ident, true));
+            assert_eq!(shared.join(5, &Identity::of(&child), true), Joined::Frozen);
+            wait_for("both are frozen", || is_frozen(parent.pid) && is_frozen(child.pid));
+            let scan_rx = (how != "dead check").then_some(scan_rx);
+            tx.send(Msg::Job(job_for(5, &parent, true, if how == "timeout" { 500 } else { 60_000 }))).unwrap();
+            let h = home.clone();
+            let manager = thread::spawn(move || manage(&h, rx, scan_tx, crew, Arc::new(Counters::default())));
+            match how {
+                "stop" => tx.send(Msg::Stop).unwrap(),
+                "clean" => {
+                    let done = Done {
+                        verdict: Verdict::Clean,
+                        alert: vec![],
+                        open: vec![],
+                        checked: Checked::default(),
+                        note: String::new(),
+                        allowed: false,
+                    };
+                    tx.send(Msg::Done(5, done)).unwrap();
+                }
+                _ => {}
+            }
+            wait_for(how, || !is_frozen(parent.pid) && !is_frozen(child.pid));
+            if how == "timeout" {
+                let (c, late) = ping(d.path());
+                let _late = Pings(vec![c]);
+                assert_eq!(shared.join(5, &Identity::of(&late), true), Joined::Noted, "let go means let go");
+                assert!(!is_frozen(late.pid));
+            }
+            let _ = tx.send(Msg::Stop);
+            manager.join().unwrap();
+            drop(scan_rx);
+            assert!(crate::platform::process_alive(parent.pid) && crate::platform::process_alive(child.pid));
+            assert!(!shared.open(1, 6, &ident, true), "a stopped worker takes no more jobs");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn observed_children_share_the_verdict_of_the_project_they_run_in() {
+        let d = tempfile::tempdir().unwrap();
+        let home = home(d.path());
+        let (clean, dirty) = scratch_projects(&d.path().join("code"));
+        let mut cfg = Config::default();
+        cfg.runguard.timeout_ms = 60_000;
+        cfg.runguard.extra_tools = vec!["ping".into()];
+        let rails = Guardrails::current(&[]);
+        let mut env = RealEnv::new();
+        let mut rg = RunGuard::new(&home, &cfg);
+        let mut tree: HashMap<u32, (u32, u64)> = HashMap::new();
+        let mut start = |rg: &mut RunGuard, dir: &Path, parent: Option<&Proc>| {
+            let (c, mut p) = ping(dir);
+            p.ppid = parent.map(|x| x.pid).unwrap_or(0);
+            tree.insert(p.pid, (p.ppid, p.created));
+            let t0 = Instant::now();
+            rg.observe(&p, &rails, &mut env, &mut |_, pid| tree.get(&pid).copied());
+            (Pings(vec![c]), p, t0.elapsed())
+        };
+        let checked = |rg: &RunGuard| rg.counters.checked.load(Ordering::Relaxed);
+        let alive = |p: &Proc| crate::platform::process_alive(p.pid);
+
+        let (_a, parent, _) = start(&mut rg, &clean, None);
+        let (_b, child, _) = start(&mut rg, &clean.join("src"), Some(&parent));
+        assert_eq!(checked(&rg), 1, "a child in the same project is not a second job");
+        wait_for("clean tree runs", || !is_frozen(parent.pid) && !is_frozen(child.pid));
+        assert!(alive(&parent) && alive(&child));
+
+        let cache = d.path().join("node_modules").join("esbuild");
+        fs::create_dir_all(cache.join(".git")).unwrap();
+        let mut slowest = Duration::ZERO;
+        for dir in [&clean, &cache, &clean] {
+            let (_c, p, took) = start(&mut rg, dir, Some(&child));
+            assert!(!is_frozen(p.pid));
+            slowest = slowest.max(took);
+        }
+        println!("a covered child costs {slowest:?} at most");
+        assert_eq!(checked(&rg), 1, "covered children and package caches are not checked again");
+        assert!(slowest < Duration::from_millis(50), "{slowest:?}");
+
+        let (_e, bad, _) = start(&mut rg, &dirty, Some(&child));
+        assert_eq!(checked(&rg), 2, "a child in another project gets its own check");
+        let (_f, below, _) = start(&mut rg, &dirty, Some(&bad));
+        wait_for("dirty tree is stopped", || !alive(&bad) && !alive(&below));
+        assert!(alive(&parent) && alive(&child), "the clean parent keeps running");
+        let (_g, late, _) = start(&mut rg, &dirty, Some(&bad));
+        assert_eq!(checked(&rg), 3, "started after its parent ended, so it is a stranger with an old PID");
+        wait_for("checked on its own", || !alive(&late));
+
+        drop(rg);
+        assert!(!is_frozen(parent.pid) && !is_frozen(child.pid));
+        let found: Vec<_> = alerts::recent(&home, 20).into_iter().filter(|a| a.kind == ALERT_KIND).collect();
+        assert_eq!(found.len(), 1, "one alert, not a storm");
+        assert!(found[0].detail.contains("may already have run"), "{}", found[0].detail);
     }
 
     #[test]
@@ -1114,7 +1888,9 @@ mod tests {
     fn live_run_guard_blocks_only_the_dirty_project() {
         let base = PathBuf::from(std::env::var("DWARPAL_RG_LIVE").expect("set DWARPAL_RG_LIVE to a scratch folder"));
         let (clean, dirty) = (base.join("clean-app"), base.join("dirty-app"));
-        assert!(clean.join("src").join("index.js").is_file() && dirty.join("src").join("index.js").is_file());
+        if !clean.join("src").join("index.js").is_file() || !dirty.join("src").join("index.js").is_file() {
+            scratch_projects(&base);
+        }
         let stamp = chrono::Local::now().format("%H%M%S").to_string();
         let home = Home::resolve(Some(base.join(format!("home-live-{stamp}")))).unwrap();
         let mut cfg = Config::default();
@@ -1176,6 +1952,208 @@ mod tests {
         assert!(log.iter().any(|e| e.verdict == "critical" && e.action == "blocked" && e.file == "src/index.js"));
         assert!(log.iter().any(|e| e.verdict == "clean" && e.project == "clean-app"));
         assert!(found.iter().any(|a| a.level == "critical" && a.subject.contains("in dirty-app")));
+    }
+
+    #[cfg(windows)]
+    fn tree_scripts(project: &Path) {
+        let tick = "const fs=require('fs'),path=require('path');let n=0;\
+            const beat=()=>fs.writeFileSync(path.join(process.env.RG_TICKS,String(process.pid)),String(++n));\
+            beat();setInterval(beat,50);setTimeout(()=>process.exit(0),60000);\n";
+        let start = "const cp=require('child_process');\
+            const go=()=>cp.spawn(process.execPath,[path.join(__dirname,'child.js')],\
+            {stdio:'ignore',cwd:process.env.RG_CHILD_DIR||process.cwd()});";
+        fs::write(project.join("src").join("child.js"), tick).unwrap();
+        fs::write(project.join("src").join("parent.js"), format!("{tick}{start}go();\n")).unwrap();
+        let many = format!("{tick}{start}let left=200;setInterval(()=>{{if(left-->0)go();}},40);\n");
+        fs::write(project.join("src").join("many.js"), many).unwrap();
+        let orphan = format!("const path=require('path');{start}go().unref();setTimeout(()=>process.exit(0),30);\n");
+        fs::write(project.join("src").join("orphan.js"), orphan.replace("{stdio", "{detached:true,stdio")).unwrap();
+        let scripts = r#"{"name":"app","scripts":{"dev":"node src/parent.js","many":"node src/many.js"}}"#;
+        fs::write(project.join("package.json"), scripts).unwrap();
+    }
+
+    #[cfg(windows)]
+    struct Tree {
+        shell: Option<std::process::Child>,
+        ticks: PathBuf,
+        at: Instant,
+    }
+
+    #[cfg(windows)]
+    impl Tree {
+        fn npm(project: &Path, script: &str, ticks: PathBuf, child_dir: Option<&Path>) -> Self {
+            use std::os::windows::process::CommandExt;
+            let mut c = std::process::Command::new("cmd");
+            c.raw_arg(format!("/d /s /c \"npm.cmd run {script}\""));
+            Self::start(c, project, ticks, child_dir)
+        }
+
+        fn node(project: &Path, script: &str, ticks: PathBuf) -> Self {
+            let mut c = std::process::Command::new("node");
+            c.arg(format!("src/{script}.js"));
+            Self::start(c, project, ticks, None)
+        }
+
+        fn start(mut c: std::process::Command, project: &Path, ticks: PathBuf, child_dir: Option<&Path>) -> Self {
+            use std::process::Stdio;
+            fs::create_dir_all(&ticks).unwrap();
+            c.current_dir(project).env("RG_TICKS", &ticks);
+            if let Some(d) = child_dir {
+                c.env("RG_CHILD_DIR", d);
+            }
+            let shell = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            let shell = match shell {
+                Ok(s) => Some(s),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
+                Err(e) => panic!("could not start {c:?}: {e}"),
+            };
+            Self { shell, ticks, at: Instant::now() }
+        }
+
+        fn nodes(&self) -> Vec<u32> {
+            let names = fs::read_dir(&self.ticks).unwrap().flatten();
+            names.filter_map(|e| e.file_name().to_string_lossy().parse().ok()).collect()
+        }
+
+        fn living(&self) -> Vec<u32> {
+            let node = |pid: &u32| {
+                crate::platform::process_alive(*pid)
+                    && proc::image_path(*pid).is_some_and(|i| i.to_lowercase().ends_with("node.exe"))
+            };
+            self.nodes().into_iter().filter(node).collect()
+        }
+
+        fn beats(&self, pid: u32) -> u64 {
+            let read = || fs::read_to_string(self.ticks.join(pid.to_string())).ok()?.parse().ok();
+            (0..20)
+                .find_map(|_| {
+                    read().or_else(|| {
+                        std::thread::sleep(Duration::from_millis(5));
+                        None
+                    })
+                })
+                .unwrap_or(0)
+        }
+
+        fn running_freely(&self, least: usize) -> bool {
+            let pids = self.living();
+            let before: Vec<u64> = pids.iter().map(|p| self.beats(*p)).collect();
+            std::thread::sleep(Duration::from_millis(400));
+            pids.len() >= least && pids.iter().zip(before).all(|(p, b)| self.beats(*p) > b && !is_frozen(*p))
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            for pid in self.living() {
+                if let Some(i) = proc::query(pid) {
+                    proc::act(&Identity { pid, created: i.created, image: i.image }, Op::Kill);
+                }
+            }
+            if let Some(shell) = &mut self.shell {
+                let _ = shell.kill();
+                let _ = shell.wait();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_run_guard_stops_or_frees_whole_npm_trees() {
+        let base = PathBuf::from(std::env::var("DWARPAL_RG_LIVE").expect("set DWARPAL_RG_LIVE to a scratch folder"));
+        let stamp = chrono::Local::now().format("%H%M%S").to_string();
+        let run = base.join(format!("trees-{stamp}"));
+        let (clean, dirty) = scratch_projects(&run);
+        tree_scripts(&clean);
+        tree_scripts(&dirty);
+        let home = Home::resolve(Some(run.join("home"))).unwrap();
+        let mut cfg = Config::default();
+        cfg.behavior.launch_guard = false;
+        cfg.runguard.timeout_ms = 30_000;
+        home.save_config(&cfg).unwrap();
+        let h = home.clone();
+        let me = std::process::id();
+        let monitor = std::thread::spawn(move || {
+            let mut rt = super::super::Runtime::default();
+            super::super::run(&h, cfg, &mut rt, Some(me)).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        let stopped = |t: &mut Tree, what: &str| {
+            let Some(shell) = &mut t.shell else {
+                let now = chrono::Local::now().naive_local();
+                let blocked_at_once = |e: &LogEntry| {
+                    let at = chrono::NaiveDateTime::parse_from_str(&e.time, "%Y-%m-%d %H:%M:%S").unwrap();
+                    e.verdict == "critical" && e.ran_ms < AT_ONCE_MS && (now - at).num_seconds().abs() <= 2
+                };
+                wait_for("a refused start was the guard's work", || recent_log(&home, 5).iter().any(blocked_at_once));
+                println!("{what}: stopped while Windows was still starting it");
+                return;
+            };
+            wait_for(what, || shell.try_wait().unwrap().is_some());
+            wait_for(what, || t.living().is_empty());
+            let took = t.at.elapsed().as_millis();
+            assert!(took < 10_000, "{what}: it was left running and ended by itself after {took} ms");
+            std::thread::sleep(Duration::from_millis(1500));
+            assert!(t.living().is_empty(), "{what}: something came back");
+            println!("{what}: all gone after {took} ms, {} node(s) had written something", t.nodes().len());
+        };
+        for round in 0..3 {
+            let ticks = |name: &str| run.join(format!("ticks-{name}-{round}"));
+            let good = Tree::npm(&clean, "dev", ticks("clean"), None);
+            let mut bad = Tree::npm(&dirty, "dev", ticks("dirty"), None);
+            stopped(&mut bad, &format!("round {round} dirty npm run dev"));
+            wait_for("the clean tree runs", || good.running_freely(2));
+            println!("round {round} clean npm run dev: {} nodes ticking", good.living().len());
+            let mut many = Tree::npm(&dirty, "many", ticks("many"), None);
+            stopped(&mut many, &format!("round {round} dirty npm run many"));
+            let across = Tree::npm(&clean, "dev", ticks("across"), Some(&dirty));
+            wait_for("both nodes of the mixed tree start", || {
+                across.nodes().len() == 2 || across.at.elapsed().as_secs() > 8
+            });
+            wait_for("the child in the dirty project is stopped", || across.living().len() == 1);
+            std::thread::sleep(Duration::from_millis(1500));
+            assert!(across.running_freely(1), "the clean parent of a stopped child keeps running");
+            println!("round {round} clean parent, dirty child: {} started, 1 left", across.nodes().len());
+            assert!(good.running_freely(2), "the clean tree is still running at the end");
+        }
+        let (mut deepest, mut orphans) = (0, 0);
+        for round in 0..8u64 {
+            std::thread::sleep(Duration::from_millis(60 * round));
+            for script in ["parent", "many", "orphan"] {
+                let ticks = |name: &str| run.join(format!("ticks-{name}-{script}-{round}"));
+                let mut bad = Tree::node(&dirty, script, ticks("node"));
+                stopped(&mut bad, &format!("round {round} dirty node {script}.js"));
+                let started = bad.nodes().len();
+                let pid = bad.shell.as_ref().map(|s| s.id());
+                let main = recent_log(&home, 1000).into_iter().rev().find(|e| Some(e.pid) == pid);
+                if let Some(e) = main.filter(|_| script != "orphan") {
+                    assert!(e.also_stopped + 1 >= started, "{} stopped, {started} started", e.also_stopped);
+                }
+                deepest = deepest.max(bad.nodes().len());
+                orphans += (script == "orphan" && !bad.nodes().is_empty()) as usize;
+            }
+            let good = Tree::node(&clean, "parent", run.join(format!("ticks-good-{round}")));
+            wait_for("the clean node tree runs", || good.running_freely(2));
+        }
+        println!("{orphans} orphan(s) were running when they were stopped");
+        assert!(deepest >= 2, "at least one tree must have been caught with its children already running");
+        std::fs::write(home.stop_flag(), b"stop").unwrap();
+        monitor.join().unwrap();
+        for e in recent_log(&home, 60) {
+            println!(
+                "log: {} {} pid {} {} in {} waited {} ms, ran {} ms, also stopped {}",
+                e.verdict, e.action, e.pid, e.command, e.project, e.waited_ms, e.ran_ms, e.also_stopped
+            );
+        }
+        let found: Vec<_> = alerts::recent(&home, 60).into_iter().filter(|a| a.kind == ALERT_KIND).collect();
+        for a in &found {
+            println!("alert: {} {} | {}", a.level, a.subject, a.detail.lines().next().unwrap_or(""));
+        }
+        assert!(found.iter().any(|a| a.level == "critical" && a.subject.contains("in dirty-app")));
+        assert!(found.iter().all(|a| !a.subject.contains("in clean-app")));
+        assert!(found.len() <= 6, "{} alerts", found.len());
     }
 
     #[cfg(windows)]

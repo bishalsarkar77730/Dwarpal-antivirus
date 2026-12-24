@@ -119,7 +119,7 @@ fn examine(rules: &YaraRules, name: &str, data: &[u8]) -> (Check, bool) {
             }
         }
         let (hit, partial) = rules.examine(Path::new(name), data);
-        (hit.map_or(Check::Clear, Check::Found), partial)
+        (hit.map_or(Check::Clear, Check::from), partial)
     };
     catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| (Check::Incomplete(FAILED.into()), false))
 }

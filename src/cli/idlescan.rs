@@ -2,9 +2,12 @@ use super::commands::{EXIT_FAILURE, EXIT_OK, EXIT_THREATS};
 use anyhow::Result;
 use clap::Subcommand;
 use dwarpal::config::Home;
-use dwarpal::protection::idlescan::{self, Outcome, Progress};
+use dwarpal::protection::idlescan::{self, Outcome, Progress, Start};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const PRINT_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Subcommand)]
 pub enum IdleScanCmd {
@@ -14,7 +17,10 @@ pub enum IdleScanCmd {
         json: bool,
     },
     #[command(about = "Run or resume the full scan now in this window (pauses if a game starts)")]
-    RunNow,
+    RunNow {
+        #[arg(long, help = "Start again from the beginning instead of continuing a paused scan")]
+        fresh: bool,
+    },
     #[command(about = "Forget progress and history so the next full scan starts from the beginning")]
     Reset,
 }
@@ -43,14 +49,26 @@ fn status(home: &Home, json: bool) -> Result<i32> {
         None => println!("Last full scan: never"),
     }
     if let Some(p) = &s.progress {
-        println!("In progress since {}: {}", p.started, progress_line(p));
+        if s.paused {
+            println!("Paused at: {}", progress_line(p));
+            if let Some(why) = &s.paused_because {
+                println!("  reason: {why}");
+            }
+        } else {
+            println!("In progress since {}: {}", p.started, progress_line(p));
+        }
         if let Some(c) = &p.cursor {
             println!("  resumes after {}", c.display());
         }
     }
     match &s.next_due {
         Some(t) => println!("Next full scan: {t} or later, when the PC is idle"),
-        None => println!("Next full scan: the next time the PC is idle and plugged in"),
+        None if !s.enabled => println!("Next full scan: only when you start it"),
+        None => println!(
+            "{}: the next time the PC is idle{}",
+            if s.paused { "Continues by itself" } else { "Next full scan" },
+            if s.require_ac_power { " and plugged in" } else { "" }
+        ),
     }
     if s.running {
         println!("A full scan is running right now.");
@@ -60,12 +78,22 @@ fn status(home: &Home, json: bool) -> Result<i32> {
     Ok(EXIT_OK)
 }
 
-fn run_now(home: &Home) -> Result<i32> {
+fn run_now(home: &Home, fresh: bool) -> Result<i32> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let _ = ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst));
-    println!("Full scan of every fixed drive. Press Ctrl+C to pause; it resumes where it stopped.");
-    let out = idlescan::run_now(home, &stop, &mut |p| println!("  {}", progress_line(p)))?;
+    println!(
+        "Full scan of every fixed drive{}. Press Ctrl+C to pause; it resumes where it stopped.",
+        if fresh { ", from the beginning" } else { "" }
+    );
+    let start = if fresh { Start::Fresh } else { Start::Continue };
+    let mut printed: Option<Instant> = None;
+    let out = idlescan::run_now(home, start, &stop, &mut |p| {
+        if printed.is_none_or(|t| t.elapsed() >= PRINT_EVERY) {
+            printed = Some(Instant::now());
+            println!("  {}", progress_line(p));
+        }
+    })?;
     match out {
         Outcome::Finished { files, threats } => {
             println!("Full scan finished: {files} files, {threats} threats.");
@@ -81,7 +109,7 @@ fn run_now(home: &Home) -> Result<i32> {
 pub fn run(home: &Home, cmd: IdleScanCmd) -> Result<i32> {
     match cmd {
         IdleScanCmd::Status { json } => status(home, json),
-        IdleScanCmd::RunNow => run_now(home),
+        IdleScanCmd::RunNow { fresh } => run_now(home, fresh),
         IdleScanCmd::Reset => {
             let existed = idlescan::reset(home)?;
             println!(

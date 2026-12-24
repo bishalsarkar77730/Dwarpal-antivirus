@@ -1,3 +1,4 @@
+use super::decoded::DecodedRules;
 use anyhow::Result;
 use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use std::collections::HashSet;
@@ -23,6 +24,8 @@ impl fmt::Display for Hit {
 #[derive(Debug, Clone, Copy)]
 enum Scope {
     Any,
+    Source,
+    Layout,
     Code,
     File(&'static str),
     Ext(&'static str),
@@ -30,6 +33,13 @@ enum Scope {
 
 const NOT_CODE_SUFFIXES: &[&str] =
     &[".d.ts", ".d.mts", ".d.cts", ".md", ".markdown", ".mdx", ".txt", ".rst", ".map", ".adoc"];
+
+const MARKUP_EXT: &[&str] = &["html", "htm"];
+const COMPILED_EXT: &[&str] = &["java", "kt", "scala", "sc", "cs", "csx", "vb", "fs", "fsx", "dart"];
+
+fn has_ext(lower_name: &str, list: &[&str]) -> bool {
+    lower_name.rsplit_once('.').is_some_and(|(_, ext)| list.contains(&ext))
+}
 
 fn is_code_file(lower_name: &str) -> bool {
     lower_name != "package.json" && !NOT_CODE_SUFFIXES.iter().any(|s| lower_name.ends_with(s))
@@ -39,7 +49,9 @@ impl Scope {
     fn applies(self, lower_name: &str) -> bool {
         match self {
             Scope::Any => true,
-            Scope::Code => is_code_file(lower_name),
+            Scope::Source => !has_ext(lower_name, MARKUP_EXT),
+            Scope::Layout => !has_ext(lower_name, MARKUP_EXT) && !has_ext(lower_name, COMPILED_EXT),
+            Scope::Code => is_code_file(lower_name) && !has_ext(lower_name, MARKUP_EXT),
             Scope::File(n) => lower_name == n,
             Scope::Ext(e) => lower_name.rsplit_once('.').is_some_and(|(_, x)| x == e),
         }
@@ -65,7 +77,7 @@ static RULES: &[Rule] = &[
     rule(r"eval\s*\(\s*String\.fromCharCode\s*\(", 45, "eval() of a character-code string", Scope::Any),
     rule(r"\bvar\s+_0x[0-9a-f]{4,}\s*=\s*\[", 25, "javascript-obfuscator output", Scope::Any),
     rule(r"(\\x[0-9a-fA-F]{2}){60,}", 25, "long hex-escaped payload", Scope::Any),
-    rule(r"[A-Za-z0-9+/]{400,}={0,2}", 15, "large embedded base64 blob", Scope::Any),
+    rule(r"[A-Za-z0-9+/]{400,}={0,2}", 15, "large embedded base64 blob", Scope::Layout),
     rule(
         r"while\s*\(\s*!!\s*\[\s*\]\s*\)\s*\{\s*try\s*\{",
         35,
@@ -78,7 +90,7 @@ static RULES: &[Rule] = &[
         "rotates an obfuscated string table",
         Scope::Any,
     ),
-    rule(r"(?m)[;)}\]][ \t]{60,}[^\s/#*]", 45, "code hidden off-screen after a long run of spaces", Scope::Any),
+    rule(r"(?m)[;)}\]][ \t]{60,}[^\s/#*]", 45, "code hidden off-screen after a long run of spaces", Scope::Layout),
     rule(
         r#"\.?\[?\s*['"]?match['"]?\s*\]?\s*\(\s*/\.\{1,2\}/g\s*\)"#,
         20,
@@ -89,49 +101,54 @@ static RULES: &[Rule] = &[
         r"exec\s*\(\s*(base64\.b64decode|zlib\.decompress|codecs\.decode|bytes\.fromhex|marshal\.loads)",
         50,
         "exec() of decoded data (Python)",
-        Scope::Any,
+        Scope::Source,
     ),
     rule(
         r"exec\s*\([^\n]{0,80}(urlopen|requests\.get|urllib)",
         50,
         "exec() of code fetched from the network",
-        Scope::Any,
+        Scope::Source,
     ),
-    rule(r#"__import__\(\s*['"]base64['"]\s*\)"#, 20, "hidden base64 import", Scope::Any),
-    rule(r"(?i)\b(curl|wget)\s[^\n|]{0,200}\|\s*(sudo\s+)?(ba|z)?sh\b", 45, "download piped into a shell", Scope::Any),
+    rule(r#"__import__\(\s*['"]base64['"]\s*\)"#, 20, "hidden base64 import", Scope::Source),
+    rule(
+        r"(?i)\b(curl|wget)\s[^\n|]{0,200}\|\s*(sudo\s+)?(ba|z)?sh\b",
+        45,
+        "download piped into a shell",
+        Scope::Source,
+    ),
     rule(
         r"(?i)\b(iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring)[^\n|]{0,200}\|\s*(iex|invoke-expression)\b",
         50,
         "download piped into Invoke-Expression",
-        Scope::Any,
+        Scope::Source,
     ),
     rule(
         r"(?i)powershell[^\n]{0,60}\s-(e|ec|en|enc|encodedcommand)\s+[A-Za-z0-9+/=]{40,}",
         45,
         "PowerShell encoded command",
-        Scope::Any,
+        Scope::Source,
     ),
     rule(
         r#"(?i)\b(exec|execSync|spawn|spawnSync|system|popen|check_output|Command::new)\s*\(\s*\[?\s*['"`](curl|wget|powershell|pwsh|bash|sh|cmd|certutil|bitsadmin|mshta)\b"#,
         30,
         "spawns a downloader or shell",
-        Scope::Any,
+        Scope::Source,
     ),
-    rule(r"(?i)certutil[^\n]{0,40}-urlcach[e]", 40, "certutil download (living-off-the-land)", Scope::Any),
-    rule(r"(/dev/tcp/\d|\bnc(at)?\s+(-\w+\s+)*-e\s|\bbash\s+-i\s+>&)", 50, "reverse shell", Scope::Any),
+    rule(r"(?i)certutil[^\n]{0,40}-urlcach[e]", 40, "certutil download (living-off-the-land)", Scope::Source),
+    rule(r"(/dev/tcp/\d|\bnc(at)?\s+(-\w+\s+)*-e\s|\bbash\s+-i\s+>&)", 50, "reverse shell", Scope::Source),
     rule(
         r"(?i)New-Object\s+System\.Net\.Sockets\.TCPClient",
         35,
         "raw TCP client (PowerShell reverse shell)",
-        Scope::Any,
+        Scope::Source,
     ),
-    rule(r"(?i)discord(app)?\.com/api/webhooks/", 45, "sends data to a Discord webhook", Scope::Any),
-    rule(r"(?i)api\.telegram\.org/bot", 35, "sends data to a Telegram bot", Scope::Any),
+    rule(r"(?i)discord(app)?\.com/api/webhooks/", 45, "sends data to a Discord webhook", Scope::Source),
+    rule(r"(?i)api\.telegram\.org/bot", 35, "sends data to a Telegram bot", Scope::Source),
     rule(
         r"(?i)\b(webhook\.site|pipedream\.net|requestbin\.(com|net)|[a-z0-9-]+\.ngrok(-free)?\.(io|app)|interact\.sh|burpcollaborator\.net|oast\.(fun|pro|live|site|me|online))\b",
         35,
         "contacts a known data-capture endpoint",
-        Scope::Any,
+        Scope::Source,
     ),
     rule(r"JSON\.stringify\(\s*process\.env\s*\)", 35, "serialises every environment variable", Scope::Any),
     rule(
@@ -144,9 +161,9 @@ static RULES: &[Rule] = &[
         r"(?i)(Local Storage[/\\]+leveldb|\bLogin Data\b|wallet\.dat|nkbihfbeogaeaoehlefnkodbefgpgk[n]n|Exodus[/\\]+exodus\.wallet)",
         40,
         "targets browser or crypto-wallet data",
-        Scope::Any,
+        Scope::Source,
     ),
-    rule(r"(?i)(stratum\+tcp://|\bxmrig\b|coin[h]ive)", 45, "cryptocurrency miner", Scope::Any),
+    rule(r"(?i)(stratum\+tcp://|\bxmrig\b|coin[h]ive)", 45, "cryptocurrency miner", Scope::Source),
     rule(
         r"(TcpStream::connect|reqwest::|ureq::|curl::easy|std::net::)",
         30,
@@ -204,7 +221,9 @@ const INSTALL_DANGER: &str = r"(?i)(curl|wget|invoke-webrequest|\biwr\s|powershe
 
 const CODE_EXT: &[&str] = &[
     "js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts", "py", "pyw", "pth", "rs", "sh", "bash", "zsh", "ps1", "psm1",
-    "bat", "cmd", "vbs", "vbe", "wsf", "hta", "rb", "php", "pl", "lua", "go",
+    "bat", "cmd", "vbs", "vbe", "wsf", "hta", "rb", "php", "pl", "lua", "go", "rake", "gemspec", "ru", "phtml", "php5",
+    "php7", "java", "kt", "kts", "groovy", "gradle", "scala", "sc", "cs", "csx", "vb", "fs", "fsx", "dart", "vue",
+    "svelte", "astro", "html", "htm", "ejs",
 ];
 
 pub fn is_code(file_name: &str) -> bool {
@@ -342,6 +361,7 @@ const HEX_PARSE: &str = r"parseInt\(\s*0x[0-9a-fA-F]+\s*\)";
 const HEX_NAMES: &str = r"\b_0x[0-9a-f]{4,}\b";
 const HEX_PARSE_LIMIT: usize = 25;
 const HEX_NAMES_LIMIT: usize = 40;
+const BLOCK_ALONE: u32 = 50;
 
 #[derive(Debug)]
 pub struct CodeRules {
@@ -351,6 +371,7 @@ pub struct CodeRules {
     hex_parse: Regex,
     hex_names: Regex,
     auto: AutoRules,
+    decoded: DecodedRules,
 }
 
 #[derive(Debug)]
@@ -725,6 +746,7 @@ impl CodeRules {
             hex_parse: pattern(HEX_PARSE)?,
             hex_names: pattern(HEX_NAMES)?,
             auto: AutoRules::new()?,
+            decoded: DecodedRules::new()?,
         })
     }
 
@@ -782,6 +804,13 @@ impl CodeRules {
             hits.extend(self.package_scripts(data));
         }
         self.structure(data, &mut hits);
+        if is_code_file(&lower) {
+            for hit in self.decoded.analyze(&lower, data) {
+                if !hits.iter().any(|h| h.score >= BLOCK_ALONE && h.line == hit.line) {
+                    hits.push(hit);
+                }
+            }
+        }
         hits
     }
 
@@ -832,7 +861,7 @@ impl CodeRules {
     }
 }
 
-fn line_of(data: &[u8], offset: usize) -> usize {
+pub(super) fn line_of(data: &[u8], offset: usize) -> usize {
     data[..offset].iter().filter(|&&b| b == b'\n').count() + 1
 }
 

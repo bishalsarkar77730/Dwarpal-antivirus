@@ -28,7 +28,7 @@ impl fmt::Display for Blocker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Blocker::UserActive(Some(_)) => write!(f, "the PC is in use"),
-            Blocker::UserActive(None) => write!(f, "waiting for the tray app to report idle time"),
+            Blocker::UserActive(None) => write!(f, "the Dwarpal tray icon is closed"),
             Blocker::OnBattery => write!(f, "running on battery"),
             Blocker::PowerUnknown => write!(f, "power state unknown"),
             Blocker::Gaming => write!(f, "a game is running"),

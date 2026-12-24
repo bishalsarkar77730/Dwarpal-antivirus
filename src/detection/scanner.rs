@@ -26,7 +26,9 @@ pub enum Verdict {
 }
 
 pub const LISTED_SCORE: u32 = 25;
+pub const DOUBTFUL_SCORE: u32 = 35;
 const LISTED: &str = "Listed by ";
+const DOUBTFUL: &str = "Looks a bit like ";
 const MIN_LISTED_BYTES: u64 = 256;
 
 impl Verdict {
@@ -43,13 +45,25 @@ impl Verdict {
         }
     }
 
+    fn with_hint(self, threat: &str) -> Self {
+        let hint = format!("{DOUBTFUL}{threat} (+{DOUBTFUL_SCORE})");
+        match self {
+            Self::Clean => Self::Suspicious { score: DOUBTFUL_SCORE, reasons: vec![hint] },
+            Self::Suspicious { score, mut reasons } => {
+                reasons.push(hint);
+                Self::Suspicious { score: score + DOUBTFUL_SCORE, reasons }
+            }
+            known => known,
+        }
+    }
+
     fn only(&self, prefixes: &[&str]) -> bool {
         let from = |r: &String| prefixes.iter().any(|p| r.starts_with(p));
         matches!(self, Self::Suspicious { reasons, .. } if !reasons.is_empty() && reasons.iter().all(from))
     }
 
     pub fn file_check_only(&self) -> bool {
-        self.only(&[app::PREFIX, office::PREFIX])
+        self.only(&[app::PREFIX, office::PREFIX, DOUBTFUL])
     }
 
     pub fn app_only(&self) -> bool {
@@ -93,6 +107,9 @@ const EXECUTABLE_EXT: &[&str] =
 const DOCUMENT_EXT: &[&str] = &[
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "jpg", "jpeg", "png", "gif", "mp3", "mp4", "zip", "rar",
 ];
+
+const BUILD_OUTPUT: &[(&[u8], &[&str])] =
+    &[(b"rust\0\0\0", &["rmeta"]), (b"!<arch>\n", &["rlib", "lib", "a"]), (b"Microsoft C/C++ MSF 7.00\r\n", &["pdb"])];
 
 impl Scanner {
     pub fn new(home: &Home, cfg: &Config) -> Result<Self> {
@@ -269,8 +286,13 @@ impl Scanner {
             Check::Skipped => self.content.scan(path, &sha, data),
             done => done.clone(),
         };
+        let mut hint = None;
         let mut unchecked = match check {
             Check::Found(threat) => return Checked::full(Verdict::Malicious { threat }),
+            Check::Doubtful(threat) => {
+                hint = Some(threat);
+                None
+            }
             Check::Incomplete(why) => {
                 if *earlier == Check::Skipped {
                     self.content.report(&path.display().to_string(), &why);
@@ -280,12 +302,14 @@ impl Scanner {
             Check::Skipped | Check::Clear => None,
         };
         let extra = if whole { self.file_checks(path, data, &sha, &mut unchecked) } else { (0, vec![]) };
-        Checked { verdict: self.without_rules(path, data, &sha, extra), unchecked }
+        let verdict = self.without_rules(path, data, &sha, extra);
+        Checked { verdict: hint.map_or(verdict.clone(), |threat| verdict.with_hint(&threat)), unchecked }
     }
 
     fn without_rules(&self, path: &Path, data: &[u8], sha: &str, extra: Extra) -> Verdict {
         let (mut score, mut reasons) = extra;
-        for (name, s) in self.db.heuristic_hits(data) {
+        let hits = if is_build_output(path, data) { vec![] } else { self.db.heuristic_hits(data) };
+        for (name, s) in hits {
             score += s;
             reasons.push(format!("{name} (+{s})"));
         }
@@ -315,6 +339,11 @@ impl Scanner {
     }
 }
 
+fn is_build_output(path: &Path, data: &[u8]) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    BUILD_OUTPUT.iter().any(|(magic, exts)| exts.contains(&ext.as_str()) && data.starts_with(magic))
+}
+
 fn is_app(path: &Path) -> bool {
     path.file_name().is_some_and(|n| apk::EXTENSIONS.contains(&extension(&n.to_string_lossy()).as_str()))
 }
@@ -332,4 +361,65 @@ fn double_extension(path: &Path) -> Option<String> {
     let (prev, last) = (parts[parts.len() - 2], parts[parts.len() - 1]);
     (EXECUTABLE_EXT.contains(&last) && DOCUMENT_EXT.contains(&prev))
         .then(|| format!("Deceptive double extension .{prev}.{last} (+35)"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detection::feeds::{DbManifest, FileRecord, RULES_FILE};
+
+    const WEAK: &str = r#"rule Weak { meta: score = 65 strings: $a = "MARK-WEAK" condition: $a }"#;
+
+    fn scanner(rules: &str) -> (tempfile::TempDir, Scanner) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("home"))).unwrap();
+        let mut cfg = home.load_config().unwrap();
+        cfg.detection.sandbox = false;
+        let db = feeds::db_dir(&home, &cfg.detection);
+        fs::create_dir_all(&db).unwrap();
+        fs::write(db.join(RULES_FILE), rules).unwrap();
+        let record = FileRecord { sha256: sha256_bytes(rules.as_bytes()), size: rules.len() as u64 };
+        let files = [(RULES_FILE.to_string(), record)].into();
+        DbManifest { version: 1, files, ..DbManifest::default() }.save(&home).unwrap();
+        let scanner = Scanner::new(&home, &cfg).unwrap();
+        (dir, scanner)
+    }
+
+    fn injection() -> Vec<u8> {
+        let file = SignatureFile::builtin();
+        let wanted = file.heuristics.iter().filter(|h| h.name.starts_with("Inject.") || h.name == "Persist.RunKey");
+        wanted.flat_map(|h| hex::decode(&h.hex).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_weak_rule_warns_and_is_never_called_malicious() {
+        let (_dir, s) = scanner(WEAK);
+        let v = s.scan_bytes(Path::new("install.bat"), b"MARK-WEAK");
+        assert!(v.file_check_only(), "{v:?}");
+        assert!(matches!(&v, Verdict::Suspicious { score: DOUBTFUL_SCORE, .. }), "{v:?}");
+        let both = [b"MARK-WEAK".as_slice(), &injection()].concat();
+        let v = s.scan_bytes(Path::new("a.exe"), &both);
+        assert!(!v.file_check_only());
+        assert!(matches!(&v, Verdict::Suspicious { score, reasons } if *score == 95 && reasons.len() == 5), "{v:?}");
+        assert!(matches!(s.scan_bytes(Path::new("a.exe"), b"plain"), Verdict::Clean));
+    }
+
+    #[test]
+    fn libraries_made_by_a_build_are_not_suspicious() {
+        let (_dir, s) = scanner(WEAK);
+        let words = injection();
+        for (name, magic) in [
+            ("libwindows-1.rmeta", b"rust\0\0\0\x0b".as_slice()),
+            ("kernel32.lib", b"!<arch>\n"),
+            ("libx.rlib", b"!<arch>\n"),
+            ("app.pdb", b"Microsoft C/C++ MSF 7.00\r\n"),
+        ] {
+            let data = [magic, &words].concat();
+            assert!(matches!(s.scan_bytes(Path::new(name), &data), Verdict::Clean), "{name}");
+            for other in ["run.bat", "tool.exe", "noext"] {
+                assert!(matches!(s.scan_bytes(Path::new(other), &data), Verdict::Suspicious { .. }), "{other}");
+            }
+            assert!(matches!(s.scan_bytes(Path::new(name), &words), Verdict::Suspicious { .. }), "{name}");
+        }
+    }
 }

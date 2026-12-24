@@ -18,7 +18,7 @@ There is no Dwarpal server. Releases live on GitHub Releases, and the app finds 
 
 Three rules follow from this:
 
-- **Every release needs three assets**: `DwarpalSetup-<version>.exe`, `DwarpalSetup-<version>.exe.sig` and `SHA256SUMS.txt`, with exactly those names. The version in the file name must match the tag (tag `v0.6.1` needs `DwarpalSetup-0.6.1.exe`).
+- **Every release needs three assets**: `DwarpalSetup-<version>.exe`, `DwarpalSetup-<version>.exe.sig` and `SHA256SUMS.txt`, with exactly those names. The version in the file name must match the tag (tag `v0.6.2` needs `DwarpalSetup-0.6.2.exe`).
 - **Never lose the update key.** Installed copies accept only updates signed with it. See the next section.
 - **Keep the same certificate subject.** Once you ship a signed build, every later build must be signed by a certificate with the same subject (the full "CN=..., O=..., L=..., C=..." line). Renewals from the same CA for the same organisation normally keep it. If it ever changes, existing users can't auto-update and must download the new installer by hand, so say so in the release notes.
 
@@ -172,15 +172,15 @@ The cheapest route where it is available (the Basic tier is around USD 10 a mont
 5. Check the result on the build PC:
 
    ```powershell
-   Get-AuthenticodeSignature .\dist\DwarpalSetup-0.6.1.exe | Format-List Status, SignerCertificate
+   Get-AuthenticodeSignature .\dist\DwarpalSetup-0.6.2.exe | Format-List Status, SignerCertificate
    Get-Content .\dist\SHA256SUMS.txt
-   cargo run --release -p dwarpal-updatesign -- verify .\dist\DwarpalSetup-0.6.1.exe
+   cargo run --release -p dwarpal-updatesign -- verify .\dist\DwarpalSetup-0.6.2.exe
    ```
 
    You can also build without the USB drive and sign later, for example on another PC. Leave `DWARPAL_UPDATE_KEY` unset, then run this on the finished installer:
 
    ```powershell
-   cargo run --release -p dwarpal-updatesign -- sign .\dist\DwarpalSetup-0.6.1.exe --key E:\dwarpal-update.key
+   cargo run --release -p dwarpal-updatesign -- sign .\dist\DwarpalSetup-0.6.2.exe --key E:\dwarpal-update.key
    ```
 
    Sign after everything else. Any later change to the installer, including code signing, makes the `.sig` wrong.
@@ -192,14 +192,14 @@ The cheapest route where it is available (the Basic tier is around USD 10 a mont
 With the GitHub CLI:
 
 ```powershell
-git tag v0.6.1
-git push origin v0.6.1
-gh release create v0.6.1 dist\DwarpalSetup-0.6.1.exe dist\DwarpalSetup-0.6.1.exe.sig dist\SHA256SUMS.txt --title "Dwarpal 0.6.1" --notes-file notes.md
+git tag v0.6.2
+git push origin v0.6.2
+gh release create v0.6.2 dist\DwarpalSetup-0.6.2.exe dist\DwarpalSetup-0.6.2.exe.sig dist\SHA256SUMS.txt --title "Dwarpal 0.6.2" --notes-file notes.md
 ```
 
 Or on github.com: **Releases > Draft a new release**, choose the tag, upload all three files, and press **Publish release**.
 
-If you forgot the `.sig`, add it with `gh release upload v0.6.1 dist\DwarpalSetup-0.6.1.exe.sig`. Until it is there, installed copies refuse the update.
+If you forgot the `.sig`, add it with `gh release upload v0.6.2 dist\DwarpalSetup-0.6.2.exe.sig`. Until it is there, installed copies refuse the update.
 
 The installers that GitHub Actions builds for a tag are **not** signed with the update key, because the key must never be on GitHub. Don't publish those; publish the ones you built and signed on your own PC.
 

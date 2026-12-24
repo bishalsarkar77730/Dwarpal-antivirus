@@ -192,6 +192,8 @@ p { margin: 0; }
 .item.multi .body > * { white-space: normal; overflow-wrap: anywhere; }
 .item.multi .actions { flex: none; justify-content: flex-end; }
 .item .body .line { margin-top: 4px; }
+.item.full-scan .sub { white-space: normal; }
+.item.full-scan > .actions { flex-wrap: nowrap; }
 .item.alert { cursor: pointer; }
 .item.alert:hover { background: var(--glass); }
 .item.alert .full { display: none; margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink-2); font-size: 12px; line-height: 18px; user-select: text; cursor: text; }
@@ -412,6 +414,7 @@ html.maximized .grips { display: none; }
   .item.multi .actions { width: 100%; justify-content: flex-start; padding-left: 46px; }
   .item.wrap { flex-wrap: wrap; }
   .item.wrap .body { flex: 1 1 160px; }
+  .item.full-scan > .actions { width: 100%; padding-left: 46px; }
   .bar h1 { font-size: 24px; }
   .setting { flex-wrap: wrap; }
   .setting .body { flex: 1 1 200px; }

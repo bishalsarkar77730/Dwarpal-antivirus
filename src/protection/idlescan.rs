@@ -28,9 +28,13 @@ pub const IDLE_HEARTBEAT_MAX_AGE: Duration = Duration::from_secs(60);
 pub const IDLE_HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
 const STATE_FILE: &str = "idle-scan.json";
 const LOCK_FILE: &str = "idle-scan.lock";
+const WAIT_FILE: &str = "idle-scan-wait.json";
+const STOPPED_BY_USER: &str = "stopped by you";
+const TAKEN_OVER: &str = "another full scan is running";
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 const GATE_EVERY: Duration = Duration::from_secs(3);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
+const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 const LOCK_STALE: Duration = Duration::from_secs(300);
 const MAX_SUSPICIOUS_ALERTS: u64 = 25;
 const MEDIA_EXT: &[&str] = &[
@@ -116,6 +120,12 @@ pub struct Progress {
     pub pauses: u32,
 }
 
+impl Progress {
+    fn start(roots: Vec<PathBuf>) -> Self {
+        Progress { started: crate::util::now(), started_unix: unix_of(SystemTime::now()), roots, ..Progress::default() }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScanState {
@@ -125,7 +135,7 @@ pub struct ScanState {
     pub last_threats: u64,
     pub last_active_secs: u64,
     pub current: Option<Progress>,
-    pub waiting_for: Option<String>,
+    pub paused_because: Option<String>,
 }
 
 fn state_path(home: &Home) -> PathBuf {
@@ -140,6 +150,39 @@ fn save_state(home: &Home, state: &ScanState) {
     if let Err(e) = write_json_atomic(&state_path(home), state) {
         warn!("could not save full-scan progress: {e:#}");
     }
+}
+
+fn save_progress(home: &Home, state: &mut ScanState, progress: &Progress) {
+    state.current = Some(progress.clone());
+    save_state(home, state);
+}
+
+fn wait_path(home: &Home) -> PathBuf {
+    home.root.join(WAIT_FILE)
+}
+
+fn load_wait(home: &Home) -> Option<String> {
+    read_json::<Option<String>>(&wait_path(home)).ok().flatten()
+}
+
+fn record_wait(home: &Home, reason: Option<String>) {
+    if load_wait(home) == reason {
+        return;
+    }
+    if let Err(e) = write_json_atomic(&wait_path(home), &reason) {
+        debug!("could not save what the full scan waits for: {e:#}");
+    }
+}
+
+fn waiting_text(
+    cfg: &IdleScanConfig,
+    state: &ScanState,
+    running: bool,
+    now: u64,
+    wait: Option<String>,
+) -> Option<String> {
+    let relevant = cfg.enabled && !running && state.current.is_none() && is_due(cfg, state, now);
+    wait.filter(|_| relevant)
 }
 
 pub fn is_due(cfg: &IdleScanConfig, state: &ScanState, now_unix: u64) -> bool {
@@ -183,8 +226,12 @@ impl Lock {
         None
     }
 
-    fn touch(&self) {
+    fn renew(&self) -> bool {
+        if fs::read_to_string(&self.path).is_ok_and(|p| !p.trim().is_empty() && p.trim() != self.pid) {
+            return false;
+        }
         let _ = crate::util::write_atomic(&self.path, self.pid.as_bytes());
+        true
     }
 }
 
@@ -209,6 +256,23 @@ fn lock_stale(path: &Path) -> bool {
 pub fn scan_running(home: &Home) -> bool {
     let path = home.root.join(LOCK_FILE);
     path.exists() && !lock_stale(&path)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlreadyRunning;
+
+impl std::fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a full scan is already running")
+    }
+}
+
+impl std::error::Error for AlreadyRunning {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    Continue,
+    Fresh,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,48 +427,44 @@ impl<'a> Run<'a> {
     }
 }
 
-pub fn execute(
-    home: &Home,
-    cfg: &Config,
-    state: &mut ScanState,
-    gate: &mut dyn FnMut() -> Option<String>,
-    on_progress: &mut dyn FnMut(&Progress),
-) -> Result<Outcome> {
-    execute_inner(home, cfg, state, gate, on_progress, GATE_EVERY)
+fn claim(home: &Home, start: Start) -> Result<(Lock, ScanState)> {
+    let Some(lock) = Lock::acquire(home) else { return Err(AlreadyRunning.into()) };
+    let mut state = load_state(home);
+    if start == Start::Fresh {
+        state.current = None;
+    }
+    Ok((lock, state))
 }
 
-fn execute_inner(
+fn execute(
     home: &Home,
     cfg: &Config,
-    state: &mut ScanState,
+    (lock, mut state): (Lock, ScanState),
+    drives: Vec<PathBuf>,
     gate: &mut dyn FnMut() -> Option<String>,
     on_progress: &mut dyn FnMut(&Progress),
     gate_every: Duration,
 ) -> Result<Outcome> {
     let run = Run::new(home, cfg)?;
-    let lock = Lock::acquire(home);
-    if lock.is_none() {
-        bail!("a full scan is already running");
-    }
-    let mut progress = state.current.take().unwrap_or_else(|| Progress {
-        started: crate::util::now(),
-        started_unix: unix_of(SystemTime::now()),
-        roots: sys::fixed_drives(),
-        ..Progress::default()
-    });
+    let mut progress = state.current.take().unwrap_or_else(|| Progress::start(drives.clone()));
     if progress.roots.is_empty() {
-        progress.roots = sys::fixed_drives();
+        progress.roots = drives;
     }
     info!(
         "full scan {} at {}",
         if progress.files == 0 { "starting" } else { "resuming" },
         progress.cursor.as_deref().map(|c| c.display().to_string()).unwrap_or_else(|| "the beginning".into())
     );
+    state.paused_because = None;
+    save_progress(home, &mut state, &progress);
+    on_progress(&progress);
     let mut throttle = Throttle::new(cfg.idle_scan.max_mb_per_sec);
     let mut last_gate = Instant::now();
     let mut last_save = Instant::now();
+    let mut last_progress = Instant::now();
     let mut active_since = Instant::now();
     let mut paused: Option<String> = None;
+    let mut taken_over = false;
 
     while progress.root_index < progress.roots.len() {
         let root = progress.roots[progress.root_index].clone();
@@ -420,6 +480,20 @@ fn execute_inner(
                         paused = Some(reason);
                         return ControlFlow::Break(());
                     }
+                }
+                if last_progress.elapsed() >= PROGRESS_EVERY {
+                    last_progress = Instant::now();
+                    on_progress(&progress);
+                }
+                if last_save.elapsed() >= SAVE_EVERY {
+                    last_save = Instant::now();
+                    if !lock.renew() {
+                        taken_over = true;
+                        return ControlFlow::Break(());
+                    }
+                    progress.active_secs += active_since.elapsed().as_secs();
+                    active_since = Instant::now();
+                    save_progress(home, &mut state, &progress);
                 }
                 let path = entry.path();
                 progress.cursor = Some(path.to_path_buf());
@@ -444,18 +518,6 @@ fn execute_inner(
                 progress.files += 1;
                 progress.bytes += meta.len();
                 throttle.after(meta.len());
-                if last_save.elapsed() >= SAVE_EVERY {
-                    last_save = Instant::now();
-                    progress.active_secs += active_since.elapsed().as_secs();
-                    active_since = Instant::now();
-                    state.current = Some(progress.clone());
-                    save_state(home, state);
-                    state.current = None;
-                    if let Some(l) = &lock {
-                        l.touch();
-                    }
-                    on_progress(&progress);
-                }
                 ControlFlow::Continue(())
             },
         );
@@ -467,24 +529,26 @@ fn execute_inner(
     }
     progress.active_secs += active_since.elapsed().as_secs();
 
+    if taken_over || !lock.renew() {
+        warn!("full scan stopped: {TAKEN_OVER}");
+        return Ok(Outcome::Paused(TAKEN_OVER.to_string()));
+    }
     if let Some(reason) = paused {
         info!("full scan paused: {reason} ({} files so far)", progress.files);
         progress.pauses += 1;
-        state.current = Some(progress);
-        state.waiting_for = Some(reason.clone());
-        save_state(home, state);
+        state.paused_because = Some(reason.clone());
+        save_progress(home, &mut state, &progress);
         return Ok(Outcome::Paused(reason));
     }
 
     let (files, threats) = (progress.files, progress.threats);
     state.current = None;
-    state.waiting_for = None;
     state.last_finished = Some(crate::util::now());
     state.last_finished_unix = unix_of(SystemTime::now());
     state.last_files = files;
     state.last_threats = threats;
     state.last_active_secs = progress.active_secs;
-    save_state(home, state);
+    save_state(home, &state);
     info!("full scan finished: {files} files, {threats} threats");
     alerts::record_kind(
         home,
@@ -505,13 +569,6 @@ fn execute_inner(
     Ok(Outcome::Finished { files, threats })
 }
 
-fn record_wait(home: &Home, state: &mut ScanState, reason: Option<String>) {
-    if state.waiting_for != reason {
-        state.waiting_for = reason;
-        save_state(home, state);
-    }
-}
-
 pub fn guard(home: Home) {
     let mut probe: Option<Probe> = None;
     loop {
@@ -520,23 +577,26 @@ pub fn guard(home: Home) {
         }
         thread::sleep(CHECK_EVERY);
         let Ok(cfg) = home.load_config() else { continue };
-        if !cfg.idle_scan.enabled {
+        let due = |state: &ScanState| is_due(&cfg.idle_scan, state, unix_of(SystemTime::now()));
+        if !cfg.idle_scan.enabled || !due(&load_state(&home)) {
             probe = None;
+            record_wait(&home, None);
             continue;
         }
-        let mut state = load_state(&home);
-        if !is_due(&cfg.idle_scan, &state, unix_of(SystemTime::now())) {
-            probe = None;
+        if scan_running(&home) {
+            record_wait(&home, None);
             continue;
         }
         let p = probe.get_or_insert_with(|| Probe::new(&home, &cfg.performance));
         let inputs = p.inputs();
         if let Err(b) = decide(&cfg.idle_scan, &inputs, false) {
             debug!("full scan waiting: {b}");
-            record_wait(&home, &mut state, Some(b.to_string()));
+            record_wait(&home, Some(b.to_string()));
             continue;
         }
-        if scan_running(&home) {
+        record_wait(&home, None);
+        let Ok(claimed) = claim(&home, Start::Continue) else { continue };
+        if !due(&claimed.1) {
             continue;
         }
         sys::background_thread(true);
@@ -548,42 +608,37 @@ pub fn guard(home: Home) {
             }
             decide(&idle_cfg, &p.inputs(), false).err().map(|b| b.to_string())
         };
-        match execute(&home, &cfg, &mut state, &mut gate, &mut |_| {}) {
-            Ok(Outcome::Finished { .. }) | Ok(Outcome::Paused(_)) => {}
-            Err(e) => warn!("full scan could not run: {e:#}"),
+        if let Err(e) = execute(&home, &cfg, claimed, sys::fixed_drives(), &mut gate, &mut |_| {}, GATE_EVERY) {
+            warn!("full scan could not run: {e:#}");
         }
         sys::background_thread(false);
     }
 }
 
-pub fn run_now(home: &Home, stop: &AtomicBool, on_progress: &mut dyn FnMut(&Progress)) -> Result<Outcome> {
+pub fn run_now(
+    home: &Home,
+    start: Start,
+    stop: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<Outcome> {
     let cfg = home.load_config()?;
-    let mut state = load_state(home);
-    if state.current.is_none() {
-        state.current = Some(Progress {
-            started: crate::util::now(),
-            started_unix: unix_of(SystemTime::now()),
-            roots: sys::fixed_drives(),
-            ..Progress::default()
-        });
-    }
+    let claimed = claim(home, start)?;
     let mut probe = Probe::new(home, &cfg.performance);
     let mut gate = || {
         if stop.load(Ordering::SeqCst) {
-            return Some("stopped by you".to_string());
+            return Some(STOPPED_BY_USER.to_string());
         }
         probe.gaming().then(|| Blocker::Gaming.to_string())
     };
     sys::background_thread(true);
-    let out = execute(home, &cfg, &mut state, &mut gate, on_progress);
+    let out = execute(home, &cfg, claimed, sys::fixed_drives(), &mut gate, on_progress, GATE_EVERY);
     sys::background_thread(false);
     out
 }
 
 pub fn reset(home: &Home) -> Result<bool> {
-    if scan_running(home) {
-        bail!("a full scan is running right now; stop it first");
-    }
+    let Some(_lock) = Lock::acquire(home) else { bail!("a full scan is running right now; stop it first") };
+    let _ = fs::remove_file(wait_path(home));
     let path = state_path(home);
     let existed = path.exists();
     if existed {
@@ -595,7 +650,10 @@ pub fn reset(home: &Home) -> Result<bool> {
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
     pub enabled: bool,
+    pub require_ac_power: bool,
     pub running: bool,
+    pub paused: bool,
+    pub paused_because: Option<String>,
     pub last_finished: Option<String>,
     pub last_files: u64,
     pub last_threats: u64,
@@ -608,6 +666,9 @@ pub struct Status {
 pub fn status(home: &Home) -> Result<Status> {
     let cfg = home.load_config()?;
     let state = load_state(home);
+    let running = scan_running(home);
+    let waiting_for = waiting_text(&cfg.idle_scan, &state, running, unix_of(SystemTime::now()), load_wait(home));
+    let paused = !running && state.current.as_ref().is_some_and(|p| p.files > 0);
     let next_due = next_due_unix(&cfg.idle_scan, &state).map(|t| {
         chrono::DateTime::from_timestamp(t as i64, 0)
             .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
@@ -615,13 +676,16 @@ pub fn status(home: &Home) -> Result<Status> {
     });
     Ok(Status {
         enabled: cfg.idle_scan.enabled,
-        running: scan_running(home),
+        require_ac_power: cfg.idle_scan.require_ac_power,
+        running,
+        paused,
+        paused_because: state.paused_because.filter(|_| paused),
         last_finished: state.last_finished,
         last_files: state.last_files,
         last_threats: state.last_threats,
         progress: state.current,
         next_due,
-        waiting_for: state.waiting_for,
+        waiting_for,
         interval_days: cfg.idle_scan.interval_days,
     })
 }
@@ -683,7 +747,7 @@ mod tests {
     }
 
     fn sample(n: usize) -> String {
-        format!("{}-{}-{}-{} sample {n}", "DWARPAL", "SELFTEST", "MALWARE", "SIGNATURE")
+        format!("{} sample {n}", ["DWARPAL", "SELFTEST", "MALWARE", "SIGNATURE"].join("-"))
     }
 
     #[test]
@@ -701,10 +765,6 @@ mod tests {
         cfg.pup.check_after_full_scan = false;
         cfg.auto_quarantine = true;
 
-        let mut state = ScanState {
-            current: Some(Progress { roots: vec![tree.clone()], ..Progress::default() }),
-            ..ScanState::default()
-        };
         let mut seen = Vec::new();
         let mut paused_runs = 0;
         loop {
@@ -713,7 +773,8 @@ mod tests {
                 n += 1;
                 (n > 3).then(|| "user came back".to_string())
             };
-            match execute_inner(&home, &cfg, &mut state, &mut gate, &mut |_| {}, Duration::ZERO).unwrap() {
+            let claimed = claim(&home, Start::Continue).unwrap();
+            match execute(&home, &cfg, claimed, vec![tree.clone()], &mut gate, &mut |_| {}, Duration::ZERO).unwrap() {
                 Outcome::Paused(r) => {
                     assert_eq!(r, "user came back");
                     paused_runs += 1;
@@ -751,5 +812,198 @@ mod tests {
         assert!(!scan_running(&home));
         fs::write(home.root.join(LOCK_FILE), "4294967").unwrap();
         assert!(Lock::acquire(&home).is_some(), "a lock left by a dead process is taken over");
+    }
+
+    fn quiet_config() -> Config {
+        let mut cfg = Config::default();
+        cfg.idle_scan.max_mb_per_sec = 0;
+        cfg.pup.check_after_full_scan = false;
+        cfg
+    }
+
+    fn clean_tree(dir: &Path, files: usize) -> PathBuf {
+        let tree = dir.join("tree");
+        fs::create_dir_all(&tree).unwrap();
+        for i in 0..files {
+            fs::write(tree.join(format!("{i}.txt")), format!("clean file {i}")).unwrap();
+        }
+        tree
+    }
+
+    fn scan(home: &Home, start: Start, drives: &[PathBuf], stop_after: usize) -> (Result<Outcome>, Vec<Progress>) {
+        let mut seen = Vec::new();
+        let mut entries = 0;
+        let mut gate = || {
+            entries += 1;
+            (entries > stop_after).then(|| STOPPED_BY_USER.to_string())
+        };
+        let out = claim(home, start).and_then(|claimed| {
+            execute(
+                home,
+                &quiet_config(),
+                claimed,
+                drives.to_vec(),
+                &mut gate,
+                &mut |p| seen.push(p.clone()),
+                Duration::ZERO,
+            )
+        });
+        (out, seen)
+    }
+
+    fn with_history() -> ScanState {
+        ScanState {
+            last_finished: Some("2026-12-01 10:00:00".into()),
+            last_finished_unix: 1_000_000,
+            last_files: 900,
+            last_threats: 2,
+            last_active_secs: 60,
+            ..ScanState::default()
+        }
+    }
+
+    #[test]
+    fn continue_picks_up_after_the_cursor() {
+        let (dir, home) = home();
+        let tree = clean_tree(dir.path(), 6);
+        let (out, _) = scan(&home, Start::Continue, std::slice::from_ref(&tree), 2);
+        assert_eq!(out.unwrap(), Outcome::Paused(STOPPED_BY_USER.into()));
+        let st = load_state(&home);
+        let p = st.current.unwrap();
+        assert_eq!((p.files, p.cursor), (2, Some(tree.join("1.txt"))));
+        assert_eq!(st.paused_because.as_deref(), Some(STOPPED_BY_USER));
+        let other = dir.path().join("elsewhere");
+        let (out, seen) = scan(&home, Start::Continue, &[other], usize::MAX);
+        assert_eq!(seen[0].files, 2);
+        assert_eq!(out.unwrap(), Outcome::Finished { files: 6, threats: 0 });
+    }
+
+    #[test]
+    fn fresh_start_drops_progress_and_keeps_history() {
+        let (dir, home) = home();
+        let tree = clean_tree(dir.path(), 6);
+        let old = Progress {
+            roots: vec![dir.path().join("old-a"), dir.path().join("old-b")],
+            root_index: 1,
+            cursor: Some(dir.path().join("old-b").join("x.txt")),
+            files: 45_849,
+            bytes: 7,
+            threats: 3,
+            pauses: 4,
+            ..Progress::default()
+        };
+        save_state(&home, &ScanState { current: Some(old), ..with_history() });
+        let (out, seen) = scan(&home, Start::Fresh, std::slice::from_ref(&tree), 1);
+        assert_eq!(out.unwrap(), Outcome::Paused(STOPPED_BY_USER.into()));
+        let first = &seen[0];
+        assert_eq!((first.files, first.bytes, first.threats, first.pauses, first.root_index), (0, 0, 0, 0, 0));
+        assert_eq!((first.cursor.clone(), first.roots.clone()), (None, vec![tree]));
+        let st = load_state(&home);
+        assert_eq!(st.current.unwrap().files, 1);
+        assert_eq!(st.last_finished.as_deref(), Some("2026-12-01 10:00:00"));
+        assert_eq!((st.last_finished_unix, st.last_files, st.last_threats), (1_000_000, 900, 2));
+    }
+
+    #[test]
+    fn a_running_scan_refuses_a_fresh_start_and_keeps_progress() {
+        let (dir, home) = home();
+        let tree = clean_tree(dir.path(), 3);
+        let old = Progress { roots: vec![tree.clone()], files: 45_849, ..Progress::default() };
+        save_state(&home, &ScanState { current: Some(old), ..with_history() });
+        let before = fs::read(state_path(&home)).unwrap();
+        let lock = Lock::acquire(&home).unwrap();
+        for start in [Start::Fresh, Start::Continue] {
+            let (out, seen) = scan(&home, start, std::slice::from_ref(&tree), usize::MAX);
+            assert!(out.unwrap_err().is::<AlreadyRunning>());
+            assert!(seen.is_empty());
+        }
+        let stop = AtomicBool::new(true);
+        home.save_config(&quiet_config()).unwrap();
+        assert!(run_now(&home, Start::Fresh, &stop, &mut |_| {}).unwrap_err().is::<AlreadyRunning>());
+        assert_eq!(fs::read(state_path(&home)).unwrap(), before);
+        drop(lock);
+        assert_eq!(load_state(&home).current.unwrap().files, 45_849);
+    }
+
+    #[test]
+    fn a_scan_that_lost_its_lock_leaves_the_new_progress_alone() {
+        let (dir, home) = home();
+        let tree = clean_tree(dir.path(), 4);
+        let claimed = claim(&home, Start::Continue).unwrap();
+        let newer = Progress { roots: vec![tree.clone()], files: 77, ..Progress::default() };
+        let mut entries = 0;
+        let mut gate = || {
+            entries += 1;
+            if entries == 2 {
+                fs::write(home.root.join(LOCK_FILE), "4").unwrap();
+                save_state(&home, &ScanState { current: Some(newer.clone()), ..ScanState::default() });
+            }
+            None
+        };
+        let out = execute(&home, &quiet_config(), claimed, vec![tree], &mut gate, &mut |_| {}, Duration::ZERO);
+        assert_eq!(out.unwrap(), Outcome::Paused(TAKEN_OVER.into()));
+        assert_eq!(load_state(&home).current.unwrap().files, 77);
+        assert_eq!(fs::read_to_string(home.root.join(LOCK_FILE)).unwrap(), "4");
+    }
+
+    #[test]
+    fn the_wait_reason_never_touches_progress() {
+        let (_d, home) = home();
+        save_state(
+            &home,
+            &ScanState { current: Some(Progress { files: 9, ..Progress::default() }), ..ScanState::default() },
+        );
+        let before = fs::read(state_path(&home)).unwrap();
+        record_wait(&home, Some("a game is running".into()));
+        assert_eq!(load_wait(&home).as_deref(), Some("a game is running"));
+        record_wait(&home, None);
+        assert_eq!(load_wait(&home), None);
+        assert_eq!(fs::read(state_path(&home)).unwrap(), before);
+    }
+
+    #[test]
+    fn a_wait_reason_shows_only_for_a_due_scan_that_has_not_started() {
+        let cfg = IdleScanConfig::default();
+        let wait = || Some("the PC is in use".to_string());
+        let now = 1_000_000 + 86_400;
+        let never = ScanState::default();
+        assert_eq!(waiting_text(&cfg, &never, false, now, wait()), wait());
+        assert_eq!(waiting_text(&cfg, &never, false, now, None), None);
+        assert_eq!(waiting_text(&cfg, &never, true, now, wait()), None);
+        let off = IdleScanConfig { enabled: false, ..IdleScanConfig::default() };
+        assert_eq!(waiting_text(&off, &never, false, now, wait()), None);
+        assert_eq!(waiting_text(&cfg, &with_history(), false, now, wait()), None);
+        assert_eq!(waiting_text(&cfg, &with_history(), false, now + 7 * 86_400, wait()), wait());
+        let paused = ScanState { current: Some(Progress { files: 5, ..Progress::default() }), ..never };
+        assert_eq!(waiting_text(&cfg, &paused, false, now, wait()), None);
+    }
+
+    #[test]
+    fn status_reports_a_stopped_scan_as_paused_by_the_user() {
+        let (dir, home) = home();
+        home.save_config(&quiet_config()).unwrap();
+        let tree = clean_tree(dir.path(), 4);
+        scan(&home, Start::Continue, &[tree], 2).0.unwrap();
+        record_wait(&home, Some("a game is running".into()));
+        let s = status(&home).unwrap();
+        assert!(s.paused && !s.running);
+        assert_eq!(s.paused_because.as_deref(), Some(STOPPED_BY_USER));
+        assert_eq!(s.waiting_for, None);
+        let _lock = Lock::acquire(&home).unwrap();
+        let s = status(&home).unwrap();
+        assert!(s.running && !s.paused);
+        assert_eq!(s.paused_because, None);
+    }
+
+    #[test]
+    fn state_saved_by_an_older_version_still_loads() {
+        let (_d, home) = home();
+        fs::write(
+            state_path(&home),
+            r#"{"last_files": 3, "current": {"files": 45849}, "waiting_for": "stopped by you"}"#,
+        )
+        .unwrap();
+        let st = load_state(&home);
+        assert_eq!((st.last_files, st.current.unwrap().files), (3, 45_849));
     }
 }

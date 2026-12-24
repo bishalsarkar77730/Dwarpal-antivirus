@@ -1,1 +1,1 @@
-d01eff896b494f0af6b0a13a14b1a7f425c865ccca4381616d89983c7375b9be  DwarpalSetup-0.6.1.exe
+84eccff418fa896521cfe9a5c5c071b48fa686e1fbce8b9bdb2a33ede52ede14  DwarpalSetup-0.6.2.exe
