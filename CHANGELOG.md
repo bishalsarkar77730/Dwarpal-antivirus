@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.4.7] - 2026-12-24
+
+### Added
+- **Bigger malware list (VirusShare)**: about 43 million more fingerprints of known malware. VirusShare doesn't allow programs to download its lists, so you save them from its website in your browser and add the folder under Protection, or with `dwarpal db import <folder>`. You can add some lists now and more later.
+  - The list is searched on disk. All 520 lists take about 350 MB there and less than 1 MB of memory.
+  - A file found only in this list gives a warning. It is never stopped, quarantined or deleted because of it.
+  - The list can be switched off or removed at any time.
+- Malware hashes from **ThreatFox** and **URLhaus**, using the abuse.ch Auth-Key you already saved. ThreatFox hashes with a high confidence count as malware. The others, and all URLhaus hashes, only give a warning.
+
+## [0.4.6] - 2026-12-24
+
+### Fixed
+- **Fix** and **Undo** in the security checkup work for settings that belong to your account, such as AutoPlay. They were always refused once Dwarpal was installed. Undoing a fix that needs an administrator now asks for permission instead of failing.
+- The PDF library `jspdf` is no longer reported as malware. The rules that look for web pages hiding a download now apply only to web pages, not to script files.
+- The checkup headline counts the same settings as the score. Optional extras such as the DNS guard have their own group.
+- **Password theft protection now covers files that had no Windows audit settings.** On those files adding the audit entry failed, so only a few of the saved password, cookie and key files were really guarded while the app showed a green tile.
+
+### Changed
+- The Shields tiles show what each shield is really doing instead of a fixed sentence: how many password files are guarded, whether the decoy files are intact, how many startup entries are known and when they were checked, the last USB scan, the last camera or microphone use, and since when the clipboard is watched. A shield that is on but not fully working turns yellow.
+- Web Shield says how many sites are on the block list, not "blocked", which sounded like a count of blocked visits.
+
+## [0.4.5] - 2026-12-24
+
+### Added
+- The detection database shows a progress bar while it downloads: the size of the list, how much is done, how much is left and the percentage. It also shows for automatic updates and after the app is reopened during a download.
+
+### Changed
+- Run guard alerts list every finding (up to 50) instead of the first 5.
+- After an update, the Run guard checks each known project in full once, so old false alarms clear by themselves.
+
+### Fixed
+- Fewer false alarms:
+  - "Reads credential files" looks only at code and `package.json` scripts, not at descriptions, documentation or `.d.ts` files.
+  - Packages such as `print-js` are no longer reported as a typo of `sprintf-js`. Names two typos apart must now start with the same letter and share a long distinctive part.
+  - Firewall notices skip the DNS rules Windows adds for Docker, WSL and Hyper-V, and rules that Windows ties to a single Store app, such as Armoury Crate. The whole rule is checked, not just its name.
+- The same warning about a package name is no longer repeated after a restart or in another project while the first one is still in the activity list.
+
+## [0.4.4] - 2026-12-24
+
+### Fixed
+- A see-through grey or white box no longer sits over the window after maximizing or resizing on PCs with Windows transparency effects on. The app and setup windows now always use a solid background.
+- A database download still running after the app closes or crashes now shows as running when the app is opened again. **Update now** stays disabled until it finishes, and the page refreshes by itself.
+- A download that was stopped by a crash no longer blocks new downloads for 3 hours. The lock is released as soon as the process that held it is gone.
+
 ## [0.4.3] - 2026-12-24
 
 ### Changed

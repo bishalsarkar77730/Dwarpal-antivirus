@@ -83,10 +83,32 @@ pub fn recent(home: &Home, limit: usize) -> Vec<Alert> {
     all.into_iter().skip(skip).collect()
 }
 
+pub fn already_recorded(home: &Home, detail: &str) -> bool {
+    recent(home, usize::MAX).iter().any(|a| a.detail.ends_with(detail))
+}
+
 pub fn clear(home: &Home) -> Result<()> {
     let path = home.alerts_file();
     if path.exists() {
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recorded_detail_is_found_with_or_without_its_score() {
+        let d = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(d.path().join("home"))).unwrap();
+        std::fs::create_dir_all(&home.root).unwrap();
+        assert!(!already_recorded(&home, "possible typosquat: x"));
+        record_kind(&home, "dev", "warning", "npm:x", "score 40: possible typosquat: x", None);
+        assert!(already_recorded(&home, "possible typosquat: x"));
+        assert!(!already_recorded(&home, "possible typosquat: y"));
+        clear(&home).unwrap();
+        assert!(!already_recorded(&home, "possible typosquat: x"));
+    }
 }

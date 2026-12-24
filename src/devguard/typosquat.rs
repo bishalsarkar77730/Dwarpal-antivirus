@@ -204,7 +204,7 @@ impl Index {
                 continue;
             }
             let d = osa_distance(&norm, target);
-            if d == 0 || d > allowed {
+            if d == 0 || d > allowed || (d >= 2 && !close_enough_for_two(&norm, target)) {
                 continue;
             }
             if best.is_none_or(|(bd, _)| d < bd) {
@@ -221,6 +221,19 @@ impl Index {
     fn normalized_has_py_affix(&self, hit: Option<&usize>) -> bool {
         hit.is_some_and(|&i| py_key(&self.normalized[i]).is_some())
     }
+}
+
+const FILLER_WORDS: [&str; 6] = ["js", "ts", "node", "py", "python", "rs"];
+
+fn distinctive(name: &str) -> String {
+    let words: Vec<&str> =
+        name.split(['-', '_', '.', '/', '@']).filter(|w| !w.is_empty() && !FILLER_WORDS.contains(w)).collect();
+    words.join("-")
+}
+
+fn close_enough_for_two(name: &str, target: &str) -> bool {
+    let (a, b) = (distinctive(name), distinctive(target));
+    a.chars().next() == b.chars().next() && a.len().min(b.len()) >= 8
 }
 
 fn allowed_distance(name_len: usize, target_len: usize, max: usize) -> usize {
@@ -377,6 +390,17 @@ mod tests {
         assert!(idx.check("chxlq", &cfg()).is_none());
         let strict = TyposquatConfig { max_distance: 1, ..cfg() };
         assert!(idx.check("typscrpt", &strict).is_none());
+    }
+
+    #[test]
+    fn two_typos_need_a_long_shared_name_not_a_shared_suffix() {
+        assert_eq!(intended(Ecosystem::Npm, "print-js"), None);
+        let idx = Index::new(Ecosystem::Npm, "sprintf-js\ntypescript\nbody-parser\n");
+        assert!(idx.check("print-js", &cfg()).is_none());
+        assert_eq!(idx.check("sprinf-js", &cfg()).unwrap().intended, "sprintf-js");
+        assert_eq!(idx.check("sprintfjs", &cfg()).unwrap().intended, "sprintf-js");
+        assert_eq!(idx.check("typscrpt", &cfg()).unwrap().intended, "typescript");
+        assert_eq!(idx.check("bdy-parsr", &cfg()).unwrap().intended, "body-parser");
     }
 
     #[test]

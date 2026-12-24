@@ -789,7 +789,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dwarpal"
-version = "0.4.3"
+version = "0.4.7"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -804,6 +804,7 @@ dependencies = [
  "hex",
  "libc",
  "log",
+ "md-5",
  "notify",
  "rayon",
  "regex",
@@ -821,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "dwarpal-setup"
-version = "0.4.3"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -839,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "dwarpal-ui"
-version = "0.4.3"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -855,7 +856,6 @@ dependencies = [
  "sha2 0.10.9",
  "tao",
  "ureq",
- "window-vibrancy",
  "windows-sys 0.59.0",
  "wry",
 ]
@@ -1906,7 +1906,6 @@ dependencies = [
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",
- "objc2-quartz-core",
  "objc2-uniform-type-identifiers",
 ]
 
@@ -3288,7 +3287,6 @@ checksum = "d8eab23fefc9e41f8e841df4a9c707e8a8c4ed26e944ef69297184de2785e3be"
 dependencies = [
  "dlib",
  "log",
- "once_cell",
  "pkg-config",
 ]
 
@@ -3446,24 +3444,6 @@ name = "winapi-x86_64-pc-windows-gnu"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
-
-[[package]]
-name = "window-vibrancy"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64baca8a2a9a22ca7dc48081d0e77fbbbfaf37b6bb4c442c7356624d5d53c4aa"
-dependencies = [
- "objc2",
- "objc2-app-kit",
- "objc2-core-foundation",
- "objc2-foundation",
- "objc2-quartz-core",
- "raw-window-handle",
- "wayland-client",
- "wayland-protocols",
- "windows-sys 0.61.2",
- "windows-version",
-]
 
 [[package]]
 name = "windows"

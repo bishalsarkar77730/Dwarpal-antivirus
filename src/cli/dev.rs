@@ -272,7 +272,11 @@ fn hook_check(home: Option<PathBuf>, kind: &str, args: &[String]) -> Result<()> 
             Severity::Critical => "critical",
             Severity::Warning => "warning",
         };
-        alerts::record(&home, level, "git-hook", &f.subject, &f.reasons.join("; "));
+        let detail = f.reasons.join("; ");
+        if f.is_package_warning() && alerts::already_recorded(&home, &detail) {
+            continue;
+        }
+        alerts::record(&home, level, "git-hook", &f.subject, &detail);
     }
     if report.critical() > 0 {
         if cfg.dev.quarantine_after_pull {

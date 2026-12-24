@@ -8,6 +8,10 @@ use std::sync::Arc;
 const MAGIC: &[u8; 8] = b"DWHASH01";
 const HEADER: usize = 20;
 
+pub const THREATFOX: &str = "ThreatFox.";
+pub const URLHAUS: &str = "URLhaus.";
+const SOURCES: &[&str] = &[THREATFOX, URLHAUS];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub sha256: [u8; 32],
@@ -199,6 +203,7 @@ impl HashDb {
     fn name_for(&self, i: usize, sha: &[u8; 32]) -> String {
         let fam = self.families.get(i).and_then(|f| self.names.get(*f as usize)).filter(|n| !n.is_empty());
         match fam {
+            Some(f) if SOURCES.iter().any(|s| f.starts_with(s)) => f.clone(),
             Some(f) => format!("MalwareBazaar.{f}"),
             None => format!("MalwareBazaar.{}", hex::encode(&sha[..6])),
         }

@@ -1,8 +1,11 @@
-use crate::detection::hashdb::{clean_family, parse_sha256, Entry};
+use crate::detection::hashdb::{clean_family, parse_sha256, Entry, THREATFOX, URLHAUS};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek};
 use std::sync::Arc;
+
+const CONFIRMED: u32 = 75;
+const TEXT_TYPES: &[&str] = &["html", "txt", "unknown"];
 
 fn split_csv(line: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -108,6 +111,107 @@ pub fn parse_any<R: Read + Seek>(mut reader: R, out: &mut Vec<Entry>, limit: usi
     }
 }
 
+#[derive(Debug, Default)]
+pub struct ThreatFox {
+    pub confirmed: Vec<Entry>,
+    pub unsure: Vec<Entry>,
+}
+
+fn named(source: &str, raw: &str, sha: &[u8; 32]) -> Arc<str> {
+    let name = clean_family(raw);
+    if name.is_empty() {
+        Arc::from(format!("{source}{}", hex::encode(&sha[..6])))
+    } else {
+        Arc::from(format!("{source}{name}"))
+    }
+}
+
+fn threatfox_csv<R: Read>(reader: R, out: &mut ThreatFox) -> Result<bool> {
+    let mut cols: Option<(usize, usize, Option<usize>, Option<usize>)> = None;
+    for line in BufReader::new(reader).split(b'\n') {
+        let line = line?;
+        let line = String::from_utf8_lossy(&line);
+        let line = line.trim();
+        let Some((value, kind, family, confidence)) = cols else {
+            if line.contains("ioc_value") {
+                let f = split_csv(line.trim_start_matches('#').trim());
+                let find = |name: &str| f.iter().position(|c| c.eq_ignore_ascii_case(name));
+                if let (Some(v), Some(k)) = (find("ioc_value"), find("ioc_type")) {
+                    cols = Some((v, k, find("malware_printable"), find("confidence_level")));
+                }
+            }
+            continue;
+        };
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f = split_csv(line);
+        if !f.get(kind).is_some_and(|k| k.eq_ignore_ascii_case("sha256_hash")) {
+            continue;
+        }
+        let Some(sha) = f.get(value).and_then(|v| parse_sha256(v)) else { continue };
+        let text = |i: Option<usize>| i.and_then(|i| f.get(i)).map(String::as_str).unwrap_or("");
+        let entry = Entry { sha256: sha, family: named(THREATFOX, text(family), &sha) };
+        if text(confidence).parse::<u32>().is_ok_and(|c| c >= CONFIRMED) {
+            out.confirmed.push(entry);
+        } else {
+            out.unsure.push(entry);
+        }
+    }
+    Ok(cols.is_some())
+}
+
+pub fn parse_threatfox(data: &[u8]) -> Result<ThreatFox> {
+    let mut out = ThreatFox::default();
+    let mut known = false;
+    if data.starts_with(b"PK\x03\x04") {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(data)).context("opening the ThreatFox zip")?;
+        for i in 0..zip.len() {
+            let file = zip.by_index(i)?;
+            if file.is_file() {
+                known |= threatfox_csv(file, &mut out)?;
+            }
+        }
+    } else {
+        known = threatfox_csv(data, &mut out)?;
+    }
+    anyhow::ensure!(known, "the ThreatFox list has an unknown layout");
+    Ok(out)
+}
+
+#[derive(serde::Deserialize)]
+struct Payloads {
+    query_status: String,
+    #[serde(default)]
+    payloads: Option<Vec<Payload>>,
+}
+
+#[derive(serde::Deserialize)]
+struct Payload {
+    sha256_hash: Option<String>,
+    file_type: Option<String>,
+    signature: Option<String>,
+}
+
+pub fn parse_urlhaus(data: &[u8]) -> Result<Vec<Entry>> {
+    let parsed: Payloads = serde_json::from_slice(data).context("reading the URLhaus list")?;
+    match parsed.query_status.as_str() {
+        "ok" => {}
+        "no_results" => return Ok(vec![]),
+        other => anyhow::bail!("URLhaus answered {other}"),
+    }
+    Ok(parsed
+        .payloads
+        .unwrap_or_default()
+        .iter()
+        .filter(|p| !p.file_type.as_deref().is_some_and(|t| TEXT_TYPES.iter().any(|x| t.eq_ignore_ascii_case(x))))
+        .filter_map(|p| {
+            let sha = parse_sha256(p.sha256_hash.as_deref()?)?;
+            Some(Entry { sha256: sha, family: named(URLHAUS, p.signature.as_deref().unwrap_or(""), &sha) })
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,6 +230,30 @@ mod tests {
         assert_eq!(&*out[0].family, "AgentTesla");
         assert_eq!(hex::encode(out[0].sha256), SHA_A);
         assert_eq!(&*out[1].family, "");
+    }
+
+    #[test]
+    fn reads_only_file_hashes_from_threatfox() {
+        let csv = format!(
+            "################\n# ThreatFox IOCs\n# \"first_seen_utc\",\"ioc_id\",\"ioc_value\",\"ioc_type\",\"threat_type\",\"fk_malware\",\"malware_alias\",\"malware_printable\",\"last_seen_utc\",\"confidence_level\"\n\"2026-12-20\", \"1\", \"{SHA_A}\", \"sha256_hash\", \"payload\", \"win.x\", \"None\", \"Lumma Stealer\", \"\", \"100\"\n\"2026-12-20\", \"2\", \"{SHA_B}\", \"sha256_hash\", \"payload\", \"win.y\", \"None\", \"Remcos\", \"\", \"50\"\n\"2026-12-20\", \"3\", \"http://a.test/{SHA_B}\", \"url\", \"payload\", \"win.y\", \"None\", \"Remcos\", \"\", \"100\"\n# Number of entries: 3\n"
+        );
+        let t = parse_threatfox(csv.as_bytes()).unwrap();
+        assert_eq!((t.confirmed.len(), t.unsure.len()), (1, 1));
+        assert_eq!(&*t.confirmed[0].family, "ThreatFox.LummaStealer");
+        assert_eq!(&*t.unsure[0].family, "ThreatFox.Remcos");
+        assert!(parse_threatfox(b"<html>login</html>").is_err());
+    }
+
+    #[test]
+    fn reads_urlhaus_payloads_and_skips_web_pages() {
+        let json = format!(
+            r#"{{"query_status":"ok","payloads":[{{"sha256_hash":"{SHA_A}","file_type":"exe","signature":null}},{{"sha256_hash":"{SHA_B}","file_type":"html","signature":"Mozi"}}]}}"#
+        );
+        let e = parse_urlhaus(json.as_bytes()).unwrap();
+        assert_eq!(e.len(), 1);
+        assert!(e[0].family.starts_with("URLhaus."));
+        assert!(parse_urlhaus(br#"{"query_status":"no_results"}"#).unwrap().is_empty());
+        assert!(parse_urlhaus(br#"{"query_status":"unknown_auth_key"}"#).is_err());
     }
 
     #[test]

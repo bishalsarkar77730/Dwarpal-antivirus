@@ -9,7 +9,7 @@ use dwarpal::devguard::{git, secrets};
 use dwarpal::platform::checkup;
 use dwarpal::protection::extensions::{self, ScanOptions};
 use dwarpal::protection::idlescan::{self, Outcome};
-use dwarpal::protection::tripwire::TripwireState;
+use dwarpal::protection::tripwire::{self, TripwireState};
 use dwarpal::protection::usb::{self, drives};
 use dwarpal::protection::{clipboard, persistence, privacy, pup, stealer};
 use dwarpal_ui::text::{t, tf};
@@ -79,10 +79,16 @@ pub fn handle(shared: &Arc<Shared>, cmd: &str, args: &Value) -> Result<Value> {
         "db.status" => {
             let cfg = home.load_config()?;
             let mut v = serde_json::to_value(feeds::status(home, &cfg.detection, false))?;
-            v["updating"] = json!(DB_UPDATING.load(Ordering::SeqCst));
+            let running = v["updating"].as_bool().unwrap_or(false);
+            v["updating"] = json!(running || DB_UPDATING.load(Ordering::SeqCst));
             Ok(v)
         }
         "db.update" => db_update(shared),
+        "db.importLists" => db_import(shared),
+        "db.removeLists" => {
+            run_cli_admin(shared, &["db", "import", "--remove"])?;
+            Ok(Value::Null)
+        }
         "db.authKey" => {
             let key = args["key"].as_str().unwrap_or_default().trim().to_string();
             if key.is_empty() {
@@ -107,7 +113,8 @@ fn unix_now() -> u64 {
 }
 
 pub fn shields(home: &Home, cfg: &Config) -> Value {
-    let trip = TripwireState::load(home);
+    let (trip, decoys) = tripwire::status(home);
+    let intact = decoys.iter().filter(|d| !d.health.damaged()).count();
     let runtime = stealer::load_runtime(home).filter(|r| r.fresh(unix_now()));
     let persist = persistence::State::load(home);
     let usb_state = usb::State::load(home);
@@ -115,28 +122,30 @@ pub fn shields(home: &Home, cfg: &Config) -> Value {
     let priv_state = privacy::load_state(home).unwrap_or_default();
     let idle = idlescan::load_state(home);
     json!({
-        "tripwire": { "decoys": trip.decoys.len(), "triggers": trip.triggers, "last": trip.last_trigger },
+        "tripwire": { "decoys": trip.decoys.len(), "intact": intact, "triggers": trip.triggers, "last": trip.last_trigger },
         "stealer": {
             "active": cfg.stealer.enabled && runtime.as_ref().is_some_and(|r| r.active),
             "blocked": runtime.as_ref().map(|r| r.blocked).unwrap_or(0),
             "armed": runtime.as_ref().map(|r| r.armed).unwrap_or(0),
+            "targets": runtime.as_ref().map(|r| r.targets).unwrap_or(0),
         },
         "persistence": {
             "entries": persist.entries.len(),
             "baseline": persist.baseline_at,
+            "last": persist.last_check,
             "reported": persist.reported,
             "removed": persist.removed,
         },
         "usb": { "scans": usb_state.scans.len(), "last": usb_state.scans.last() },
-        "privacy": { "recent": priv_state.recent.len() },
-        "clipboard": { "blocked": clip.swaps_blocked, "last": clip.last_blocked },
+        "privacy": { "recent": priv_state.recent.len(), "last": priv_state.recent.first() },
+        "clipboard": { "blocked": clip.swaps_blocked, "last": clip.last_blocked, "since": clip.active_since },
         "idle": { "last": idle.last_finished, "running": idlescan::scan_running(home) },
     })
 }
 
 fn checkup_run(home: &Home) -> Result<Value> {
     let cfg = home.load_config()?;
-    let report = checkup::run(&cfg.checkup, Some(&checkup::undo_path(home)));
+    let report = checkup::run(&cfg.checkup, home);
     Ok(serde_json::to_value(report)?)
 }
 
@@ -146,15 +155,9 @@ pub fn first_json(out: &str) -> Option<Value> {
 }
 
 fn checkup_action(shared: &Shared, verb: &str, id: &str) -> Result<Value> {
-    let cfg = shared.home.load_config()?;
-    let check = checkup::check(&cfg.checkup, id).ok();
-    let admin = check.as_ref().is_some_and(|c| c.needs_admin || c.fix.as_ref().is_some_and(|f| f.needs_admin));
     let args = ["checkup", verb, id, "--json"];
     let (mut code, mut out) = run_cli_code(shared, &args)?;
     if code == EXIT_NEEDS_ADMIN {
-        if !admin {
-            bail!("{}", t("admin.user_only"));
-        }
         (code, out) = run_admin_code(shared, &args)?;
     }
     let report = first_json(&out).unwrap_or(Value::Null);
@@ -389,21 +392,42 @@ fn db_update(shared: &Arc<Shared>) -> Result<Value> {
     if DB_UPDATING.swap(true, Ordering::SeqCst) {
         return Ok(Value::Null);
     }
+    run_db(shared, vec!["db".into(), "update".into()], "db.updated.body", "db.failed.body");
+    Ok(Value::Null)
+}
+
+fn db_import(shared: &Arc<Shared>) -> Result<Value> {
+    let mut dialog = rfd::FileDialog::new().set_title(t("pick.lists"));
+    if let Some(d) =
+        std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Downloads")).filter(|d| d.is_dir())
+    {
+        dialog = dialog.set_directory(d);
+    }
+    let Some(folder) = dialog.pick_folder() else { return Ok(Value::Null) };
+    if DB_UPDATING.swap(true, Ordering::SeqCst) {
+        return Ok(Value::Null);
+    }
+    let args = vec!["db".into(), "import".into(), folder.display().to_string()];
+    run_db(shared, args, "db.lists.done", "db.lists.failed");
+    Ok(json!(true))
+}
+
+fn run_db(shared: &Arc<Shared>, args: Vec<String>, done: &'static str, failed: &'static str) {
     let s = Arc::clone(shared);
     thread::spawn(move || {
         background_thread();
-        let result = run_cli_admin(&s, &["db", "update"]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let result = run_cli_admin(&s, &args);
         DB_UPDATING.store(false, Ordering::SeqCst);
         let (ok, text) = match result {
-            Ok(_) => (true, t("db.updated.body").to_string()),
-            Err(e) => (false, tf("db.failed.body", &[("error", &format!("{e:#}"))])),
+            Ok(_) => (true, t(done).to_string()),
+            Err(e) => (false, tf(failed, &[("error", &format!("{e:#}"))])),
         };
         s.push(json!({ "type": "db", "ok": ok, "text": text }));
         if !s.window_open.load(Ordering::SeqCst) && !ok {
             s.send(AppEvent::Notify { title: t("db.failed").into(), body: text, alert: true });
         }
     });
-    Ok(Value::Null)
 }
 
 #[cfg(test)]

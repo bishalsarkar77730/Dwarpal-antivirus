@@ -87,7 +87,7 @@ pub fn terminate(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn image_path(pid: u32) -> Option<std::path::PathBuf> {
+pub fn image_path(pid: u32) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{

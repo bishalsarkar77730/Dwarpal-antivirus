@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub const FILE_ACE: &str = "(AU;SA;0x1;;;WD)";
 pub const DIR_ACE: &str = "(AU;OICIIOSA;0x1;;;WD)";
+const NULL_SACL: &str = "NO_ACCESS_CONTROL";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Sacl {
@@ -43,7 +44,7 @@ impl Sacl {
         let Some(i) = s.find("S:") else { return Sacl::default() };
         let body = &s[i + 2..];
         let open = body.find('(').unwrap_or(body.len());
-        Sacl { flags: body[..open].to_string(), aces: split_aces(&body[open..]) }
+        Sacl { flags: body[..open].replace(NULL_SACL, ""), aces: split_aces(&body[open..]) }
     }
 
     pub fn render(&self) -> String {
@@ -563,6 +564,25 @@ mod tests {
             win::canonical(&sacl.without_ours().render()).unwrap(),
             win::canonical("S:PAI(AU;FA;FA;;;BA)").unwrap()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn files_without_an_audit_list_can_be_armed() {
+        for empty in ["S:AINO_ACCESS_CONTROL", "S:NO_ACCESS_CONTROL", "S:PAINO_ACCESS_CONTROL"] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("Login Data");
+            std::fs::write(&file, b"x").unwrap();
+            let mut fake = Fake::default();
+            fake.sacls.insert(file.clone(), empty.into());
+            let mut state = ArmState::default();
+            let r = arm_targets(&mut fake, &mut state, &[target(&file, false)], "t");
+            assert_eq!((r.added, r.failed.len()), (1, 0));
+            let written = win::canonical(&fake.sacls[&file]).unwrap();
+            assert!(Sacl::parse(&written).has_ours(), "{written}");
+            assert!(win::canonical(&state.entries.values().next().unwrap().original).is_ok());
+            assert_eq!(Sacl::parse(empty).protected(), empty.starts_with("S:P"));
+        }
     }
 
     #[test]

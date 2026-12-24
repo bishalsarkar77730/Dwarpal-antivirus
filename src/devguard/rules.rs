@@ -22,14 +22,23 @@ impl fmt::Display for Hit {
 #[derive(Debug, Clone, Copy)]
 enum Scope {
     Any,
+    Code,
     File(&'static str),
     Ext(&'static str),
+}
+
+const NOT_CODE_SUFFIXES: &[&str] =
+    &[".d.ts", ".d.mts", ".d.cts", ".md", ".markdown", ".mdx", ".txt", ".rst", ".map", ".adoc"];
+
+fn is_code_file(lower_name: &str) -> bool {
+    lower_name != "package.json" && !NOT_CODE_SUFFIXES.iter().any(|s| lower_name.ends_with(s))
 }
 
 impl Scope {
     fn applies(self, lower_name: &str) -> bool {
         match self {
             Scope::Any => true,
+            Scope::Code => is_code_file(lower_name),
             Scope::File(n) => lower_name == n,
             Scope::Ext(e) => lower_name.rsplit_once('.').is_some_and(|(_, x)| x == e),
         }
@@ -46,6 +55,8 @@ struct Rule {
 const fn rule(pattern: &'static str, score: u32, desc: &'static str, scope: Scope) -> Rule {
     Rule { pattern, score, desc, scope }
 }
+
+const CREDENTIAL_FILES: &str = "reads credential files";
 
 static RULES: &[Rule] = &[
     rule(r"eval\s*\(\s*(atob|Buffer\.from|unescape|decodeURIComponent)\s*\(", 50, "eval() of decoded data", Scope::Any),
@@ -125,8 +136,8 @@ static RULES: &[Rule] = &[
     rule(
         r"(?i)(\.ssh[/\\]+id_(rsa|ed25519|ecdsa)|\.aws[/\\]+credentials|\.git-credential[s]|\.docker[/\\]+config\.json|\.kube[/\\]+config)",
         30,
-        "reads credential files",
-        Scope::Any,
+        CREDENTIAL_FILES,
+        Scope::Code,
     ),
     rule(
         r"(?i)(Local Storage[/\\]+leveldb|\bLogin Data\b|wallet\.dat|nkbihfbeogaeaoehlefnkodbefgpgk[n]n|Exodus[/\\]+exodus\.wallet)",
@@ -777,6 +788,18 @@ impl CodeRules {
                 hits.push(Hit { desc: format!("runs `{key}` script at install time: {shown}"), score: 5, line: 0 });
             }
         }
+        if let Some(creds) = RULES.iter().position(|r| r.desc == CREDENTIAL_FILES).map(|i| &self.each[i]) {
+            for (key, cmd) in scripts {
+                let Some(cmd) = cmd.as_str() else { continue };
+                if creds.is_match(cmd.as_bytes()) {
+                    hits.push(Hit {
+                        desc: format!("`{key}` script reads credential files: {}", shown(cmd)),
+                        score: 45,
+                        line: line_with(data, &format!("\"{key}\"")),
+                    });
+                }
+            }
+        }
         for key in ["predev", "prestart", "pretest", "prepare", "postinstall"] {
             let Some(cmd) = scripts.get(key).and_then(|c| c.as_str()) else { continue };
             let runs_inline = key != "postinstall" && self.auto.risky(cmd);
@@ -805,6 +828,33 @@ mod tests {
 
     fn score(name: &str, src: &str) -> u32 {
         CodeRules::new().unwrap().analyze(name, src.as_bytes()).iter().map(|h| h.score).sum()
+    }
+
+    fn mentions_credentials(name: &str, src: &str) -> Vec<Hit> {
+        let hits = CodeRules::new().unwrap().analyze(name, src.as_bytes());
+        hits.into_iter().filter(|h| h.desc.contains(CREDENTIAL_FILES)).collect()
+    }
+
+    #[test]
+    fn credential_paths_in_docs_and_metadata_are_not_findings() {
+        let path = ["~/.aws", "/credentials"].concat();
+        let about = format!("{{\n  \"name\": \"x\",\n  \"description\": \"sources credentials from {path}\"\n}}");
+        assert!(mentions_credentials("package.json", &about).is_empty());
+        for name in ["defaultProvider.d.ts", "README.md", "index.js.map", "notes.txt"] {
+            assert!(mentions_credentials(name, &path).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn credential_paths_in_code_and_scripts_are_still_findings() {
+        let path = ["~/.aws", "/credentials"].concat();
+        for name in ["index.js", "index.ts", "steal.py", "run.sh"] {
+            let hits = mentions_credentials(name, &format!("read('{path}')"));
+            assert_eq!((hits.len(), hits[0].score), (1, 30), "{name}");
+        }
+        let src = format!("{{\n  \"scripts\": {{\n    \"build\": \"cat {path}\"\n  }}\n}}");
+        let hits = mentions_credentials("package.json", &src);
+        assert_eq!((hits.len(), hits[0].score, hits[0].line), (1, 45, 3));
     }
 
     #[test]

@@ -163,18 +163,35 @@ pub fn allow_path(home: &Home) -> PathBuf {
     home.root.join(ALLOW_FILE)
 }
 
+pub fn rules_version() -> u32 {
+    let part = |v: &str| v.parse::<u32>().unwrap_or(0);
+    part(env!("CARGO_PKG_VERSION_MAJOR")) * 1_000_000
+        + part(env!("CARGO_PKG_VERSION_MINOR")) * 1_000
+        + part(env!("CARGO_PKG_VERSION_PATCH"))
+}
+
 impl Index {
     pub fn load(home: &Home) -> Self {
         let path = index_path(home);
-        if !path.exists() {
-            return Self::default();
-        }
-        match util::read_json::<Index>(&path) {
-            Ok(i) => i,
-            Err(e) => {
+        let mut index = if path.exists() {
+            util::read_json::<Index>(&path).unwrap_or_else(|e| {
                 debug!("runguard: starting a fresh index: {e:#}");
                 Self::default()
-            }
+            })
+        } else {
+            Self::default()
+        };
+        index.recheck_if_rules_changed();
+        index
+    }
+
+    fn recheck_if_rules_changed(&mut self) {
+        if self.version == rules_version() {
+            return;
+        }
+        self.version = rules_version();
+        for p in self.projects.values_mut() {
+            p.full = false;
         }
     }
 
@@ -458,6 +475,34 @@ mod tests {
         assert_eq!(decide(&p, &allow).0, Verdict::Clean);
         std::fs::write(&file, "two").unwrap();
         assert_eq!(decide(&p, &allow).0, Verdict::Critical);
+    }
+
+    #[test]
+    fn a_new_version_checks_known_projects_again() {
+        let d = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(d.path().join("home"))).unwrap();
+        std::fs::create_dir_all(&home.root).unwrap();
+        let root = d.path().join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        let guard = DevGuard::new(&home, &crate::config::Config::default(), true).unwrap();
+        let scan = Scan { guard: &guard, threads: 1, skip: &[], exclude: &[] };
+        let mut index = Index::load(&home);
+        assert!(verify(&mut index, &root, Scope::Everything, &scan).first);
+        let k = key(&root);
+        let mut stale = of("package.json", Level::Warning, 30);
+        stale.alerted = true;
+        index.projects.get_mut(&k).unwrap().findings.push(stale);
+        index.save(&home).unwrap();
+        let mut same = Index::load(&home);
+        assert!(!verify(&mut same, &root, Scope::Everything, &scan).first);
+        assert_eq!(same.projects[&k].findings.len(), 1);
+        index.version = 1;
+        index.save(&home).unwrap();
+        let mut newer = Index::load(&home);
+        assert!(verify(&mut newer, &root, Scope::Everything, &scan).first);
+        assert!(newer.projects[&k].findings.is_empty());
+        assert_eq!(newer.version, rules_version());
     }
 
     #[test]

@@ -9,6 +9,9 @@ Checked on 2026-12-23. Licenses change; check them again before each release.
 | Source | Used for | Default | License | Commercial use |
 |---|---|---|---|---|
 | MalwareBazaar (abuse.ch) | Malware SHA-256 hashes | On, but needs an Auth-Key | CC0 1.0 | Yes |
+| ThreatFox hashes (abuse.ch) | Malware SHA-256 hashes | On, but needs an Auth-Key | CC0 1.0 | Check with abuse.ch |
+| URLhaus recent payloads (abuse.ch) | Warning-only SHA-256 hashes | On, but needs an Auth-Key | CC0 1.0 | Check with abuse.ch |
+| VirusShare hash lists | Warning-only MD5 hashes | Off; the user downloads them | No license stated | Ask VirusShare |
 | YARA Forge "core" pack (YARAHQ) | YARA rules | On | Per rule; see below | Only the rules Dwarpal keeps |
 | urlhaus-filter (malware-filter) | Web Shield, malware sites | On | CC0 1.0 and MIT; URLhaus data CC0 | Yes |
 | phishing-filter (malware-filter) | Web Shield, phishing sites | On | CC BY-SA 4.0; includes OpenPhish data | **Needs the owner's attention** |
@@ -30,6 +33,18 @@ Checked on 2026-12-23. Licenses change; check them again before each release.
   2. The company downloads the export with its own key and republishes the hash list on its own server (CC0 allows this). It then adds that URL to `detection.extra_hash_feeds`, which needs no key. This is the better long-term route.
 - The Auth-Key is sent only to abuse.ch, as part of the download URL. It is never written to logs or status output.
 - Before the full dump is first downloaded, the exact export file names (`full.csv.zip`, `recent.csv`) should be checked with a real key. They follow the pattern abuse.ch documents for ThreatFox. If they differ, only the two config strings need to change.
+
+## ThreatFox and URLhaus
+
+- `https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/full.csv.zip` (`detection.threatfox_url`). SHA-256 entries with a confidence of 75 or more count as malware; the rest only warn.
+- `https://urlhaus-api.abuse.ch/v1/payloads/recent/` (`detection.urlhaus_url`). Up to 1000 files from the past 3 days. The key is sent in the `Auth-Key` header, and redirects are not followed. URLhaus lists files that are not always malicious, so a match only warns.
+- Set either URL to an empty string to switch that source off.
+
+## VirusShare
+
+- Publisher: VirusShare, https://virusshare.com/hashes
+- Its rules don't allow bots or scripts to download from the site, so Dwarpal must never fetch these lists itself. The user saves them in a browser and imports them.
+- The lists are not shipped with Dwarpal or shared further. The collection also contains harmless files, so a match only warns.
 
 ## YARA Forge core pack
 

@@ -39,6 +39,12 @@ pub struct Finding {
     pub path: Option<PathBuf>,
 }
 
+impl Finding {
+    pub fn is_package_warning(&self) -> bool {
+        self.path.is_none() && self.severity == Severity::Warning && !self.reasons.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Vulnerable {
     pub package: String,

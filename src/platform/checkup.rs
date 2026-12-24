@@ -17,6 +17,7 @@ use std::time::Instant;
 pub use undo::{Change, UndoFile, UndoRecord};
 
 pub const UNDO_FILE: &str = "checkup-undo.json";
+pub const USER_UNDO_FILE: &str = "checkup-undo-user.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -416,6 +417,29 @@ pub fn undo_path(home: &Home) -> PathBuf {
     home.secure_path(UNDO_FILE)
 }
 
+pub fn user_undo_path(home: &Home) -> PathBuf {
+    home.user_root().join(USER_UNDO_FILE)
+}
+
+pub fn undo_path_for_fix(home: &Home, needs_admin: bool) -> PathBuf {
+    if needs_admin {
+        undo_path(home)
+    } else {
+        user_undo_path(home)
+    }
+}
+
+fn user_records(home: &Home) -> UndoFile {
+    let mut file = UndoFile::load(&user_undo_path(home)).unwrap_or_default();
+    file.records.retain(|_, r| !r.changes.iter().any(|c| c.before.needs_admin() || c.after.needs_admin()));
+    file
+}
+
+pub fn undo_path_for(home: &Home, id: &str) -> PathBuf {
+    let mine = user_records(home).records.keys().any(|k| k.eq_ignore_ascii_case(id));
+    undo_path_for_fix(home, !mine)
+}
+
 pub fn ids() -> Vec<(&'static str, &'static str)> {
     checks::DEFS.iter().map(|d| (d.id, d.title)).collect()
 }
@@ -439,19 +463,19 @@ pub fn score(checks: &[Check]) -> Score {
     s
 }
 
-fn mark_undo(checks: &mut [Check], undo_file: Option<&Path>) {
-    let Some(path) = undo_file else { return };
-    let Ok(file) = UndoFile::load(path) else { return };
+fn mark_undo(checks: &mut [Check], home: &Home) {
+    let shared = UndoFile::load(&undo_path(home)).unwrap_or_default();
+    let mine = user_records(home);
     for c in checks.iter_mut() {
-        c.undo_available = file.records.contains_key(&c.id);
+        c.undo_available = shared.records.contains_key(&c.id) || mine.records.contains_key(&c.id);
     }
 }
 
-pub fn run(cfg: &CheckupConfig, undo_file: Option<&Path>) -> Report {
+pub fn run(cfg: &CheckupConfig, home: &Home) -> Report {
     let started = Instant::now();
     let source = live(true);
     let mut checks = evaluate(source.as_ref(), cfg);
-    mark_undo(&mut checks, undo_file);
+    mark_undo(&mut checks, home);
     let elapsed_ms = started.elapsed().as_millis() as u64;
     log::debug!("checkup finished in {elapsed_ms} ms");
     Report { generated: crate::util::now(), elevated: super::is_elevated(), elapsed_ms, score: score(&checks), checks }
@@ -673,6 +697,25 @@ mod tests {
     }
 
     #[test]
+    fn user_fixes_keep_their_undo_record_outside_the_protected_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(d.path().join("home"))).unwrap();
+        assert_eq!(undo_path_for_fix(&home, false), home.user_root().join(USER_UNDO_FILE));
+        assert_eq!(undo_path_for_fix(&home, true), undo_path(&home));
+        assert_eq!(undo_path_for(&home, "autoplay"), undo_path(&home));
+        let change = |hive| Change {
+            before: Step::reg(hive, r"Software\X", "V", RegValue::Dword(0)),
+            after: Step::reg(hive, r"Software\X", "V", RegValue::Dword(1)),
+        };
+        let mut file = UndoFile::default();
+        file.merge("autoplay", "AutoPlay", false, &[change(Hive::CurrentUser)]);
+        file.merge("uac", "UAC", false, &[change(Hive::LocalMachine)]);
+        file.save(&user_undo_path(&home)).unwrap();
+        assert_eq!(undo_path_for(&home, "autoplay"), user_undo_path(&home));
+        assert_eq!(undo_path_for(&home, "uac"), undo_path(&home));
+    }
+
+    #[test]
     fn step_descriptions_and_admin_rules() {
         let lm = Step::reg(Hive::LocalMachine, r"SYSTEM\X", "V", RegValue::Dword(1));
         assert!(lm.needs_admin());
@@ -710,9 +753,10 @@ mod tests {
     #[test]
     fn live_checkup_is_read_only_and_quick() {
         let dir = tempfile::tempdir().unwrap();
-        let undo_file = dir.path().join(UNDO_FILE);
+        let home = Home::resolve(Some(dir.path().join("home"))).unwrap();
+        let undo_file = undo_path(&home);
         let started = Instant::now();
-        let report = run(&CheckupConfig::default(), Some(&undo_file));
+        let report = run(&CheckupConfig::default(), &home);
         let elapsed = started.elapsed();
         assert_eq!(report.checks.len(), ids().len());
         assert!(elapsed.as_secs() < 20, "checkup took {elapsed:?}");

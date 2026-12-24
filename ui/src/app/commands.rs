@@ -63,6 +63,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("typosquat.enabled", "/typosquat/enabled"),
     ("detection.hashes", "/detection/hashes"),
     ("detection.yara", "/detection/yara"),
+    ("detection.virusshare", "/detection/virusshare"),
     ("links.check_clipboard", "/links/check_clipboard"),
 ];
 

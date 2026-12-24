@@ -4,9 +4,19 @@ use boreal::compiler::{CompilerBuilder, CompilerParams};
 use boreal::scanner::ScanParams;
 use boreal::MetadataValue;
 use std::fmt;
+use std::path::Path;
 use std::time::Duration;
 
 pub const DISABLED: &[&str] = &[];
+
+const WEB_PAGE_RULES: &str = "ELCEEF_HTML_Smuggling_";
+const SCRIPT_SOURCE_EXT: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "map", "json"];
+
+fn is_script_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SCRIPT_SOURCE_EXT.contains(&e.to_ascii_lowercase().as_str()))
+}
 
 pub struct YaraRules {
     scanner: boreal::Scanner,
@@ -79,6 +89,15 @@ impl YaraRules {
     }
 
     pub fn scan(&self, data: &[u8]) -> Option<String> {
+        self.scan_except(data, &|_| false)
+    }
+
+    pub fn scan_file_data(&self, path: &Path, data: &[u8]) -> Option<String> {
+        let source = is_script_source(path);
+        self.scan_except(data, &|rule| source && rule.starts_with(WEB_PAGE_RULES))
+    }
+
+    fn scan_except(&self, data: &[u8], skip: &dyn Fn(&str) -> bool) -> Option<String> {
         if data.len() as u64 > self.max_bytes || data.is_empty() {
             return None;
         }
@@ -89,7 +108,7 @@ impl YaraRules {
                 partial
             }
         };
-        let rule = result.rules.into_iter().find(|r| r.matched)?;
+        let rule = result.rules.into_iter().find(|r| r.matched && !skip(r.name))?;
         let author = rule.metadatas.iter().find_map(|m| {
             if self.scanner.get_string_symbol(m.name) != "author" {
                 return None;
@@ -110,6 +129,20 @@ impl YaraRules {
 mod tests {
     use super::*;
     use crate::detection::yarapack;
+
+    #[test]
+    fn web_page_rules_do_not_apply_to_script_sources() {
+        let page = "rule ELCEEF_HTML_Smuggling_A { strings: $a = \"MARK-PAGE\" condition: $a }\n";
+        let other = "rule Other { strings: $a = \"MARK-OTHER\" condition: $a }\n";
+        let rules = YaraRules::compile(&format!("{page}{other}")).unwrap();
+        for name in ["jspdf.es.js", "jspdf.es.js.map", "a.MJS"] {
+            assert_eq!(rules.scan_file_data(Path::new(name), b"MARK-PAGE"), None, "{name}");
+            assert_eq!(rules.scan_file_data(Path::new(name), b"MARK-PAGE MARK-OTHER").as_deref(), Some("YARA.Other"));
+        }
+        for name in ["invoice.html", "invoice.htm", "mail.eml", "noext"] {
+            assert!(rules.scan_file_data(Path::new(name), b"MARK-PAGE").is_some(), "{name}");
+        }
+    }
 
     const RULES: &str = "import \"pe\"\n\nrule Test_Marker\n{\n\tmeta:\n\t\tauthor = \"Alice\"\n\tstrings:\n\t\t$a = \"DWARPAL-YARA-TEST-MARKER\"\n\tcondition:\n\t\t$a\n}\n\nrule Test_Pe\n{\n\tcondition:\n\t\tuint16(0) == 0x5A4D and pe.number_of_sections > 200\n}\n";
 

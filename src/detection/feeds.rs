@@ -2,12 +2,14 @@ use crate::config::{Config, Home};
 use crate::detection::bazaar;
 use crate::detection::hashdb::{self, Entry, HashDb};
 use crate::detection::location::{self, dir_size, NEEDED_BYTES};
+use crate::detection::md5list::{self, Md5List};
 use crate::detection::yara::{self, YaraRules};
 use crate::detection::yarapack::{self, RepoInfo};
-use crate::util::{read_json, sha256_bytes, sha256_file, write_atomic};
+use crate::util::{read_json, sha256_bytes, sha256_file, write_atomic, write_json_atomic};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -19,7 +21,12 @@ pub use crate::detection::location::{check_location, LocationInfo};
 pub const HASHES_FILE: &str = "hashes.bin";
 pub const RULES_FILE: &str = "rules.yar";
 const LEGACY_FILES: &[&str] = &["rules.yarc"];
-const KNOWN_FILES: &[&str] = &[HASHES_FILE, RULES_FILE];
+pub const ADVISORY_FILE: &str = "advisory.bin";
+pub const VIRUSSHARE_FILE: &str = "virusshare.bin";
+pub const VIRUSSHARE_LISTS: u32 = 520;
+const KNOWN_FILES: &[&str] = &[HASHES_FILE, RULES_FILE, ADVISORY_FILE, VIRUSSHARE_FILE];
+const MAX_ADVISORY: usize = 300_000;
+const MAX_LIST_FILE: u64 = 64 * 1024 * 1024;
 const PART_FILE: &str = ".malwarebazaar-full.part";
 const MAX_FULL_FEED: u64 = 1024 * 1024 * 1024;
 const MAX_SMALL_FEED: u64 = 128 * 1024 * 1024;
@@ -43,6 +50,9 @@ pub struct DetectionConfig {
     pub yara_disabled_rules: Vec<String>,
     pub data_dir: Option<PathBuf>,
     pub location_confirmed: bool,
+    pub threatfox_url: String,
+    pub urlhaus_url: String,
+    pub virusshare: bool,
 }
 
 impl Default for DetectionConfig {
@@ -63,6 +73,9 @@ impl Default for DetectionConfig {
             yara_disabled_rules: vec![],
             data_dir: None,
             location_confirmed: false,
+            threatfox_url: "https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/full.csv.zip".into(),
+            urlhaus_url: "https://urlhaus-api.abuse.ch/v1/payloads/recent/".into(),
+            virusshare: false,
         }
     }
 }
@@ -95,6 +108,9 @@ pub struct DbManifest {
     pub yara_rules: usize,
     pub yara_rejected: usize,
     pub yara_repos: Vec<RepoInfo>,
+    pub advisory_count: usize,
+    pub virusshare_count: u64,
+    pub virusshare_lists: BTreeSet<u32>,
 }
 
 impl DbManifest {
@@ -141,7 +157,16 @@ pub struct DbStatus {
     pub files: Vec<FileStatus>,
     pub hash_sources: Vec<String>,
     pub notice: Option<String>,
+    pub updating: bool,
+    pub progress: Option<Progress>,
     pub yara_repos: Vec<RepoInfo>,
+    pub advisory_count: usize,
+    pub virusshare_enabled: bool,
+    pub virusshare_count: u64,
+    pub virusshare_lists: usize,
+    pub virusshare_total_lists: u32,
+    pub virusshare_next: Option<u32>,
+    pub virusshare_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -157,6 +182,73 @@ pub fn manifest_path(home: &Home) -> PathBuf {
 
 fn lock_path(home: &Home) -> PathBuf {
     home.secure_path("db-update.lock")
+}
+
+fn progress_path(home: &Home) -> PathBuf {
+    home.secure_path("db-progress.json")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Progress {
+    pub step: String,
+    pub done: u64,
+    pub total: Option<u64>,
+}
+
+struct Meter {
+    path: PathBuf,
+    now: Progress,
+    written: Option<Instant>,
+}
+
+const METER_EVERY: Duration = Duration::from_millis(700);
+
+thread_local! {
+    static METER: RefCell<Option<Meter>> = const { RefCell::new(None) };
+}
+
+struct MeterGuard;
+
+impl MeterGuard {
+    fn start(home: &Home) -> Self {
+        let path = progress_path(home);
+        METER.with_borrow_mut(|m| *m = Some(Meter { path, now: Progress::default(), written: None }));
+        meter_step("starting");
+        Self
+    }
+}
+
+impl Drop for MeterGuard {
+    fn drop(&mut self) {
+        if let Some(m) = METER.with_borrow_mut(Option::take) {
+            let _ = fs::remove_file(m.path);
+        }
+    }
+}
+
+fn meter_step(step: &str) {
+    METER.with_borrow_mut(|m| {
+        if let Some(m) = m {
+            m.now = Progress { step: step.into(), done: 0, total: None };
+            m.written = Some(Instant::now());
+            let _ = write_json_atomic(&m.path, &m.now);
+        }
+    });
+}
+
+fn meter_bytes(done: u64, total: Option<u64>) {
+    METER.with_borrow_mut(|m| {
+        if let Some(m) = m {
+            let first = m.now.done == 0;
+            m.now.done = done;
+            m.now.total = total;
+            if first || m.written.is_none_or(|t| t.elapsed() >= METER_EVERY) {
+                m.written = Some(Instant::now());
+                let _ = write_json_atomic(&m.path, &m.now);
+            }
+        }
+    });
 }
 
 pub fn db_dir(home: &Home, cfg: &DetectionConfig) -> PathBuf {
@@ -177,17 +269,45 @@ fn unix_millis() -> u64 {
 
 struct UpdateLock(PathBuf);
 
+const LOCK_MAX_AGE: Duration = Duration::from_secs(3 * 3600);
+
+fn lock_holder_alive(pid: u32) -> bool {
+    if pid == 0 || !crate::platform::process_alive(pid) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::image_path(pid).is_none_or(|p| {
+            p.file_stem().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("dwarpal"))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+fn lock_is_live(path: &Path) -> bool {
+    let fresh = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age <= LOCK_MAX_AGE);
+    let pid = fs::read_to_string(path).ok().and_then(|t| t.trim().parse::<u32>().ok());
+    fresh && pid.is_some_and(lock_holder_alive)
+}
+
+pub fn update_running(home: &Home) -> bool {
+    lock_is_live(&lock_path(home))
+}
+
 impl UpdateLock {
     fn take(home: &Home) -> Result<Self> {
         let path = lock_path(home);
         if !home.is_hardened() {
             fs::create_dir_all(home.secure_root())?;
         }
-        let stale = fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > Duration::from_secs(3 * 3600));
+        let stale = path.exists() && !lock_is_live(&path);
         if stale {
             let _ = fs::remove_file(&path);
         }
@@ -237,16 +357,20 @@ fn file_intact(dir: &Path, rec: &FileRecord, name: &str) -> bool {
 pub struct Loaded {
     pub hashes: Option<Arc<HashDb>>,
     pub yara: Option<Arc<YaraRules>>,
+    pub advisory: Option<Arc<HashDb>>,
+    pub virusshare: Option<Arc<Md5List>>,
     pub version: u64,
 }
 
-type CacheKey = (PathBuf, PathBuf, u64, bool, bool, u64, u64, Vec<String>);
+type CacheKey = (PathBuf, PathBuf, u64, bool, bool, bool, u64, u64, Vec<String>);
 
 #[derive(Default)]
 struct CacheSlot {
     key: Option<CacheKey>,
     hashes: Weak<HashDb>,
     yara: Weak<YaraRules>,
+    advisory: Weak<HashDb>,
+    virusshare: Weak<Md5List>,
 }
 
 static CACHE: Mutex<Option<CacheSlot>> = Mutex::new(None);
@@ -263,6 +387,7 @@ pub fn load(home: &Home, cfg: &DetectionConfig) -> Loaded {
         manifest.version,
         cfg.hashes,
         cfg.yara,
+        cfg.virusshare,
         cfg.yara_max_bytes,
         cfg.yara_timeout_ms,
         cfg.yara_disabled_rules.clone(),
@@ -274,21 +399,39 @@ pub fn load(home: &Home, cfg: &DetectionConfig) -> Loaded {
         let yara = slot.yara.upgrade();
         let hashes_ok = !cfg.hashes || hashes.is_some() || !manifest.files.contains_key(HASHES_FILE);
         let yara_ok = !cfg.yara || yara.is_some() || !manifest.files.contains_key(RULES_FILE);
-        if hashes_ok && yara_ok {
-            return Loaded { hashes, yara, version: manifest.version };
+        let advisory = slot.advisory.upgrade();
+        let virusshare = slot.virusshare.upgrade();
+        let advisory_ok = !cfg.hashes || advisory.is_some() || !manifest.files.contains_key(ADVISORY_FILE);
+        let virusshare_ok = !cfg.virusshare || virusshare.is_some() || !manifest.files.contains_key(VIRUSSHARE_FILE);
+        if hashes_ok && yara_ok && advisory_ok && virusshare_ok {
+            return Loaded { hashes, yara, advisory, virusshare, version: manifest.version };
         }
     }
-    let hashes = if cfg.hashes { load_hashes(&dir, &manifest) } else { None };
+    let hashes = if cfg.hashes { load_hashes(&dir, &manifest, HASHES_FILE) } else { None };
+    let advisory = if cfg.hashes { load_hashes(&dir, &manifest, ADVISORY_FILE) } else { None };
+    let virusshare = if cfg.virusshare { load_virusshare(&dir, &manifest) } else { None };
     let yara = if cfg.yara { load_yara(&dir, &manifest, cfg) } else { None };
     slot.key = Some(key);
     slot.hashes = hashes.as_ref().map(Arc::downgrade).unwrap_or_default();
     slot.yara = yara.as_ref().map(Arc::downgrade).unwrap_or_default();
-    Loaded { hashes, yara, version: manifest.version }
+    slot.advisory = advisory.as_ref().map(Arc::downgrade).unwrap_or_default();
+    slot.virusshare = virusshare.as_ref().map(Arc::downgrade).unwrap_or_default();
+    Loaded { hashes, yara, advisory, virusshare, version: manifest.version }
 }
 
-fn load_hashes(dir: &Path, manifest: &DbManifest) -> Option<Arc<HashDb>> {
-    let data = verified_read(dir, manifest, HASHES_FILE)?;
-    match HashDb::from_bytes(&dir.join(HASHES_FILE), &data) {
+fn load_virusshare(dir: &Path, manifest: &DbManifest) -> Option<Arc<Md5List>> {
+    let rec = manifest.files.get(VIRUSSHARE_FILE)?;
+    let path = dir.join(VIRUSSHARE_FILE);
+    if fs::metadata(&path).ok()?.len() != rec.size {
+        log::warn!("{} does not match its manifest; ignoring it", path.display());
+        return None;
+    }
+    Md5List::open(&path).map_err(|e| log::warn!("VirusShare list unreadable: {e:#}")).ok().map(Arc::new)
+}
+
+fn load_hashes(dir: &Path, manifest: &DbManifest, name: &str) -> Option<Arc<HashDb>> {
+    let data = verified_read(dir, manifest, name)?;
+    match HashDb::from_bytes(&dir.join(name), &data) {
         Ok(db) if !db.is_empty() => Some(Arc::new(db)),
         Ok(_) => None,
         Err(e) => {
@@ -384,10 +527,37 @@ fn in_about(secs: u64) -> String {
 }
 
 fn download_bytes(url: &str, cap: u64) -> Result<(Vec<u8>, String)> {
-    let resp = call(agent().get(url))?;
+    fetch_bytes(agent().get(url), cap)
+}
+
+fn download_with_key(url: &str, key: &str, cap: u64) -> Result<Vec<u8>> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(30))
+        .timeout_read(Duration::from_secs(90))
+        .user_agent("Dwarpal-Detection")
+        .redirects(0)
+        .build();
+    fetch_bytes(agent.get(url).set("Auth-Key", key), cap).map(|(d, _)| d)
+}
+
+fn fetch_bytes(req: ureq::Request, cap: u64) -> Result<(Vec<u8>, String)> {
+    let resp = call(req)?;
     let final_url = resp.get_url().to_string();
+    let total = resp.header("Content-Length").and_then(|v| v.parse().ok());
     let mut data = Vec::new();
-    resp.into_reader().take(cap + 1).read_to_end(&mut data)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut reader = resp.into_reader().take(cap + 1);
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                data.extend_from_slice(&buf[..n]);
+                meter_bytes(data.len() as u64, total);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     if data.len() as u64 > cap {
         bail!("download is larger than {} MB", cap / (1024 * 1024));
     }
@@ -464,6 +634,7 @@ fn download_to(url: &str, dest: &Path, cap: u64, progress: &mut dyn FnMut(&str))
                 Ok(n) => {
                     out.write_all(&buf[..n])?;
                     done += n as u64;
+                    meter_bytes(done, total);
                     if done > cap {
                         bail!("download is larger than {} MB", cap / (1024 * 1024));
                     }
@@ -522,6 +693,69 @@ fn record(dir: &Path, name: &str, data: &[u8]) -> Result<FileRecord> {
     Ok(FileRecord { sha256: sha256_bytes(data), size: data.len() as u64 })
 }
 
+fn failed(name: &str, e: &anyhow::Error, key: &str) -> String {
+    match rate_limited(e) {
+        Some(_) => format!("{name}: failed (abuse.ch is limiting downloads right now; Dwarpal tries again later)"),
+        None => format!("{name}: failed ({})", redact(&format!("{e:#}"), key)),
+    }
+}
+
+fn more_from_abuse_ch(
+    dir: &Path,
+    cfg: &DetectionConfig,
+    key: &str,
+    manifest: &mut DbManifest,
+    sources: &mut Vec<String>,
+    fresh: &mut Vec<Entry>,
+    progress: &mut dyn FnMut(&str),
+) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let mut unsure = Vec::new();
+    if let Some(url) = resolve_url(&cfg.threatfox_url, key).filter(|u| !u.is_empty()) {
+        meter_step("threatfox");
+        progress("Downloading ThreatFox hashes");
+        match download_bytes(&url, MAX_SMALL_FEED).and_then(|(d, _)| bazaar::parse_threatfox(&d)) {
+            Ok(t) => {
+                sources.push(format!("ThreatFox: {} hashes, and {} that only warn", t.confirmed.len(), t.unsure.len()));
+                let known: std::collections::HashSet<[u8; 32]> = fresh.iter().map(|e| e.sha256).collect();
+                fresh.extend(t.confirmed.into_iter().filter(|e| !known.contains(&e.sha256)));
+                unsure.extend(t.unsure);
+            }
+            Err(e) => sources.push(failed("ThreatFox", &e, key)),
+        }
+    }
+    if !cfg.urlhaus_url.is_empty() {
+        meter_step("urlhaus");
+        progress("Downloading the newest URLhaus files list");
+        match download_with_key(&cfg.urlhaus_url, key, MAX_SMALL_FEED).and_then(|d| bazaar::parse_urlhaus(&d)) {
+            Ok(list) => {
+                sources.push(format!("URLhaus: {} hashes that only warn", list.len()));
+                unsure.extend(list);
+            }
+            Err(e) => sources.push(failed("URLhaus", &e, key)),
+        }
+    }
+    if unsure.is_empty() {
+        return false;
+    }
+    let old = verified_read(dir, manifest, ADVISORY_FILE).and_then(|d| hashdb::decode_entries(&d).ok());
+    unsure.extend(old.unwrap_or_default());
+    unsure.truncate(MAX_ADVISORY);
+    let bytes = hashdb::encode(unsure);
+    match store(dir, manifest, ADVISORY_FILE, &bytes) {
+        Ok(changed) => {
+            manifest.advisory_count = hashdb::count_in(&bytes);
+            changed
+        }
+        Err(e) => {
+            log::warn!("could not save the warning list: {e:#}");
+            false
+        }
+    }
+}
+
 struct HashOutcome {
     count: usize,
     added: usize,
@@ -558,10 +792,12 @@ fn update_hashes(
         ),
         Some(url) if !main_url.is_empty() => {
             let shown = redact(&url, key);
+            meter_step(if full_due { "hashes" } else { "recent" });
             progress(&format!("Downloading MalwareBazaar {} list", if full_due { "full" } else { "recent" }));
             let result = if full_due {
                 let part = dir.join(PART_FILE);
                 let r = download_to(&url, &part, MAX_FULL_FEED, progress).and_then(|_| {
+                    meter_step("reading");
                     progress("  reading hashes");
                     bazaar::parse_any(File::open(&part)?, &mut fresh, cfg.max_hashes)
                 });
@@ -602,6 +838,7 @@ fn update_hashes(
     for feed in &cfg.extra_hash_feeds {
         let Some(url) = resolve_url(feed, key) else { continue };
         let shown = redact(&url, key);
+        meter_step("extra");
         progress(&format!("Downloading {shown}"));
         match download_bytes(&url, MAX_SMALL_FEED)
             .and_then(|(d, _)| bazaar::parse_any(Cursor::new(d), &mut fresh, cfg.max_hashes))
@@ -621,6 +858,7 @@ fn update_hashes(
         manifest.hash_sources = sources;
         return Ok(None);
     }
+    let advisory_changed = more_from_abuse_ch(dir, cfg, key, manifest, &mut sources, &mut fresh, progress);
     let mut merged = if full { Vec::new() } else { existing.unwrap_or_default() };
     let before = merged.len();
     merged.extend(fresh);
@@ -628,13 +866,14 @@ fn update_hashes(
         let cut = merged.len() - cfg.max_hashes;
         merged.drain(..cut);
     }
+    meter_step("reading");
     progress(&format!("Writing {} hashes", merged.len()));
     let bytes = hashdb::encode(merged);
     let count = hashdb::count_in(&bytes);
     if count == 0 {
         bail!("the downloaded hash lists contained no usable hashes");
     }
-    let changed = store(dir, manifest, HASHES_FILE, &bytes)?;
+    let changed = store(dir, manifest, HASHES_FILE, &bytes)? | advisory_changed;
     let added = if full { count.saturating_sub(had) } else { count.saturating_sub(before) };
     Ok(Some(HashOutcome { count, added, full, changed, sources }))
 }
@@ -683,8 +922,10 @@ fn update_yara(
     manifest: &mut DbManifest,
     progress: &mut dyn FnMut(&str),
 ) -> Result<YaraOutcome> {
+    meter_step("rules");
     progress("Downloading YARA Forge core rules");
     let (zip, final_url) = download_bytes(&cfg.yara_url, MAX_RULE_PACK)?;
+    meter_step("checking");
     let release_from_url = release_tag(&final_url);
     let source = extract_rules(&zip)?;
     let release = pack_date(&source).or(release_from_url);
@@ -740,11 +981,12 @@ pub fn update(home: &Home, cfg: &DetectionConfig, progress: &mut dyn FnMut(&str)
     let dir = db_dir(home, cfg);
     require_db_write(home, &dir)?;
     let _lock = UpdateLock::take(home)?;
+    let _meter = MeterGuard::start(home);
     let _pinned = pin_db_dir(&dir)?;
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut manifest = DbManifest::load(home);
     if manifest.dir.as_deref().is_some_and(|d| d != dir) {
-        manifest.files.clear();
+        forget_files(&mut manifest);
     }
     manifest.dir = Some(dir.clone());
     manifest.last_attempt_unix = unix_now();
@@ -808,6 +1050,165 @@ pub fn update(home: &Home, cfg: &DetectionConfig, progress: &mut dyn FnMut(&str)
     Ok(report)
 }
 
+fn forget_files(manifest: &mut DbManifest) {
+    manifest.files.clear();
+    forget_virusshare(manifest);
+    manifest.advisory_count = 0;
+}
+
+fn forget_virusshare(manifest: &mut DbManifest) {
+    manifest.files.remove(VIRUSSHARE_FILE);
+    manifest.virusshare_count = 0;
+    manifest.virusshare_lists.clear();
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ImportReport {
+    pub lists: usize,
+    pub added: u64,
+    pub total: u64,
+    pub skipped: Vec<String>,
+}
+
+fn list_number(path: &Path) -> Option<u32> {
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let rest = name.strip_prefix("virusshare_")?;
+    let stem = rest.strip_suffix(".md5").or_else(|| rest.strip_suffix(".md5.txt"))?;
+    let digits: String = stem.chars().take_while(char::is_ascii_digit).collect();
+    let tail = &stem[digits.len()..];
+    let copy = tail.trim().strip_prefix('(').and_then(|t| t.strip_suffix(')'));
+    let plain = tail.is_empty() || copy.is_some_and(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()));
+    (digits.len() == 5 && plain).then(|| digits.parse().ok()).flatten()
+}
+
+fn find_lists(paths: &[PathBuf]) -> Result<BTreeMap<u32, PathBuf>> {
+    let mut found = BTreeMap::new();
+    for p in paths {
+        if p.is_dir() {
+            for e in fs::read_dir(p).with_context(|| format!("opening {}", p.display()))?.flatten() {
+                let path = e.path();
+                if let Some(n) = list_number(&path).filter(|_| path.is_file()) {
+                    found.insert(n, path);
+                }
+            }
+        } else if p.is_file() {
+            let n = list_number(p).with_context(|| {
+                format!("{} is not a VirusShare list; they are named like VirusShare_00519.md5", p.display())
+            })?;
+            found.insert(n, p.clone());
+        } else {
+            bail!("{} does not exist", p.display());
+        }
+    }
+    if found.is_empty() {
+        bail!("no VirusShare lists found there; they are named like VirusShare_00519.md5");
+    }
+    Ok(found)
+}
+
+pub fn import_virusshare(home: &Home, paths: &[PathBuf], progress: &mut dyn FnMut(&str)) -> Result<ImportReport> {
+    let lists = find_lists(paths)?;
+    let mut cfg = home.load_config()?;
+    let dir = db_dir(home, &cfg.detection);
+    require_db_write(home, &dir)?;
+    if !cfg.detection.location_confirmed {
+        bail!("choose a folder for the detection database first");
+    }
+    let _lock = UpdateLock::take(home)?;
+    let _meter = MeterGuard::start(home);
+    let _pinned = pin_db_dir(&dir)?;
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut manifest = DbManifest::load(home);
+    if manifest.dir.as_deref().is_some_and(|d| !same_dir(d, &dir)) {
+        forget_files(&mut manifest);
+    }
+    let old = load_virusshare(&dir, &manifest);
+    if old.is_none() {
+        forget_virusshare(&mut manifest);
+    }
+    let bytes: u64 = lists.values().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
+    let kept = old.as_ref().map_or(0, |o| o.len() as u64) * md5list::BYTES_PER_HASH;
+    location::check_location_for(&dir, bytes / 32 * md5list::WORK_BYTES_PER_HASH + kept + 32 * 1024 * 1024)?;
+    meter_step("importing");
+    progress(&format!("Reading {} VirusShare list{}", lists.len(), if lists.len() == 1 { "" } else { "s" }));
+    let mut report = ImportReport::default();
+    let mut builder = md5list::Builder::new(&dir)?;
+    let mut done = 0;
+    for (n, path) in &lists {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let outcome = if size > MAX_LIST_FILE {
+            Err(anyhow::anyhow!("it is too large"))
+        } else {
+            File::open(path).map_err(anyhow::Error::from).and_then(|f| builder.add_text(f))
+        };
+        match outcome {
+            Ok(0) => report.skipped.push(format!("{name}: no hashes in it")),
+            Ok(_) => {
+                report.lists += 1;
+                manifest.virusshare_lists.insert(*n);
+            }
+            Err(e) => bail!("could not read {name}: {e:#}"),
+        }
+        done += size;
+        meter_bytes(done, Some(bytes));
+    }
+    if report.lists == 0 {
+        bail!("none of the files contain hashes; download them again from virusshare.com/hashes");
+    }
+    meter_step("saving");
+    progress("Sorting and saving the list");
+    let part = dir.join(format!(".{VIRUSSHARE_FILE}.part"));
+    let saved = builder.finish(old.as_deref(), &part).and_then(|total| {
+        let rec = FileRecord { sha256: sha256_file(&part)?, size: fs::metadata(&part)?.len() };
+        let dest = dir.join(VIRUSSHARE_FILE);
+        crate::util::clear_readonly(&dest);
+        fs::rename(&part, &dest).with_context(|| format!("placing {}", dest.display()))?;
+        Ok((total, rec))
+    });
+    let (total, rec) = match saved {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_file(&part);
+            return Err(e);
+        }
+    };
+    report.total = total;
+    report.added = total.saturating_sub(old.as_ref().map_or(0, |o| o.len() as u64));
+    manifest.files.insert(VIRUSSHARE_FILE.into(), rec);
+    manifest.dir = Some(dir);
+    manifest.virusshare_count = total;
+    manifest.bump();
+    manifest.save(home)?;
+    if !cfg.detection.virusshare {
+        cfg.detection.virusshare = true;
+        home.save_config(&cfg)?;
+    }
+    Ok(report)
+}
+
+pub fn remove_virusshare(home: &Home) -> Result<()> {
+    let mut cfg = home.load_config()?;
+    let dir = db_dir(home, &cfg.detection);
+    require_db_write(home, &dir)?;
+    let _lock = UpdateLock::take(home)?;
+    let _pinned = pin_db_dir(&dir)?;
+    let mut manifest = DbManifest::load(home);
+    forget_virusshare(&mut manifest);
+    manifest.bump();
+    manifest.save(home)?;
+    if cfg.detection.virusshare {
+        cfg.detection.virusshare = false;
+        home.save_config(&cfg)?;
+    }
+    let path = dir.join(VIRUSSHARE_FILE);
+    if path.is_file() {
+        crate::util::clear_readonly(&path);
+        fs::remove_file(&path).with_context(|| format!("deleting {}", path.display()))?;
+    }
+    Ok(())
+}
+
 pub fn status(home: &Home, cfg: &DetectionConfig, verify: bool) -> DbStatus {
     let manifest = DbManifest::load(home);
     let dir = db_dir(home, cfg);
@@ -820,6 +1221,7 @@ pub fn status(home: &Home, cfg: &DetectionConfig, verify: bool) -> DbStatus {
             intact: if verify { file_intact(&dir, rec, name) } else { dir.join(name).is_file() },
         })
         .collect();
+    let updating = update_running(home);
     let free = location::free_bytes(&dir).or_else(|| dir.parent().and_then(location::free_bytes));
     DbStatus {
         dir: dir.clone(),
@@ -842,7 +1244,16 @@ pub fn status(home: &Home, cfg: &DetectionConfig, verify: bool) -> DbStatus {
         files,
         hash_sources: manifest.hash_sources.clone(),
         notice: manifest.hash_notice.clone(),
+        updating,
+        progress: if updating { read_json(&progress_path(home)).ok() } else { None },
         yara_repos: manifest.yara_repos.clone(),
+        advisory_count: manifest.advisory_count,
+        virusshare_enabled: cfg.virusshare,
+        virusshare_count: manifest.virusshare_count,
+        virusshare_lists: manifest.virusshare_lists.len(),
+        virusshare_total_lists: VIRUSSHARE_LISTS,
+        virusshare_next: (0..VIRUSSHARE_LISTS).rev().find(|n| !manifest.virusshare_lists.contains(n)),
+        virusshare_bytes: manifest.files.get(VIRUSSHARE_FILE).map_or(0, |r| r.size),
     }
 }
 
@@ -891,6 +1302,9 @@ pub fn relocate(home: &Home, new_dir: &Path) -> Result<()> {
         if !file_intact(&old, &rec, &name) {
             log::warn!("{} does not match the manifest; it will be downloaded again", src.display());
             manifest.files.remove(&name);
+            if name == VIRUSSHARE_FILE {
+                forget_virusshare(&mut manifest);
+            }
             continue;
         }
         let tmp = target.join(format!(".{name}.moving"));
@@ -921,6 +1335,7 @@ pub fn relocate(home: &Home, new_dir: &Path) -> Result<()> {
             let _ = fs::remove_file(&p);
         }
     }
+    md5list::remove_leftovers(&old);
     let _ = fs::remove_dir(&old);
     Ok(())
 }
@@ -957,6 +1372,7 @@ fn fall_back_to_recent(
         return;
     };
     let shown = redact(&url, key);
+    meter_step("recent");
     progress("  abuse.ch is limiting downloads right now; getting the recent list instead");
     match download_bytes(&url, MAX_SMALL_FEED).and_then(|(d, _)| bazaar::parse_any(Cursor::new(d), fresh, cfg.max_hashes)) {
         Ok(n) => {
@@ -1306,6 +1722,145 @@ mod tests {
         assert!(DbManifest::load(&home).updated.is_some());
     }
 
+    fn listed_reason(v: crate::detection::Verdict) -> String {
+        assert!(!matches!(v, crate::detection::Verdict::Malicious { .. }));
+        v.listed_only().unwrap_or_else(|| panic!("{v:?}")).to_string()
+    }
+
+    #[test]
+    fn a_virusshare_match_only_warns_and_only_when_switched_on() {
+        use crate::detection::{Scanner, Verdict};
+        let (t, home) = home();
+        let mut cfg = Config::default();
+        cfg.detection.yara = false;
+        cfg.detection.location_confirmed = true;
+        home.save_config(&cfg).unwrap();
+        let sample = vec![0x5au8; 4096];
+        let sample_file = t.path().join("sample.dat");
+        fs::write(&sample_file, &sample).unwrap();
+        let from = t.path().join("Downloads");
+        fs::create_dir_all(&from).unwrap();
+        let line = hex::encode(md5list::md5_bytes(&sample));
+        fs::write(from.join("VirusShare_00519.md5"), format!("# list\n{line}\n")).unwrap();
+        fs::write(from.join("VirusShare_00518 (1).md5"), "<html>try again</html>").unwrap();
+        fs::write(from.join("setup.md5"), format!("{}\n", hex::encode(md5list::md5_bytes(b"x")))).unwrap();
+        assert!(import_virusshare(&home, &[from.join("setup.md5")], &mut |_| {}).is_err());
+        let r = import_virusshare(&home, std::slice::from_ref(&from), &mut |_| {}).unwrap();
+        assert_eq!((r.lists, r.added, r.total, r.skipped.len()), (1, 1, 1, 1));
+        let mut saved = home.load_config().unwrap();
+        assert!(saved.detection.virusshare);
+        let s = status(&home, &saved.detection, true);
+        assert_eq!((s.virusshare_lists, s.virusshare_count, s.virusshare_next), (1, 1, Some(518)));
+        assert!(s.files.iter().all(|f| f.intact) && s.progress.is_none() && !s.updating);
+
+        let scanner = Scanner::new(&home, &saved).unwrap();
+        assert!(listed_reason(scanner.scan_file(&sample_file).unwrap()).contains("VirusShare"));
+        assert!(matches!(scanner.scan_bytes(Path::new("b"), &[1u8; 4096]), Verdict::Clean));
+        let mut small = saved.clone();
+        small.max_scan_bytes = 100;
+        let big_file = Scanner::new(&home, &small).unwrap().scan_file(&sample_file).unwrap();
+        assert!(listed_reason(big_file).contains("VirusShare"));
+        saved.detection.virusshare = false;
+        assert!(matches!(Scanner::new(&home, &saved).unwrap().scan_file(&sample_file).unwrap(), Verdict::Clean));
+
+        let target = t.path().join("Moved");
+        relocate(&home, &target).unwrap();
+        assert!(target.join(VIRUSSHARE_FILE).is_file());
+        let moved = home.load_config().unwrap();
+        assert!(load(&home, &moved.detection).virusshare.is_some());
+        remove_virusshare(&home).unwrap();
+        assert!(!target.join(VIRUSSHARE_FILE).exists());
+        let after = home.load_config().unwrap();
+        assert!(!after.detection.virusshare);
+        assert_eq!(status(&home, &after.detection, false).virusshare_count, 0);
+    }
+
+    #[test]
+    fn only_virusshare_file_names_are_accepted() {
+        let n = |s: &str| list_number(Path::new(s));
+        assert_eq!(n("VirusShare_00000.md5"), Some(0));
+        assert_eq!(n("virusshare_00519 (2).MD5"), Some(519));
+        assert_eq!(n("VirusShare_00012.md5.txt"), Some(12));
+        assert_eq!(n("VirusShare_0001.md5"), None);
+        assert_eq!(n("VirusShare_00001x.md5"), None);
+        assert_eq!(n("VirusShare_00001.zip"), None);
+        assert_eq!(n("setup.exe.md5"), None);
+    }
+
+    #[test]
+    fn threatfox_and_urlhaus_join_the_update_with_a_key() {
+        use crate::detection::{Scanner, Verdict};
+        let (_t, home) = home();
+        let sha = |b: &[u8]| sha256_bytes(b);
+        let (sure, unsure, seen) = (vec![1u8; 512], vec![2u8; 512], vec![3u8; 512]);
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let bazaar = leak(format!("# \"sha256_hash\",\"signature\"\n\"{}\", \"Lumma\"\n", "a".repeat(64)));
+        let fox = leak(format!(
+            "# \"ioc_value\",\"ioc_type\",\"malware_printable\",\"confidence_level\"\n\"{}\", \"sha256_hash\", \"Remcos\", \"100\"\n\"{}\", \"sha256_hash\", \"Vidar\", \"50\"\n",
+            sha(&sure),
+            sha(&unsure)
+        ));
+        let haus = leak(format!(
+            r#"{{"query_status":"ok","payloads":[{{"sha256_hash":"{}","file_type":"exe","signature":"Mozi"}}]}}"#,
+            sha(&seen)
+        ));
+        let mut cfg = Config::default();
+        let url = serve(bazaar, 2);
+        cfg.detection = DetectionConfig {
+            yara: false,
+            abuse_ch_auth_key: "testkey".into(),
+            hash_full_url: url.clone(),
+            hash_recent_url: url,
+            threatfox_url: serve(fox, 2),
+            urlhaus_url: serve(haus, 1),
+            ..Default::default()
+        };
+        let r = update(&home, &cfg.detection, &mut |_| {}).unwrap();
+        assert_eq!(r.hashes, 2, "{:?}", r.notes);
+        assert_eq!(DbManifest::load(&home).advisory_count, 2);
+        let scanner = Scanner::new(&home, &cfg).unwrap();
+        match scanner.scan_bytes(Path::new("a"), &sure) {
+            Verdict::Malicious { threat } => assert_eq!(threat, "ThreatFox.Remcos"),
+            v => panic!("{v:?}"),
+        }
+        assert!(listed_reason(scanner.scan_bytes(Path::new("a"), &unsure)).contains("ThreatFox.Vidar"));
+        assert!(listed_reason(scanner.scan_bytes(Path::new("a"), &seen)).contains("URLhaus.Mozi"));
+        let again = update(&home, &cfg.detection, &mut |_| {}).unwrap();
+        assert!(again.notes.iter().any(|n| n.starts_with("URLhaus: failed")), "{:?}", again.notes);
+        assert!(!again.notes.iter().any(|n| n.contains("testkey")));
+        assert_eq!(DbManifest::load(&home).advisory_count, 2);
+    }
+
+    #[test]
+    fn a_running_download_reports_how_much_is_done() {
+        let (_t, home) = home();
+        let cfg = DetectionConfig::default();
+        let lock = UpdateLock::take(&home).unwrap();
+        let meter = MeterGuard::start(&home);
+        meter_step("hashes");
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let (url, _) = serve_choppy(vec![body.clone()], 200_000, usize::MAX);
+        METER.with_borrow_mut(|m| m.as_mut().unwrap().written = None);
+        download_to(&url, &home.root.join("x.part"), MAX_FULL_FEED, &mut |_| {}).unwrap();
+        let p = status(&home, &cfg, false).progress.unwrap();
+        assert_eq!((p.step.as_str(), p.total), ("hashes", Some(300_000)));
+        assert!(p.done > 0 && p.done <= 300_000);
+        let last = METER.with_borrow(|m| m.as_ref().unwrap().now.clone());
+        assert_eq!(last.done, 300_000);
+        drop(meter);
+        assert!(!progress_path(&home).exists());
+        assert!(status(&home, &cfg, false).progress.is_none());
+        drop(lock);
+    }
+
+    #[test]
+    fn progress_left_by_a_crash_is_ignored() {
+        let (_t, home) = home();
+        fs::create_dir_all(home.secure_root()).unwrap();
+        fs::write(progress_path(&home), r#"{"step":"hashes","done":5,"total":9}"#).unwrap();
+        assert!(status(&home, &DetectionConfig::default(), false).progress.is_none());
+    }
+
     #[test]
     fn lock_is_exclusive() {
         let (_t, home) = home();
@@ -1313,6 +1868,35 @@ mod tests {
         assert!(UpdateLock::take(&home).is_err());
         drop(a);
         assert!(UpdateLock::take(&home).is_ok());
+    }
+
+    #[test]
+    fn a_running_update_is_seen_by_a_restarted_app() {
+        let (_t, home) = home();
+        assert!(!update_running(&home));
+        let held = UpdateLock::take(&home).unwrap();
+        assert!(update_running(&home));
+        assert!(status(&home, &DetectionConfig::default(), false).updating);
+        drop(held);
+        assert!(!update_running(&home));
+    }
+
+    #[test]
+    fn a_lock_left_by_a_crashed_update_does_not_block() {
+        let (_t, home) = home();
+        fs::create_dir_all(home.secure_root()).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        fs::write(lock_path(&home), gone.to_string()).unwrap();
+        assert!(!update_running(&home));
+        assert!(UpdateLock::take(&home).is_ok());
+        fs::write(lock_path(&home), "not a pid").unwrap();
+        assert!(!update_running(&home));
     }
 
     #[test]

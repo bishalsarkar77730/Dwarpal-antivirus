@@ -104,29 +104,38 @@ const T = {
     "sh.heal.on": "{files} in {folders}",
     "sh.heal.none": "No folders yet",
     "sh.ransom": "Ransomware",
-    "sh.ransom.on": "Decoy files in place",
+    "sh.ransom.none": "No decoy files placed yet",
+    "sh.ransom.damaged": "{n} of {total} decoy files intact",
     "sh.stealer": "Password theft",
-    "sh.stealer.on": "Watching saved passwords and keys",
+    "sh.stealer.partial": "Guarding only {n} of {total} files",
+    "sh.stealer.none": "No saved passwords or keys found",
     "sh.stealer.service": "Needs the Dwarpal service",
     "sh.startup": "Startup programs",
-    "sh.startup.on": "Watching for new ones",
+    "sh.startup.on": "{n} known · checked {when}",
+    "sh.startup.first": "First check not finished yet",
     "sh.usb": "USB drives",
-    "sh.usb.insert": "Checked when plugged in",
+    "sh.usb.insert": "Checked when plugged in · none so far",
+    "sh.usb.manual": "Checked only when you ask · none so far",
+    "sh.usb.last": "{drive} checked {when} · {threats}",
     "sh.camera": "Camera and microphone",
     "sh.camera.unknown": "Alerts for unknown apps",
     "sh.camera.all": "Alerts for every app",
+    "sh.camera.last": "Last used by {app} · {when}",
     "sh.clipboard": "Clipboard",
-    "sh.clipboard.on": "Watching for swapped details",
+    "sh.clipboard.on": "No swaps found · on since {when}",
+    "sh.clipboard.off": "Not running yet",
     "sh.remote": "Remote access scam alert",
-    "sh.remote.on": "Watching for remote control",
+    "sh.remote.on": "No one is connected",
+    "sh.remote.wait": "Not running yet",
     "sh.remote.connected": "{tool} is connected",
     "sh.web": "Web Shield",
-    "sh.web.on": "{n} dangerous sites blocked",
+    "sh.web.on": "{n} dangerous sites on the block list",
+    "sh.web.empty": "The block list is not downloaded yet",
     "sh.firewall": "Firewall",
     "sh.firewall.on": "Layer {n} · {name}",
     "sh.firewall.off": "Not managed",
     "sh.dns": "DNS",
-    "sh.dns.auto": "Automatic",
+    "sh.dns.auto": "Automatic, from your router",
     "sh.dns.locked": "{name} · locked",
     "sh.dev": "Developer guard",
     "sh.dev.clones": "Every git clone",
@@ -143,13 +152,39 @@ const T = {
     "db.disk": "{size} on disk",
     "db.update": "Update now",
     "db.updating": "Updating...",
-    "db.note": "Known-malware hashes and detection rules from public feeds. Dwarpal only downloads these lists; nothing about this PC is sent.",
+    "db.step.starting": "Starting the download",
+    "db.step.hashes": "Downloading known-malware hashes from abuse.ch",
+    "db.step.recent": "Downloading the newest malware hashes from abuse.ch",
+    "db.step.extra": "Downloading an extra hash list",
+    "db.step.threatfox": "Downloading ThreatFox hashes from abuse.ch",
+    "db.step.urlhaus": "Downloading the newest URLhaus files list from abuse.ch",
+    "db.step.importing": "Reading your VirusShare lists",
+    "db.step.saving": "Sorting and saving the VirusShare lists",
+    "db.step.reading": "Saving the hashes",
+    "db.step.rules": "Downloading detection rules",
+    "db.step.checking": "Checking the detection rules",
+    "db.progress": "{done} of {total} downloaded · {left} left",
+    "db.progress.reading": "{done} of {total} read · {left} left",
+    "db.progress.unknown": "{done} downloaded",
+    "db.progress.wait": "This can take a moment.",
+    "db.note": "Known-malware hashes and detection rules from public feeds. Dwarpal only downloads these lists; nothing about this PC is sent. The download is much bigger than the space used on disk, because Dwarpal keeps only the parts it needs to recognise malware.",
     "db.hashes": "Known-malware hashes",
-    "db.hashes.sub": "Fingerprints of known malware from MalwareBazaar by abuse.ch. Needs a free Auth-Key.",
+    "db.hashes.sub": "Fingerprints of known malware from MalwareBazaar, ThreatFox and URLhaus by abuse.ch. Needs a free Auth-Key.",
+    "db.vs": "Bigger malware list (VirusShare)",
+    "db.vs.sub": "About 43 million more fingerprints, many of them older malware. A match only shows a warning and the file is never removed automatically, because VirusShare also contains harmless files.",
+    "db.vs.none": "VirusShare doesn't allow apps to download its lists, so save them from its website in your browser. Then choose the folder you saved them in. There are {total} lists, 2 to 4 MB each. All of them take about 350 MB on this PC.",
+    "db.vs.some": "{lists} of {total} lists added · {count} fingerprints · {size} on disk",
+    "db.vs.next": "Newest list you don't have yet: {name}",
+    "db.vs.site": "Open virusshare.com",
+    "db.vs.add": "Add lists",
+    "db.vs.remove": "Remove lists",
+    "db.vs.remove.title": "Remove the VirusShare lists?",
+    "db.vs.remove.body": "This deletes {size} from the database folder. To use the lists again, add them again from the files you downloaded.",
+    "db.vs.removed": "VirusShare lists removed.",
     "db.yara": "Detection rules (YARA)",
     "db.yara.sub": "Community rules that recognise malware families. Threat names include the rule's author, as the rule license asks.",
     "db.key": "abuse.ch Auth-Key",
-    "db.key.sub": "MalwareBazaar shares its hash list only with a free key. Sign in at auth.abuse.ch (Google, GitHub and others work), copy your Auth-Key and paste it here.",
+    "db.key.sub": "abuse.ch shares its hash lists only with a free key. Sign in at auth.abuse.ch (Google, GitHub and others work), copy your Auth-Key and paste it here.",
     "db.key.saved": "Auth-Key saved.",
     "db.key.placeholder": "Paste your Auth-Key",
     "db.key.save": "Save",
@@ -468,6 +503,7 @@ const T = {
     "pr.stealer": "Password and cookie theft",
     "pr.stealer.sub": "Stops programs other than your browser from reading saved passwords, cookies, crypto wallets, SSH keys and cloud logins.",
     "pr.stealer.active": "Guarding {n} files.",
+    "pr.stealer.partial": "Guarding only {n} of {total} files. The others could not be protected.",
     "pr.stealer.blocked": "{n} blocked so far.",
     "bh.group": "Program behaviour",
     "bh.title": "Behaviour monitor",
@@ -717,6 +753,8 @@ const T = {
     "ck.l.unknown": "Couldn't check",
     "ck.attention": "Needs a look",
     "ck.fine": "Looks good",
+    "ck.optional": "Optional extras",
+    "ck.optional.sub": "Worth turning on, but they don't count toward the score.",
     "ck.unknown": "Couldn't check",
     "ck.ignored": "Ignored",
     "ck.ignored.sub": "These don't count toward the score.",
@@ -1055,6 +1093,56 @@ async function load(page, sub = null) {
   await Promise.all(jobs);
   if (here(page, sub)) renderIfDifferent();
   paintChrome();
+  watchDb();
+}
+
+function dbProgressView(ds) {
+  const p = ds.progress || {};
+  const known = p.total > 0;
+  const done = known ? Math.min(p.done || 0, p.total) : p.done || 0;
+  const pct = known ? Math.floor(done / p.total * 100) : 0;
+  return {
+    step: t(`db.step.${p.step || "starting"}`),
+    known, pct,
+    percent: known ? `${pct}%` : "",
+    detail: known ? t(p.step === "importing" ? "db.progress.reading" : "db.progress", { done: bytes(done), total: bytes(p.total), left: bytes(p.total - done) })
+      : done ? t("db.progress.unknown", { done: bytes(done) }) : t("db.progress.wait"),
+  };
+}
+function dbProgress(ds) {
+  const v = dbProgressView(ds);
+  return html`<div class="db-progress" id="dbprog">
+    <div class="db-progress-head"><span id="dbprog-step">${v.step}</span><b id="dbprog-pct">${v.percent}</b></div>
+    <div class="progress ${v.known ? "" : "indeterminate"}" id="dbprog-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${v.pct}"><i style="${v.known ? `width:${v.pct}%` : ""}"></i></div>
+    <p class="faint small" id="dbprog-detail">${v.detail}</p></div>`;
+}
+function paintDbProgress() {
+  const bar = $("#dbprog-bar");
+  if (!bar) return false;
+  const v = dbProgressView(S.dbStatus || {});
+  $("#dbprog-step").textContent = v.step;
+  $("#dbprog-pct").textContent = v.percent;
+  $("#dbprog-detail").textContent = v.detail;
+  bar.classList.toggle("indeterminate", !v.known);
+  bar.setAttribute("aria-valuenow", v.pct);
+  bar.firstElementChild.style.width = v.known ? `${v.pct}%` : "";
+  return true;
+}
+
+let DB_POLL = null;
+function watchDb() {
+  const updating = !!(S.dbStatus && S.dbStatus.updating);
+  if (DB_POLL || !(updating || Date.now() < (S.dbExpect || 0)) || S.page !== "protection") return;
+  DB_POLL = setTimeout(async () => {
+    DB_POLL = null;
+    if (S.page !== "protection") return;
+    const was = !!(S.dbStatus && S.dbStatus.updating);
+    S.dbStatus = await call("db.status").catch(() => S.dbStatus);
+    if (was && S.dbStatus && !S.dbStatus.updating) S.db = await call("db.location").catch(() => S.db);
+    const still = was && S.dbStatus && S.dbStatus.updating;
+    if (S.page === "protection" && !S.sub && !(still && paintDbProgress())) renderIfDifferent();
+    watchDb();
+  }, 1000);
 }
 
 function pageKey() {
@@ -1207,6 +1295,21 @@ function dbSetupCard() {
   </div>`;
 }
 
+function virusShareRow(ds) {
+  const have = ds.virusshare_lists || 0;
+  const total = ds.virusshare_total_lists || 0;
+  const line = have
+    ? html`${t("db.vs.some", { lists: have, total, count: (ds.virusshare_count || 0).toLocaleString(), size: bytes(ds.virusshare_bytes) })}${ds.virusshare_next != null ? html`<br>${t("db.vs.next", { name: `VirusShare_${String(ds.virusshare_next).padStart(5, "0")}.md5` })}` : ""}`
+    : t("db.vs.none", { total });
+  const off = ds.updating ? "disabled" : "";
+  return html`<div class="setting"><div class="body"><div class="title">${t("db.vs")}${adminHint()}</div><div class="sub">${t("db.vs.sub")}</div>
+    <div class="sub">${line}</div>
+    <div class="key-row"><button class="btn sm" data-act="db-lists-add" ${off}>${icon("folder")}${t("db.vs.add")}</button>
+      <button class="btn sm ghost" data-act="uri" data-uri="https://virusshare.com/hashes">${icon("link")}${t("db.vs.site")}</button>
+      ${have ? html`<button class="btn sm ghost" data-act="db-lists-remove" ${off}>${t("db.vs.remove")}</button>` : ""}</div></div>
+    ${have ? sw("detection.virusshare") : ""}</div>`;
+}
+
 function dbCard() {
   const d = S.db;
   if (!d) return html``;
@@ -1223,6 +1326,7 @@ function dbCard() {
       <button class="btn sm" data-act="db-change">${icon("folder")}${t("common.change")}</button></div></div>
     <div class="path" title="${d.dir}">${shortPath(d.dir, 90)}</div>
     <p class="faint small" style="margin-top:2px">${[size, free].filter(Boolean).join(" · ")}</p>
+    ${ds.updating ? dbProgress(ds) : ""}
     ${row({ title: t("db.hashes"), sub: t("db.hashes.sub"), key: "detection.hashes" })}
     ${showKey ? html`<div class="setting nested"><div class="body"><div class="title">${t("db.key")}</div><div class="sub">${t("db.key.sub")}</div>
       ${ds.auth_key_set && !S.keyEdit ? html`<div class="key-row"><span class="pill ok">${icon("check")}${t("db.key.saved")}</span><button class="btn sm ghost" data-act="db-key-edit">${t("common.change")}</button><button class="btn sm ghost" data-act="db-key-clear">${t("db.key.remove")}</button></div>`
@@ -1230,6 +1334,7 @@ function dbCard() {
           <button class="btn primary" data-act="db-key-save">${t("db.key.save")}</button>
           <button class="btn ghost" data-act="uri" data-uri="https://auth.abuse.ch/">${icon("link")}${t("db.key.get")}</button></div>`}</div></div>` : ""}
     ${row({ title: t("db.yara"), sub: t("db.yara.sub"), key: "detection.yara" })}
+    ${virusShareRow(ds)}
     <p class="faint small" style="margin-top:8px">${t("db.note")}</p>
     ${ds.notice && !ds.last_error ? html`<div class="callout" style="margin-top:12px">${icon("info")}<div>${ds.notice}</div></div>` : ""}
     ${ds.last_error ? html`<div class="callout warn" style="margin-top:12px">${icon("alert")}<div>${ds.last_error}</div></div>` : ""}
@@ -1492,20 +1597,43 @@ function shieldRows(st) {
   const web = st.web || {};
   const prot = st.protected || { roots: [], files: 0 };
   const run = st.running;
-  const engine = (key, onText) => !s[key] ? [t("common.off"), ""] : !run ? [t("common.paused"), ""] : [onText, "ok"];
-  const stealerState = !s["stealer.enabled"] ? [t("common.off"), ""] : !run ? [t("common.paused"), ""] : sh.stealer && sh.stealer.active ? [t("sh.stealer.on"), "ok"] : [t("sh.stealer.service"), "warn"];
+  const stealerState = !s["stealer.enabled"] ? [t("common.off"), ""] : !run ? [t("common.paused"), ""] : !(sh.stealer && sh.stealer.active) ? [t("sh.stealer.service"), "warn"]
+    : !sh.stealer.targets ? [t("sh.stealer.none"), ""] : sh.stealer.armed < sh.stealer.targets ? [t("sh.stealer.partial", { n: sh.stealer.armed, total: sh.stealer.targets }), "warn"]
+    : [tn("unit.guarded", sh.stealer.armed), "ok"];
+  const live = (key, state) => !s[key] ? [t("common.off"), ""] : !run ? [t("common.paused"), ""] : state();
+  const ransomState = () => {
+    const d = sh.tripwire || {};
+    if (!d.decoys) return [t("sh.ransom.none"), "warn"];
+    return d.intact < d.decoys ? [t("sh.ransom.damaged", { n: d.intact, total: d.decoys }), "warn"] : [tn("unit.decoy", d.decoys), "ok"];
+  };
+  const startupState = () => {
+    const p = sh.persistence || {};
+    return p.last ? [t("sh.startup.on", { n: (p.entries || 0).toLocaleString(), when: when(p.last) }), "ok"] : [t("sh.startup.first"), ""];
+  };
+  const usbState = () => {
+    const last = sh.usb && sh.usb.last;
+    if (last) return [t("sh.usb.last", { drive: last.drive, when: when(last.time), threats: tn("unit.threat", last.threats) }), last.threats ? "warn" : "ok"];
+    return [t(s["usb.scan_on_insert"] ? "sh.usb.insert" : "sh.usb.manual"), "ok"];
+  };
+  const cameraLast = sh.privacy && sh.privacy.last;
+  const cameraText = cameraLast ? t("sh.camera.last", { app: cameraLast.name || baseName(cameraLast.app), when: when(cameraLast.start) }) : t(s["privacy.alert_on"] === "all" ? "sh.camera.all" : "sh.camera.unknown");
+  const clip = sh.clipboard || {};
+  const clipState = !s["clipboard.enabled"] ? [t("common.off"), ""] : !clip.since ? [t("sh.clipboard.off"), ""] : [clip.blocked ? tn("unit.swap", clip.blocked) : t("sh.clipboard.on", { when: when(clip.since) }), "ok"];
+  const remote = st.remote || {};
+  const remoteState = !s["remote.enabled"] ? [t("common.off"), ""] : !remote.watching ? [t("sh.remote.wait"), ""]
+    : (remote.connected || []).length ? [t("sh.remote.connected", { tool: remote.connected.join(", ") }), "warn"] : [t("sh.remote.on"), "ok"];
   const projects = (st.projects || []).length;
   return [
     ["radar", t("sh.realtime"), run ? t("sh.realtime.on", { folders: tn("unit.folder", (st.watch || []).length + (st.browsers || []).length) }) : t("common.paused"), run ? "ok" : "warn", "protection"],
     ["heal", t("sh.heal"), prot.files ? t("sh.heal.on", { files: tn("unit.file", prot.files), folders: tn("unit.folder", prot.roots.length) }) : t("sh.heal.none"), prot.files ? "ok" : "", "protection"],
-    ["filelock", t("sh.ransom"), ...engine("tripwire.enabled", sh.tripwire && sh.tripwire.decoys ? tn("unit.decoy", sh.tripwire.decoys) : t("sh.ransom.on")), "protection"],
+    ["filelock", t("sh.ransom"), ...live("tripwire.enabled", ransomState), "protection"],
     ["key", t("sh.stealer"), ...stealerState, "protection"],
-    ["power", t("sh.startup"), ...engine("persistence.enabled", t("sh.startup.on")), "protection/startup"],
-    ["usb", t("sh.usb"), ...engine("usb.enabled", s["usb.scan_on_insert"] ? t("sh.usb.insert") : t("common.on")), "scan/usb"],
-    ["camera", t("sh.camera"), s["privacy.enabled"] ? t(s["privacy.alert_on"] === "all" ? "sh.camera.all" : "sh.camera.unknown") : t("common.off"), s["privacy.enabled"] ? "ok" : "", "privacy"],
-    ["clip", t("sh.clipboard"), s["clipboard.enabled"] ? (sh.clipboard && sh.clipboard.blocked ? tn("unit.swap", sh.clipboard.blocked) : t("sh.clipboard.on")) : t("common.off"), s["clipboard.enabled"] ? "ok" : "", "privacy"],
-    ["monitor", t("sh.remote"), !s["remote.enabled"] ? t("common.off") : (st.remote && st.remote.connected && st.remote.connected.length) ? t("sh.remote.connected", { tool: st.remote.connected.join(", ") }) : t("sh.remote.on"), !s["remote.enabled"] ? "" : (st.remote && st.remote.connected && st.remote.connected.length) ? "warn" : "ok", "privacy"],
-    ["lock", t("sh.web"), web.enabled ? t("sh.web.on", { n: (web.domains || 0).toLocaleString() }) : t("common.off"), web.enabled ? "ok" : "", "network"],
+    ["power", t("sh.startup"), ...live("persistence.enabled", startupState), "protection/startup"],
+    ["usb", t("sh.usb"), ...live("usb.enabled", usbState), "scan/usb"],
+    ["camera", t("sh.camera"), s["privacy.enabled"] ? cameraText : t("common.off"), s["privacy.enabled"] ? "ok" : "", "privacy"],
+    ["clip", t("sh.clipboard"), ...clipState, "privacy"],
+    ["monitor", t("sh.remote"), ...remoteState, "privacy"],
+    ["lock", t("sh.web"), !web.enabled ? t("common.off") : web.domains ? t("sh.web.on", { n: web.domains.toLocaleString() }) : t("sh.web.empty"), !web.enabled ? "" : web.domains ? "ok" : "warn", "network"],
     ["flame", t("sh.firewall"), fw.enabled ? t("sh.firewall.on", { n: fw.layer, name: t("net.fw.l" + fw.layer) }) : t("sh.firewall.off"), fw.enabled ? "ok" : "", "network"],
     ["globe", t("sh.dns"), dns.servers && dns.servers.length ? (dns.locked ? t("sh.dns.locked", { name: dns.label }) : dns.label) : t("sh.dns.auto"), dns.locked ? "ok" : "", "network"],
     ["code", t("sh.dev"), projects ? (st.globalHooks ? t("sh.dev.projects_clones", { projects: tn("unit.project", projects) }) : tn("unit.project", projects)) : st.globalHooks ? t("sh.dev.clones") : t("sh.dev.none"), projects || st.globalHooks ? "ok" : "", "developer"],
@@ -1647,7 +1775,9 @@ const PAGES = {
     if (!c) return loading(t("ck.running"));
     const sc = c.score || {};
     const active = c.checks.filter(x => !x.ignored);
-    const attention = active.filter(x => x.status === "risk" || x.status === "warning").sort((a, b) => (a.status === "risk" ? -1 : 0) - (b.status === "risk" ? -1 : 0));
+    const weak = active.filter(x => x.status === "risk" || x.status === "warning");
+    const optional = weak.filter(x => x.informational);
+    const attention = weak.filter(x => !x.informational).sort((a, b) => (a.status === "risk" ? -1 : 0) - (b.status === "risk" ? -1 : 0));
     const unknown = active.filter(x => x.status === "unknown");
     const good = active.filter(x => x.status === "good");
     const ignored = c.checks.filter(x => x.ignored);
@@ -1664,6 +1794,7 @@ const PAGES = {
       </div>
       ${unknown.length && !c.elevated ? html`<div class="callout">${icon("info")}<div>${t("ck.unknown.note")}</div></div>` : ""}
       ${group(t("ck.attention"), attention)}
+      ${group(t("ck.optional"), optional, t("ck.optional.sub"))}
       ${group(t("ck.unknown"), unknown)}
       ${group(t("ck.fine"), good)}
       ${group(t("ck.ignored"), ignored, t("ck.ignored.sub"))}`;
@@ -1726,7 +1857,7 @@ const PAGES = {
           <button class="btn sm ghost" data-act="folder-remove" data-kind="${kind}" data-path="${p}">${t("common.remove")}</button></div>`)}</div>`
       : html`<p class="faint small" style="padding:8px 0">${emptyText}</p>`;
     const tripLine = setting("tripwire.enabled") && trip.decoys ? [t("pr.ransom.state", { decoys: tn("unit.decoy", trip.decoys), folders: tn("unit.folder", trip.folders || 0) }), trip.last ? t("pr.ransom.triggered", { when: when(trip.last) }) : ""].filter(Boolean).join(" ") : "";
-    const stealerLine = !setting("stealer.enabled") ? "" : stl.active ? [t("pr.stealer.active", { n: (stl.armed || stl.targets || 0).toLocaleString() }), stl.runtime && stl.runtime.blocked ? t("pr.stealer.blocked", { n: stl.runtime.blocked }) : ""].filter(Boolean).join(" ") : "";
+    const stealerLine = !setting("stealer.enabled") ? "" : stl.active ? [(stl.armed || 0) < (stl.targets || 0) ? t("pr.stealer.partial", { n: stl.armed || 0, total: stl.targets }) : t("pr.stealer.active", { n: (stl.armed || 0).toLocaleString() }), stl.runtime && stl.runtime.blocked ? t("pr.stealer.blocked", { n: stl.runtime.blocked }) : ""].filter(Boolean).join(" ") : "";
     const stealerControl = html`<div class="actions">${setting("stealer.enabled") && S.details && !stl.active ? html`<span class="pill warn">${t("sh.stealer.service")}</span>` : ""}${sw("stealer.enabled")}</div>`;
     const idleLine = !setting("idle_scan.enabled") ? "" : [idle.last_finished ? t("full.last", { when: when(idle.last_finished), files: tn("unit.file", idle.last_files || 0), threats: tn("unit.threat", idle.last_threats || 0) }) : t("full.never"), idle.next_due ? t("pr.full.next", { when: when(idle.next_due) }) : ""].filter(Boolean).join(" ");
     const running = st.running;
@@ -2399,7 +2530,10 @@ const ACTIONS = {
     try {
       S.db = await call("db.confirm", { path: c.path });
       S.dbChoice = null; S.dbError = null;
+      S.dbExpect = Date.now() + 60000;
+      S.dbStatus = await call("db.status").catch(() => S.dbStatus);
       toast(t("db.started"), true);
+      watchDb();
     } catch (e) { S.dbError = e.message || String(e); }
     render();
   },
@@ -2416,7 +2550,22 @@ const ACTIONS = {
   },
   "db-update": async (b) => {
     const r = await act(b, () => call("db.update"));
-    if (r !== undefined) { S.dbStatus = Object.assign({}, S.dbStatus, { updating: true }); render(); }
+    if (r !== undefined) { S.dbStatus = Object.assign({}, S.dbStatus, { updating: true, progress: null }); render(); watchDb(); }
+  },
+  "db-lists-add": async (b) => {
+    const r = await act(b, () => call("db.importLists"));
+    if (r) { S.dbStatus = Object.assign({}, S.dbStatus, { updating: true, progress: null }); render(); watchDb(); }
+  },
+  "db-lists-remove": async (b) => {
+    const size = bytes((S.dbStatus || {}).virusshare_bytes);
+    const ok = await dialog({ title: t("db.vs.remove.title"), body: t("db.vs.remove.body", { size }), confirm: t("db.vs.remove"), admin: true });
+    if (!ok) return;
+    const r = await act(b, () => call("db.removeLists"), t("db.vs.removed"));
+    if (r === undefined) return;
+    S.dbStatus = await call("db.status").catch(() => S.dbStatus);
+    S.db = await call("db.location").catch(() => S.db);
+    S.status = Object.assign({}, S.status, await call("status").catch(() => ({})));
+    render();
   },
   "db-key-edit": () => { S.keyEdit = true; render(); setTimeout(() => $("#authkey")?.focus(), 30); },
   "db-key-save": async (b) => {

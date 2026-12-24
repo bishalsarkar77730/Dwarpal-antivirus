@@ -285,6 +285,12 @@ textarea.field { display: block; width: 100%; height: auto; min-height: 92px; pa
 
 .progress { height: 4px; border-radius: 2px; background: var(--well); overflow: hidden; }
 .progress i { display: block; height: 100%; width: 0; border-radius: 2px; background: var(--accent); transition: width .25s linear; }
+.db-progress { margin: 14px 0 12px; }
+.db-progress-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+.db-progress-head b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.db-progress .progress { height: 6px; border-radius: 3px; }
+.db-progress .progress i { border-radius: 3px; }
+.db-progress p { margin-top: 6px; font-variant-numeric: tabular-nums; }
 .progress.indeterminate i { width: 30%; animation: slide 1.4s ease-in-out infinite; }
 @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 

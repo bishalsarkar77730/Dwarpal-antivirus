@@ -1,4 +1,4 @@
-use crate::win::{cloak, set_transitions, style_window, transparency_enabled};
+use crate::win::{cloak, set_transitions, style_window};
 use anyhow::Result;
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -6,7 +6,6 @@ use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event_loop::EventLoopWindowTarget;
 use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Icon, ResizeDirection, Theme, Window, WindowBuilder};
-use window_vibrancy::{apply_acrylic, apply_mica};
 use wry::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use wry::http::{Request, Response, StatusCode};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
@@ -40,7 +39,6 @@ pub struct Spec {
 pub struct Surface {
     pub webview: WebView,
     pub window: Window,
-    backdrop: &'static str,
     revealed: std::cell::Cell<bool>,
     dark: std::cell::Cell<bool>,
     _context: WebContext,
@@ -117,20 +115,9 @@ impl Surface {
         if self.dark.replace(dark) == dark {
             return;
         }
-        if self.backdrop == "solid" {
-            let _ = self.webview.set_background_color(solid_color(dark));
-        }
+        let _ = self.webview.set_background_color(solid_color(dark));
         self.window.set_theme(Some(theme_of(dark)));
         style_window(self.window.hwnd(), dark);
-        match self.backdrop {
-            "mica" => {
-                let _ = apply_mica(&self.window, Some(dark));
-            }
-            "acrylic" => {
-                let _ = apply_acrylic(&self.window, Some(acrylic_tint(dark)));
-            }
-            _ => {}
-        }
     }
 }
 
@@ -153,14 +140,6 @@ fn solid_color(dark: bool) -> (u8, u8, u8, u8) {
         (31, 32, 35, 255)
     } else {
         (243, 243, 243, 255)
-    }
-}
-
-fn acrylic_tint(dark: bool) -> (u8, u8, u8, u8) {
-    if dark {
-        (14, 16, 24, 200)
-    } else {
-        (238, 242, 247, 200)
     }
 }
 
@@ -211,7 +190,6 @@ pub fn open<T: 'static>(
     spec: Spec,
     ipc: impl Fn(String) + 'static,
 ) -> Result<Surface> {
-    let glass = transparency_enabled();
     let window = WindowBuilder::new()
         .with_title(spec.title)
         .with_theme(Some(theme_of(spec.dark)))
@@ -220,24 +198,17 @@ pub fn open<T: 'static>(
         .with_resizable(true)
         .with_maximizable(true)
         .with_decorations(false)
-        .with_transparent(glass)
+        .with_transparent(false)
         .with_undecorated_shadow(true)
         .with_visible(false)
         .with_window_icon(Icon::from_resource(1, None).ok())
         .build(target)?;
     fit_and_center(&window, spec.width, spec.height);
     style_window(window.hwnd(), spec.dark);
-    let backdrop = if glass && apply_mica(&window, Some(spec.dark)).is_ok() {
-        "mica"
-    } else if glass && apply_acrylic(&window, Some(acrylic_tint(spec.dark))).is_ok() {
-        "acrylic"
-    } else {
-        "solid"
-    };
 
     let mut boot = spec.boot;
     if let Some(obj) = boot.as_object_mut() {
-        obj.insert("backdrop".into(), backdrop.into());
+        obj.insert("backdrop".into(), "solid".into());
         obj.insert("dark".into(), spec.dark.into());
     }
     let boot_script = format!("window.__DWARPAL_BOOT={boot};");
@@ -246,8 +217,8 @@ pub fn open<T: 'static>(
     let webview = WebViewBuilder::new_with_web_context(&mut context)
         .with_custom_protocol("dwarpal".into(), move |_id, req| serve(assets, req))
         .with_url("dwarpal://localhost/index.html")
-        .with_transparent(backdrop != "solid")
-        .with_background_color(if backdrop == "solid" { solid_color(spec.dark) } else { (0, 0, 0, 0) })
+        .with_transparent(false)
+        .with_background_color(solid_color(spec.dark))
         .with_initialization_script(boot_script)
         .with_ipc_handler(move |req: Request<String>| {
             if trusted_origin(&req.uri().to_string()) {
@@ -267,7 +238,6 @@ pub fn open<T: 'static>(
     Ok(Surface {
         webview,
         window,
-        backdrop,
         revealed: std::cell::Cell::new(false),
         dark: std::cell::Cell::new(spec.dark),
         _context: context,

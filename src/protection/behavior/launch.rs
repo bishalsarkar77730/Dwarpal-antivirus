@@ -155,6 +155,7 @@ pub struct Job {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scan {
     Clean(String),
+    Listed(String),
     Bad(String),
     Failed(String),
 }
@@ -169,6 +170,7 @@ pub struct Finding {
 
 pub trait Sink: Send + Sync {
     fn bad(&self, finding: Finding);
+    fn listed(&self, job: &Job, why: &str);
     fn resumed(&self, job: &Job, why: &str);
 }
 
@@ -264,16 +266,19 @@ impl Scanning {
             Err(e) => return Scan::Failed(format!("{e:#}")),
         };
         match verdict {
-            Ok(v) => match verdict_of(&v) {
-                None => {
-                    if let Ok(mut c) = self.cache.lock() {
-                        c.mark_clean(&sha);
-                        c.remember(path, &sha);
+            Ok(v) => {
+                let listed = v.listed_only().map(str::to_string);
+                match verdict_of(&v).filter(|_| listed.is_none()) {
+                    None => {
+                        if let Ok(mut c) = self.cache.lock() {
+                            c.mark_clean(&sha);
+                            c.remember(path, &sha);
+                        }
+                        listed.map_or_else(|| Scan::Clean("scanned clean".into()), Scan::Listed)
                     }
-                    Scan::Clean("scanned clean".into())
+                    Some(threat) => Scan::Bad(threat),
                 }
-                Some(threat) => Scan::Bad(threat),
-            },
+            }
             Err(e) => Scan::Failed(format!("{e:#}")),
         }
     }
@@ -484,6 +489,13 @@ fn manage(
                         release(!p.resumed);
                         sink.resumed(&p.job, &why);
                     }
+                    Scan::Listed(why) => {
+                        if !p.resumed {
+                            resume(&p.job);
+                        }
+                        release(!p.resumed);
+                        sink.listed(&p.job, &why);
+                    }
                     Scan::Failed(why) => {
                         if !p.resumed {
                             resume(&p.job);
@@ -610,9 +622,31 @@ mod tests {
         Identity { pid, created: 7, image: format!(r"C:\Users\bob\Downloads\p{pid}.exe") }
     }
 
+    #[test]
+    fn a_program_known_only_to_virusshare_is_warned_about_but_not_stopped() {
+        use crate::detection::{feeds, md5list};
+        let d = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(d.path().join("home"))).unwrap();
+        std::fs::create_dir_all(&home.root).unwrap();
+        let mut cfg = home.load_config().unwrap_or_default();
+        cfg.detection.location_confirmed = true;
+        home.save_config(&cfg).unwrap();
+        let program = d.path().join("tool.exe");
+        let body = [b"MZ".as_slice(), &[7u8; 4096]].concat();
+        std::fs::write(&program, &body).unwrap();
+        let list = d.path().join("VirusShare_00001.md5");
+        std::fs::write(&list, hex::encode(md5list::md5_bytes(&body))).unwrap();
+        feeds::import_virusshare(&home, &[list], &mut |_| {}).unwrap();
+        let cache = Arc::new(Mutex::new(Cache::default()));
+        let mut scanning = Scanning { home: home.clone(), scanner: None, cache, trusted: HashSet::new() };
+        assert!(matches!(scanning.check(&program), Scan::Listed(why) if why.contains("VirusShare")));
+        assert!(matches!(scanning.check(&program), Scan::Clean(_)));
+    }
+
     struct Quiet;
     impl Sink for Quiet {
         fn bad(&self, _: Finding) {}
+        fn listed(&self, _: &Job, _: &str) {}
         fn resumed(&self, _: &Job, _: &str) {}
     }
 
@@ -731,6 +765,7 @@ mod tests {
             fn bad(&self, _: Finding) {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
+            fn listed(&self, _: &Job, _: &str) {}
             fn resumed(&self, _: &Job, _: &str) {
                 self.1.fetch_add(1, Ordering::SeqCst);
             }

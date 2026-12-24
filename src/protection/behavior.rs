@@ -402,6 +402,17 @@ impl launch::Sink for Reporter {
         self.record(&entry, Some("critical"));
     }
 
+    fn listed(&self, job: &Job, why: &str) {
+        Stats::bump(&self.stats.checked);
+        let image = &job.proc.image;
+        warn!("behavior: launch guard let {image} run with a warning ({why})");
+        let detail = format!("suspicious (score {}): {why}", crate::detection::scanner::LISTED_SCORE);
+        let known = crate::alerts::recent(&self.home, usize::MAX);
+        if !known.iter().any(|a| a.subject.eq_ignore_ascii_case(image) && a.detail == detail) {
+            crate::alerts::record_kind(&self.home, "suspicious", "warning", image, &detail, None);
+        }
+    }
+
     fn resumed(&self, job: &Job, why: &str) {
         Stats::bump(&self.stats.checked);
         debug!("behavior: launch guard let {} run ({why})", job.proc.image);

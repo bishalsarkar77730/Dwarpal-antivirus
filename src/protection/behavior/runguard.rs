@@ -732,16 +732,22 @@ fn finish(home: &Home, p: Pending, done: Done, shared: &Shared, counters: &Count
     }
 }
 
+const ALERT_FINDINGS: usize = 50;
+
 fn alert_detail(open: &[OpenFinding], done: &str, root: &Path) -> String {
     let mut out = format!("{done}\n\nProject: {}", root.display());
-    for f in open.iter().take(5) {
+    for f in open.iter().take(ALERT_FINDINGS) {
         out.push_str(&format!("\n\n{} ({}, score {})", f.place(), f.level.label(), f.score));
         for r in f.reasons.iter().take(4) {
             out.push_str(&format!("\n- {r}"));
         }
     }
-    if open.len() > 5 {
-        out.push_str(&format!("\n\n{} more finding(s).", open.len() - 5));
+    if open.len() > ALERT_FINDINGS {
+        out.push_str(&format!(
+            "\n\n{} more finding(s). See them all with `dwarpal runguard check \"{}\"`.",
+            open.len() - ALERT_FINDINGS,
+            root.display()
+        ));
     }
     out.push_str("\n\nIf you trust this code, allow it with `dwarpal runguard allow <file or folder>` or in Dwarpal > Developer.");
     out
@@ -951,6 +957,19 @@ mod tests {
         assert_eq!(fixed.checked.removed, 1);
         let s = status(&home, &cfg);
         assert_eq!(s.projects.len(), 2);
+    }
+
+    #[test]
+    fn alerts_list_every_finding_up_to_the_limit() {
+        let make = |n: usize| -> Vec<OpenFinding> {
+            (0..n).map(|i| OpenFinding { file: format!("src/f{i}.js"), score: 30, ..OpenFinding::default() }).collect()
+        };
+        let root = Path::new("app");
+        let few = alert_detail(&make(15), "Dwarpal let it run.", root);
+        assert!((0..15).all(|i| few.contains(&format!("src/f{i}.js"))));
+        assert!(!few.contains("more finding"));
+        let many = alert_detail(&make(ALERT_FINDINGS + 7), "Dwarpal let it run.", root);
+        assert!(many.contains("7 more finding(s)") && many.contains("runguard check \"app\""));
     }
 
     #[test]

@@ -61,7 +61,7 @@ Damaged protected files are restored automatically, and DNS, hosts-file and fire
 
 | Area | What it does |
 |---|---|
-| **Detection** | SHA-256 hash signatures, MalwareBazaar hashes (needs a free abuse.ch Auth-Key), about 2,900 permissively licensed YARA rules from YARA Forge, byte-pattern signatures (Aho-Corasick, one pass), and weighted heuristics (ransomware commands, process injection, obfuscated PowerShell and JavaScript, credential dumpers, deceptive `.pdf.exe` names) in ASCII and UTF-16LE. Heuristic-only hits on validly signed programs are ignored. You choose the folder the database is stored in, and nothing is downloaded before you do. |
+| **Detection** | SHA-256 hash signatures, MalwareBazaar, ThreatFox and URLhaus hashes (need a free abuse.ch Auth-Key), optional VirusShare lists you download yourself (warning only), about 2,900 permissively licensed YARA rules from YARA Forge, byte-pattern signatures (Aho-Corasick, one pass), and weighted heuristics (ransomware commands, process injection, obfuscated PowerShell and JavaScript, credential dumpers, deceptive `.pdf.exe` names) in ASCII and UTF-16LE. Heuristic-only hits on validly signed programs are ignored. You choose the folder the database is stored in, and nothing is downloaded before you do. |
 | **Works offline** | Scanning never needs the internet: signatures, YARA rules, the hash list, DevGuard rules, the link checker and the Defender second opinion all run from files on your PC. The internet is only used to download updates. |
 | **Deep scan at restart** | One button restarts the PC and lets Microsoft Defender Offline scan it before Windows starts, which finds rootkits and other malware that hides from programs running inside Windows. The result appears in Activity afterwards. |
 | **Microsoft Defender second opinion** | New programs, scripts and archives are also checked locally with the Defender engine built into Windows (`MpCmdRun.exe`). Nothing is uploaded. |
@@ -206,8 +206,9 @@ Tampering is repaired the moment it happens and raises the layer by one; after a
 | `dns.locked` | `false` | Revert DNS changes made by other programs |
 | `performance.background_priority` | `true` | Run at background priority |
 | `performance.game_mode` | `true` | Hold heavy work while a game runs |
-| `detection.hashes` / `detection.yara` | `true` / `true` | MalwareBazaar hashes and YARA rules |
-| `detection.abuse_ch_auth_key` | empty | Your free abuse.ch Auth-Key for MalwareBazaar |
+| `detection.hashes` / `detection.yara` | `true` / `true` | abuse.ch hashes and YARA rules |
+| `detection.virusshare` | `false` | Warn about files found in the VirusShare lists you added with `dwarpal db import <folder>` |
+| `detection.abuse_ch_auth_key` | empty | Your free abuse.ch Auth-Key for MalwareBazaar, ThreatFox and URLhaus |
 | `detection.data_dir` | chosen at install | Where the detection database is stored |
 | `tripwire.enabled` / `tripwire.kill` | `true` / `true` | Ransomware decoys and stopping the program responsible |
 | `stealer.enabled` / `stealer.trusted_paths` | `true` / `[]` | Stealer protection and programs allowed to read protected files |

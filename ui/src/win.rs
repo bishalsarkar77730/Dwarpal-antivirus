@@ -68,10 +68,6 @@ pub fn system_light() -> bool {
     personalize("AppsUseLightTheme") == Some(1)
 }
 
-pub fn transparency_enabled() -> bool {
-    personalize("EnableTransparency") != Some(0)
-}
-
 pub fn style_window(hwnd: isize, dark: bool) {
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -268,7 +264,7 @@ pub fn reveal(path: &Path) {
 pub fn allowed_uri(uri: &str) -> bool {
     let lower = uri.trim().to_ascii_lowercase();
     let schemes = ["ms-settings:", "windowsdefender:"];
-    let sites = ["https://auth.abuse.ch/", "https://cybercrime.gov.in/"];
+    let sites = ["https://auth.abuse.ch/", "https://cybercrime.gov.in/", "https://virusshare.com/hashes"];
     !lower.contains(['"', ' ', '\n', '\r'])
         && (schemes.iter().any(|s| lower.starts_with(s)) || sites.iter().any(|s| lower.starts_with(s)))
 }

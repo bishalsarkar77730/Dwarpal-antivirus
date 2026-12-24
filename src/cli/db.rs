@@ -33,7 +33,14 @@ pub enum DbCmd {
         #[arg(long, help = "Print the result as JSON")]
         json: bool,
     },
-    #[command(about = "Set the free abuse.ch Auth-Key used to download MalwareBazaar hashes")]
+    #[command(about = "Add VirusShare hash lists you downloaded yourself; matches only warn")]
+    Import {
+        #[arg(value_name = "PATH", help = "VirusShare_NNNNN.md5 files, or a folder that holds them")]
+        paths: Vec<PathBuf>,
+        #[arg(long, conflicts_with = "paths", help = "Delete the imported VirusShare lists")]
+        remove: bool,
+    },
+    #[command(about = "Set the free abuse.ch Auth-Key used for MalwareBazaar, ThreatFox and URLhaus")]
     AuthKey {
         #[arg(value_name = "KEY", help = "Auth-Key from https://auth.abuse.ch/")]
         key: Option<String>,
@@ -51,6 +58,7 @@ pub fn run(home: &Home, cmd: DbCmd) -> Result<i32> {
         DbCmd::Update { dir, json } => update(home, dir, json),
         DbCmd::Status { json, verify } => status(home, json, verify),
         DbCmd::Location { set, json } => location_cmd(home, set, json),
+        DbCmd::Import { paths, remove } => import(home, &paths, remove),
         DbCmd::AuthKey { key, clear } => auth_key(home, key, clear),
     }
 }
@@ -95,6 +103,27 @@ fn update(home: &Home, dir: Option<PathBuf>, json: bool) -> Result<i32> {
     Ok(EXIT_OK)
 }
 
+fn import(home: &Home, paths: &[PathBuf], remove: bool) -> Result<i32> {
+    if remove {
+        feeds::remove_virusshare(home)?;
+        println!("The VirusShare lists were deleted.");
+        return Ok(EXIT_OK);
+    }
+    if paths.is_empty() {
+        println!("Download lists from https://virusshare.com/hashes in your browser, then run:");
+        println!("  dwarpal db import <folder with the VirusShare_NNNNN.md5 files>");
+        return Ok(EXIT_FAILURE);
+    }
+    dwarpal::platform::perf::enter_background_mode();
+    let r = feeds::import_virusshare(home, paths, &mut |m| println!("{m}"))?;
+    for s in &r.skipped {
+        println!("  skipped {s}");
+    }
+    println!("Added {} new hashes from {} lists; {} in total.", r.added, r.lists, r.total);
+    println!("A file found only in these lists gives a warning and is never removed automatically.");
+    Ok(EXIT_OK)
+}
+
 fn print_status(s: &DbStatus) {
     println!("Folder       : {}{}", s.dir.display(), if s.location_confirmed { "" } else { " (not chosen yet)" });
     println!("Updated      : {}", s.updated.as_deref().unwrap_or("never"));
@@ -103,6 +132,18 @@ fn print_status(s: &DbStatus) {
         if s.hashes_enabled { s.hash_count.to_string() } else { "off".into() },
         if s.auth_key_needed { " (MalwareBazaar needs an abuse.ch Auth-Key: dwarpal db auth-key <KEY>)" } else { "" }
     );
+    if s.advisory_count > 0 {
+        println!("Warning only : {} from ThreatFox and URLhaus", s.advisory_count);
+    }
+    if s.virusshare_count > 0 {
+        println!(
+            "VirusShare   : {} from {} of {} lists{}",
+            s.virusshare_count,
+            s.virusshare_lists,
+            s.virusshare_total_lists,
+            if s.virusshare_enabled { "" } else { " (switched off)" }
+        );
+    }
     println!(
         "YARA rules   : {}{}",
         if s.yara_enabled { s.yara_rules.to_string() } else { "off".into() },
@@ -113,7 +154,7 @@ fn print_status(s: &DbStatus) {
         println!("Free space   : {}", mb(f));
     }
     for f in &s.files {
-        println!("  {:<12} {:>10}  {}", f.name, mb(f.size), if f.intact { "ok" } else { "DAMAGED or missing" });
+        println!("  {:<14} {:>10}  {}", f.name, mb(f.size), if f.intact { "ok" } else { "DAMAGED or missing" });
     }
     let included: Vec<&str> =
         s.yara_repos.iter().filter(|r| r.included && r.rules > 0).map(|r| r.name.as_str()).collect();

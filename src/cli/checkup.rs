@@ -88,11 +88,10 @@ impl Subcommand for CheckupCmd {
 }
 
 pub fn run(home: &Home, cmd: CheckupCmd) -> Result<i32> {
-    let undo_file = checkup::undo_path(home);
     match cmd.action {
         None => {
             let cfg = home.load_config()?;
-            let report = checkup::run(&cfg.checkup, Some(&undo_file));
+            let report = checkup::run(&cfg.checkup, home);
             if cmd.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -108,7 +107,9 @@ pub fn run(home: &Home, cmd: CheckupCmd) -> Result<i32> {
         }
         Some(Action::Fix { id, dry_run, json }) => {
             let cfg = home.load_config()?;
-            if !dry_run {
+            let needs_admin = checkup::check(&cfg.checkup, &id)?.needs_admin;
+            let undo_file = checkup::undo_path_for_fix(home, needs_admin);
+            if !dry_run && needs_admin {
                 if let Err(e) = home.require_secure_write("Fixing a setting") {
                     return failed(&id, e, json);
                 }
@@ -119,7 +120,8 @@ pub fn run(home: &Home, cmd: CheckupCmd) -> Result<i32> {
             }
         }
         Some(Action::Undo { id, dry_run, json }) => {
-            if !dry_run {
+            let undo_file = checkup::undo_path_for(home, &id);
+            if !dry_run && undo_file == checkup::undo_path(home) {
                 if let Err(e) = home.require_secure_write("Undoing a fix") {
                     return failed(&id, e, json);
                 }

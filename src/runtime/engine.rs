@@ -709,7 +709,9 @@ impl Engine {
                 warn!("THREAT {threat} detected in {subject}");
                 self.neutralize(path, &with_origin(&threat, origin.as_deref()));
             }
-            Ok(Verdict::Suspicious { score, reasons }) => {
+            Ok(v @ Verdict::Suspicious { .. }) => {
+                let listed = v.listed_only().is_some();
+                let Verdict::Suspicious { score, reasons } = v else { return };
                 warn!("SUSPICIOUS (score {score}) {subject}: {}", reasons.join(", "));
                 alerts::record_kind(
                     &self.home,
@@ -719,6 +721,9 @@ impl Engine {
                     &format!("suspicious (score {score}): {}", reasons.join(", ")),
                     None,
                 );
+                if listed {
+                    self.after_clean(path, origin.as_deref());
+                }
             }
             Ok(Verdict::Clean) => self.after_clean(path, origin.as_deref()),
             Err(e) => debug!("could not scan {subject}: {e:#}"),
@@ -923,6 +928,9 @@ impl Engine {
         self.reported.borrow_mut().insert(finding.subject.clone(), key);
 
         let detail = finding.reasons.join("; ");
+        if finding.is_package_warning() && alerts::already_recorded(&self.home, &detail) {
+            return;
+        }
         let level = match finding.severity {
             Severity::Critical => {
                 error!("DEV THREAT {} (score {}): {detail}", finding.subject, finding.score);
