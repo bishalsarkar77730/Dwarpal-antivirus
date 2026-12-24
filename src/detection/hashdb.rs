@@ -115,7 +115,7 @@ fn layout(data: &[u8]) -> Result<Layout> {
 }
 
 fn read_names(data: &[u8], mut pos: usize, count: usize) -> Result<Vec<String>> {
-    let mut names = Vec::with_capacity(count);
+    let mut names = Vec::with_capacity(count.min(data.len() / 2));
     for _ in 0..count {
         let len = u16::from_le_bytes(data.get(pos..pos + 2).context("bad family table")?.try_into()?) as usize;
         pos += 2;

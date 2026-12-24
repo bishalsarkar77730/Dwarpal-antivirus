@@ -425,3 +425,44 @@ fn unchanged_decoys_are_checked_by_metadata_between_full_passes() {
     assert!(!mon.verified.contains_key(&target));
     assert_eq!(mon.damaged_decoys(true), vec![target]);
 }
+
+#[test]
+fn doubtful_bulk_changes_are_reported_once_and_nothing_is_stopped() {
+    let lab = Lab::new("notice");
+    let mut mon = Monitor::new(&lab.home, &lab.cfg);
+    mon.candidates = Some(HashSet::new());
+    let files: Vec<PathBuf> = (0..12).map(|i| lab.docs.join(format!("a{i}.txt.zzz"))).collect();
+    mon.respond(Trigger::Soft(Soft::Renamed { files: files.clone(), ext: "zzz".into() }));
+    let alerts = lab.ransomware_alerts();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].level, "warning");
+    assert!(alerts[0].detail.contains("12 files were renamed to end in .zzz"), "{}", alerts[0].detail);
+    assert!(alerts[0].detail.contains("did not stop anything"), "{}", alerts[0].detail);
+    mon.respond(Trigger::Soft(Soft::Gone { files }));
+    assert_eq!(lab.ransomware_alerts().len(), 1);
+    assert!(mon.last_attempt.is_none() && mon.last_response.is_none(), "a real attack is still answered at once");
+}
+
+#[test]
+fn a_burst_stops_a_program_only_when_the_damaged_files_are_still_there() {
+    let lab = Lab::new("lasting");
+    let mut mon = Monitor::new(&lab.home, &lab.cfg);
+    let now = Instant::now();
+    let files: Vec<PathBuf> = (0..12).map(|i| lab.docs.join(format!("a{i}.txt"))).collect();
+    for f in &files {
+        fs::write(f, b"x").unwrap();
+        mon.burst.record(f.clone(), now);
+    }
+    assert!(matches!(mon.verdict(true, now), Some(Trigger::Burst(12))));
+    for f in &files[..8] {
+        fs::remove_file(f).unwrap();
+    }
+    assert!(matches!(mon.verdict(true, now), Some(Trigger::Soft(Soft::Gone { .. }))));
+    for f in &files[..8] {
+        let to = lab.docs.join(format!("{}.locked", f.file_name().unwrap().to_string_lossy()));
+        fs::write(&to, b"x").unwrap();
+        mon.renames.push((f.clone(), to, now));
+    }
+    assert!(matches!(mon.verdict(true, now), Some(Trigger::Burst(12))), "renamed files are still there");
+    assert!(mon.verdict(false, now).is_none());
+}

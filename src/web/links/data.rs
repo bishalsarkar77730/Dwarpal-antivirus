@@ -145,6 +145,11 @@ pub const BRANDS: &[BuiltinBrand] = &[
         &["indiapost", "ippbonline", "ippb"],
         &[],
     ),
+    brand("Blue Dart", &["bluedart.com"], &["bluedart"], &[]),
+    brand("DTDC", &["dtdc.in", "dtdc.com"], &["dtdc"], &[]),
+    brand("Ekart", &["ekartlogistics.com"], &["ekartlogistics"], &["ekart"]),
+    global("FedEx", &["fedex.com"], &["fedex"], &[]),
+    global("DHL", &["dhl.com"], &["dhl"], &[]),
     brand(
         "Parivahan / e-Challan",
         &["parivahan.gov.in", "echallan.parivahan.gov.in", "morth.nic.in"],

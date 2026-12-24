@@ -1,5 +1,6 @@
 use anyhow::Result;
 use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
+use std::collections::HashSet;
 use std::fmt;
 
 #[derive(Debug, Clone)]
@@ -315,6 +316,10 @@ fn json_strings(v: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
+fn pattern(text: &str) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(text).unicode(false).build()
+}
+
 fn shown(text: &str) -> String {
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut s: String = flat.chars().take(120).collect();
@@ -332,6 +337,7 @@ fn line_with(data: &[u8], needle: &str) -> usize {
     data.windows(n.len()).position(|w| w == n).map(|i| line_of(data, i)).unwrap_or(0)
 }
 
+const MAX_GO_HITS: usize = 20;
 const HEX_PARSE: &str = r"parseInt\(\s*0x[0-9a-fA-F]+\s*\)";
 const HEX_NAMES: &str = r"\b_0x[0-9a-f]{4,}\b";
 const HEX_PARSE_LIMIT: usize = 25;
@@ -371,23 +377,23 @@ struct AutoRules {
 impl AutoRules {
     fn new() -> Result<Self> {
         Ok(Self {
-            danger: Regex::new(AUTO_DANGER)?,
-            obfuscated: Regex::new(OBFUSCATED_SCRIPT)?,
-            py_net: Regex::new(PY_NET)?,
-            py_exec: Regex::new(PY_EXEC)?,
-            py_decode: Regex::new(PY_DECODE)?,
-            go_exec: Regex::new(GO_EXEC)?,
-            go_net: Regex::new(GO_NET)?,
-            gradle_exec: Regex::new(GRADLE_EXEC)?,
-            fetch: Regex::new(BUILD_FETCH)?,
-            env_inject: Regex::new(ENV_INJECT)?,
-            env_url: Regex::new(ENV_URL)?,
-            mount: Regex::new(COMPOSE_MOUNT)?,
-            image: Regex::new(COMPOSE_IMAGE)?,
-            hidden: Regex::new(r"[ \t]{60,}\S")?,
-            make_pipe: Regex::new(r"(?i)\b(curl|wget)\b[^\n]*\|\s*(sudo\s+)?(ba|z)?sh\b")?,
-            make_enc: Regex::new(r"(?i)\b(powershell|pwsh)(\.exe)?\b[^\n]*\s-(e|ec|en|enc|encodedcommand)\s")?,
-            make_cradle: Regex::new(
+            danger: pattern(AUTO_DANGER)?,
+            obfuscated: pattern(OBFUSCATED_SCRIPT)?,
+            py_net: pattern(PY_NET)?,
+            py_exec: pattern(PY_EXEC)?,
+            py_decode: pattern(PY_DECODE)?,
+            go_exec: pattern(GO_EXEC)?,
+            go_net: pattern(GO_NET)?,
+            gradle_exec: pattern(GRADLE_EXEC)?,
+            fetch: pattern(BUILD_FETCH)?,
+            env_inject: pattern(ENV_INJECT)?,
+            env_url: pattern(ENV_URL)?,
+            mount: pattern(COMPOSE_MOUNT)?,
+            image: pattern(COMPOSE_IMAGE)?,
+            hidden: pattern(r"[ \t]{60,}\S")?,
+            make_pipe: pattern(r"(?i)\b(curl|wget)\b[^\n]*\|\s*(sudo\s+)?(ba|z)?sh\b")?,
+            make_enc: pattern(r"(?i)\b(powershell|pwsh)(\.exe)?\b[^\n]*\s-(e|ec|en|enc|encodedcommand)\s")?,
+            make_cradle: pattern(
                 r"(?i)\b(iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring)\b[^\n]*\b(invoke-expressio[n]|ie[x])\b",
             )?,
         })
@@ -529,10 +535,15 @@ impl AutoRules {
     fn go_init(&self, data: &[u8]) -> Vec<Hit> {
         let text = String::from_utf8_lossy(data);
         let mut hits = Vec::new();
+        let mut done = 0;
         for (start, _) in text.match_indices("func init()") {
+            if start < done || hits.len() >= MAX_GO_HITS {
+                continue;
+            }
             let body = &text[start..];
             let end = body[1..].find("\nfunc ").map(|e| e + 1).unwrap_or(body.len());
             let body = &body[..end];
+            done = start + end;
             if self.go_exec.is_match(body.as_bytes()) && self.go_net.is_match(body.as_bytes()) {
                 hits.push(Hit {
                     desc: "Go init() downloads and starts a program (runs before main)".into(),
@@ -626,7 +637,7 @@ impl AutoRules {
             }
         }
         let Some(default) = targets.iter().find(|(n, _, _)| !n.starts_with('.')) else { return vec![] };
-        let mut wanted = vec![default.0.clone()];
+        let mut wanted = HashSet::from([default.0.clone()]);
         wanted.extend(default.1.iter().cloned());
         let mut hits = Vec::new();
         for (name, _, at) in targets.iter().filter(|(n, _, _)| wanted.contains(n)) {
@@ -702,14 +713,17 @@ impl CodeRules {
     pub fn new() -> Result<Self> {
         const LIMIT: usize = 64 << 20;
         let patterns: Vec<&str> = RULES.iter().map(|r| r.pattern).collect();
-        let set = RegexSetBuilder::new(&patterns).size_limit(LIMIT).dfa_size_limit(LIMIT).build()?;
-        let each = patterns.iter().map(|p| RegexBuilder::new(p).size_limit(LIMIT).build()).collect::<Result<_, _>>()?;
+        let set = RegexSetBuilder::new(&patterns).unicode(false).size_limit(LIMIT).dfa_size_limit(LIMIT).build()?;
+        let each = patterns
+            .iter()
+            .map(|p| RegexBuilder::new(p).unicode(false).size_limit(LIMIT).build())
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             set,
             each,
-            install_danger: Regex::new(INSTALL_DANGER)?,
-            hex_parse: Regex::new(HEX_PARSE)?,
-            hex_names: Regex::new(HEX_NAMES)?,
+            install_danger: pattern(INSTALL_DANGER)?,
+            hex_parse: pattern(HEX_PARSE)?,
+            hex_names: pattern(HEX_NAMES)?,
             auto: AutoRules::new()?,
         })
     }

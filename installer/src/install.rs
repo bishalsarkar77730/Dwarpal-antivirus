@@ -4,9 +4,12 @@ use crate::plan::{
 };
 use crate::{drives, payload, sys};
 use anyhow::{Context, Result};
+use dwarpal::config::Home;
 use dwarpal::migrate;
 use dwarpal::platform::safepath::{self, Area};
 use dwarpal::platform::{secure, service};
+use dwarpal::protection::lock;
+use dwarpal::protection::scripts::register;
 use dwarpal_ui::win::{run_entry, set_run_entry};
 use serde_json::Value;
 use std::cell::Cell;
@@ -28,6 +31,7 @@ pub struct Installer {
 }
 
 pub fn stop_everything(layout: &Layout) -> &'static str {
+    let _ = lock::pause_for_setup(&dwarpal_home(layout));
     let mut note = "Nothing to close";
     if service::query().is_some_and(|s| s.state != service::State::Stopped) {
         note = match service::stop() {
@@ -50,6 +54,19 @@ pub fn stop_everything(layout: &Layout) -> &'static str {
 
 pub fn hardened(layout: &Layout) -> bool {
     secure::read_marker(&layout.secure).is_some()
+}
+
+pub fn dwarpal_home(layout: &Layout) -> Home {
+    if hardened(layout) {
+        Home::with_secure_root(layout.home.clone(), layout.secure.clone())
+    } else {
+        Home { root: layout.home.clone() }
+    }
+}
+
+fn finish_lock(layout: &Layout, report: Report) -> Report {
+    let _ = lock::resume_after_setup(&dwarpal_home(layout));
+    report
 }
 
 pub fn cli_args(layout: &Layout, args: &[&str]) -> Vec<String> {
@@ -103,6 +120,14 @@ pub fn harden(layout: &Layout) -> Outcome {
                 Outcome::warn(parts.join("; "))
             }
         }
+        Err(e) => Outcome::fail(format!("{e:#}")),
+    }
+}
+
+pub fn connect_scripts(layout: &Layout) -> Outcome {
+    match register::register(&layout.program_dir) {
+        Ok(done) if done.len() == 2 => Outcome::ok("Scripts are checked right before Windows runs them"),
+        Ok(done) => Outcome::warn(format!("Only {} programs are covered", done.join(" and "))),
         Err(e) => Outcome::fail(format!("{e:#}")),
     }
 }
@@ -221,6 +246,7 @@ impl Installer {
             "files" => wrap(self.files()),
             "secure" => harden(&self.layout),
             "engine" => wrap(self.engine()),
+            "scripts" => connect_scripts(&self.layout),
             "shortcuts" => wrap(self.shortcuts()),
             "register" => wrap(self.register()),
             "autostart" => self.autostart(),
@@ -238,7 +264,7 @@ impl Installer {
     pub fn run(&self, emit: &dyn Fn(Value)) -> Report {
         let steps =
             if self.db_dir.is_some() { install_steps_with_db(&self.options) } else { install_steps(&self.options) };
-        run_plan(&steps, emit, |s| self.exec(s))
+        finish_lock(&self.layout, run_plan(&steps, emit, |s| self.exec(s)))
     }
 }
 
@@ -258,7 +284,7 @@ impl Updater {
     }
 
     fn prepare(&self) -> Outcome {
-        let home = dwarpal::config::Home { root: self.layout.home.clone() };
+        let home = Home { root: self.layout.home.clone() };
         self.tray_was_running.set(!dwarpal::platform::processes_running(&self.layout.app()).is_empty());
         self.engine_was_running.set(service::protection_running(&home));
         Outcome::ok(stop_everything(&self.layout))
@@ -336,6 +362,7 @@ impl Updater {
             "files" => wrap(self.files()),
             "secure" => harden(&self.layout),
             "engine" => wrap(self.engine()),
+            "scripts" => connect_scripts(&self.layout),
             "service" => self.service(),
             "register" => self.register(),
             "start" => self.start(),
@@ -345,7 +372,7 @@ impl Updater {
     }
 
     pub fn run(&self, emit: &dyn Fn(Value)) -> Report {
-        run_plan(&update_steps(), emit, |s| self.exec(s))
+        finish_lock(&self.layout, run_plan(&update_steps(), emit, |s| self.exec(s)))
     }
 }
 

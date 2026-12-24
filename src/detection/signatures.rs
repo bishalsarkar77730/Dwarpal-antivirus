@@ -49,9 +49,9 @@ impl SignatureFile {
                 heur("Ransom.WmicShadowWipe", "736861646f77636f70792064656c657465", 45),
                 heur("Ransom.DisableRecovery", "7265636f76657279656e61626c6564206e6f", 40),
                 heur("Ransom.Note", "796f75722066696c65732068617665206265656e20656e63727970746564", 40),
-                heur("Inject.VirtualAllocEx", "5669727475616c416c6c6f634578", 10),
-                heur("Inject.WriteProcessMemory", "577269746550726f636573734d656d6f7279", 15),
-                heur("Inject.CreateRemoteThread", "43726561746552656d6f7465546872656164", 20),
+                heur("Inject.RemoteMemory", "5669727475616c416c6c6f634578", 10),
+                heur("Inject.RemoteWrite", "577269746550726f636573734d656d6f7279", 15),
+                heur("Inject.RemoteStart", "43726561746552656d6f7465546872656164", 20),
                 heur("Script.EncodedCommand", "2d456e636f646564436f6d6d616e64", 20),
                 heur("Script.DownloadString", "446f776e6c6f6164537472696e6728", 20),
                 heur("Script.HiddenWindow", "2d57696e646f775374796c652048696464656e", 15),
@@ -134,5 +134,22 @@ impl SignatureDb {
             .filter(|(_, hit)| **hit)
             .map(|(i, _)| (self.heuristic_meta[i].0.as_str(), self.heuristic_meta[i].1))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_names_never_contain_what_they_look_for() {
+        let file = SignatureFile::builtin();
+        let rules =
+            file.heuristics.iter().map(|h| (&h.name, &h.hex)).chain(file.patterns.iter().map(|p| (&p.name, &p.hex)));
+        let phrases: Vec<String> =
+            rules.clone().map(|(_, h)| String::from_utf8_lossy(&hex::decode(h).unwrap()).to_lowercase()).collect();
+        for (name, _) in rules {
+            assert!(!phrases.iter().any(|p| name.to_lowercase().contains(p.as_str())), "{name}");
+        }
     }
 }

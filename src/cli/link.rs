@@ -1,8 +1,10 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Subcommand;
 use dwarpal::config::Home;
-use dwarpal::web::links::{self, Level, LinkReport, Verdict};
+use dwarpal::web::links::{self, qr, Level, LinkReport, Verdict};
 use dwarpal::web::{self, WebState};
+use std::fs::File;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Subcommand)]
 pub enum LinkCmd {
@@ -13,6 +15,16 @@ pub enum LinkCmd {
     Check {
         #[arg(required = true, num_args = 1.., help = "Links or message text, e.g. sbi-kyc-update.in or a full SMS in quotes")]
         text: Vec<String>,
+        #[arg(long, help = "Print the full report as JSON")]
+        json: bool,
+    },
+    #[command(
+        about = "Read a QR code from a picture and check what it does, without opening it",
+        after_help = "Exit code: 0 = no warning signs, 1 = be careful (every payment code), 2 = looks like a scam.\nThe picture is read entirely on this PC."
+    )]
+    Qr {
+        #[arg(help = "A PNG or JPEG picture or screenshot with a QR code")]
+        image: PathBuf,
         #[arg(long, help = "Print the full report as JSON")]
         json: bool,
     },
@@ -32,7 +44,51 @@ pub fn run(home: &Home, cmd: LinkCmd) -> Result<i32> {
             }
             Ok(report.verdict.exit_code())
         }
+        LinkCmd::Qr { image, json } => picture(home, &image, json),
         LinkCmd::Status => status(home),
+    }
+}
+
+fn picture(home: &Home, image: &Path, json: bool) -> Result<i32> {
+    let cfg = home.load_config()?;
+    let mut file = File::open(image).with_context(|| format!("opening {}", image.display()))?;
+    let report = qr::check_picture(home, &cfg, &mut file)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(report.verdict.exit_code());
+    }
+    if report.codes.is_empty() {
+        println!("{}", report.message);
+    }
+    for code in &report.codes {
+        println!("[{}] {}  {}", mark(code.verdict), code.title, code.verdict.label());
+        if let Some(p) = &code.payment {
+            println!("       Pays to   : {}", if p.payee.is_empty() { "(no name)" } else { &p.payee });
+            println!("       Payee ID  : {}", if p.id.is_empty() { "(none)" } else { &p.id });
+            println!("       Amount    : {}", if p.amount.is_empty() { "you type it yourself" } else { &p.amount });
+            if !p.note.is_empty() {
+                println!("       Note      : {}", p.note);
+            }
+        } else {
+            println!("       {}", code.text);
+        }
+        print_reasons(&code.reasons);
+        println!();
+        if let Some(links) = &code.links {
+            print_report(links);
+        }
+    }
+    Ok(report.verdict.exit_code())
+}
+
+fn print_reasons(reasons: &[links::Reason]) {
+    for reason in reasons {
+        let bullet = match reason.level {
+            Level::Danger => "!",
+            Level::Warn => "-",
+            Level::Info => " ",
+        };
+        println!("     {bullet} {}", reason.text);
     }
 }
 
@@ -57,14 +113,7 @@ fn print_report(report: &LinkReport) {
         if let Some(site) = &r.imitates {
             println!("       {} is not {} ({})", r.domain, site.domain, site.brand);
         }
-        for reason in &r.reasons {
-            let bullet = match reason.level {
-                Level::Danger => "!",
-                Level::Warn => "-",
-                Level::Info => " ",
-            };
-            println!("     {bullet} {}", reason.text);
-        }
+        print_reasons(&r.reasons);
         println!();
     }
     if report.verdict > Verdict::Safe {

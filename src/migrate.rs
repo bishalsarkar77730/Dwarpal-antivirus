@@ -20,9 +20,11 @@ const PLAIN_FILES: &[&str] = &[
     "firewall-state.json",
     "usb-state.json",
     "tripwire-state.json",
+    "traps.json",
+    "lock.json",
 ];
 
-const TREES: &[&str] = &["tripwire", "pup-backups"];
+const TREES: &[&str] = &["tripwire", "pup-backups", "lock"];
 
 const LEFT_BEHIND: &[(&str, &str)] = &[
     ("checkup-undo.json", "undo records for security checkup fixes were not carried over because they tell an administrator what to write into the registry; the fixes stay applied"),
@@ -304,6 +306,7 @@ pub fn migrate(home: &Home) -> Result<Note> {
     for t in TREES {
         run.tree(t);
     }
+    crate::protection::lock::tighten(&secure_root);
     run.legacy_quarantine();
     run.database();
     for (name, why) in LEFT_BEHIND {

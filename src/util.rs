@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub fn sha256_bytes(data: &[u8]) -> String {
@@ -89,9 +89,41 @@ pub fn read_pid(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+pub fn next_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>, max: usize) -> io::Result<bool> {
+    line.clear();
+    let mut any = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(any);
+        }
+        any = true;
+        let end = chunk.iter().position(|b| *b == b'\n');
+        let part = &chunk[..end.unwrap_or(chunk.len())];
+        line.extend_from_slice(&part[..part.len().min(max - line.len())]);
+        let used = end.map_or(chunk.len(), |i| i + 1);
+        reader.consume(used);
+        if end.is_some() {
+            return Ok(true);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_lines_are_cut_and_the_next_one_is_whole() {
+        let text = [&vec![b'x'; 5000][..], b"\nshort\n\nlast"].concat();
+        let mut r = std::io::BufReader::with_capacity(64, &text[..]);
+        let mut line = Vec::new();
+        let mut got = Vec::new();
+        while next_line(&mut r, &mut line, 100).unwrap() {
+            got.push(String::from_utf8(line.clone()).unwrap());
+        }
+        assert_eq!(got, ["x".repeat(100).as_str(), "short", "", "last"]);
+    }
 
     #[test]
     fn reads_json_saved_with_a_byte_order_mark() {

@@ -430,6 +430,7 @@ pub fn install_steps(opts: &InstallOptions) -> Vec<Step> {
         step("files", "Copying Dwarpal to Program Files", true),
         step("secure", SECURE_LABEL, false),
         step("engine", "Setting up the protection engine", true),
+        step("scripts", "Turning on script scanning", false),
         step(
             "shortcuts",
             if opts.desktop { "Adding Start menu and desktop shortcuts" } else { "Adding a Start menu shortcut" },
@@ -467,6 +468,7 @@ pub fn update_steps() -> Vec<Step> {
         step("files", "Replacing program files", true),
         step("secure", SECURE_LABEL, false),
         step("engine", "Updating the protection engine", true),
+        step("scripts", "Turning on script scanning", false),
         step("service", "Refreshing the Windows service", false),
         step("register", "Updating Installed apps", false),
         step("start", "Starting protection", false),
@@ -475,7 +477,11 @@ pub fn update_steps() -> Vec<Step> {
 }
 
 pub fn uninstall_steps(opts: &UninstallOptions, facts: &Facts) -> Vec<Step> {
-    let mut v = vec![step("stop", "Stopping protection", false), step("app", "Closing the Dwarpal app", false)];
+    let mut v = vec![
+        step("stop", "Stopping protection", false),
+        step("app", "Closing the Dwarpal app", false),
+        step("scripts", "Disconnecting script scanning", false),
+    ];
     if facts.firewall {
         v.push(step("firewall", "Removing firewall rules", false));
     }
@@ -970,6 +976,7 @@ mod tests {
                 "files",
                 "secure",
                 "engine",
+                "scripts",
                 "shortcuts",
                 "register",
                 "autostart",
@@ -990,7 +997,10 @@ mod tests {
             adguard: false,
             desktop: false,
         };
-        assert_eq!(ids(&none), ["prepare", "files", "secure", "engine", "shortcuts", "register", "autostart", "start"]);
+        assert_eq!(
+            ids(&none),
+            ["prepare", "files", "secure", "engine", "scripts", "shortcuts", "register", "autostart", "start"]
+        );
         let fatal: Vec<_> = install_steps(&all).into_iter().filter(|s| s.fatal).map(|s| s.id).collect();
         assert_eq!(fatal, ["files", "engine"]);
     }
@@ -1019,9 +1029,22 @@ mod tests {
         let ids: Vec<_> = steps.iter().map(|s| s.id).collect();
         assert_eq!(
             ids,
-            ["stop", "app", "firewall", "web", "dns", "autostart", "hooks", "shortcuts", "register", "data", "files"]
+            [
+                "stop",
+                "app",
+                "scripts",
+                "firewall",
+                "web",
+                "dns",
+                "autostart",
+                "hooks",
+                "shortcuts",
+                "register",
+                "data",
+                "files"
+            ]
         );
-        assert_eq!(steps[4].label, "Setting DNS back to automatic");
+        assert_eq!(steps[5].label, "Setting DNS back to automatic");
         assert!(steps.iter().all(|s| !s.fatal));
         let bare = Facts::from_config(&json!({}));
         let steps = uninstall_steps(&UninstallOptions { purge: false, dns_reset: true, ..Default::default() }, &bare);
@@ -1064,7 +1087,7 @@ mod tests {
     #[test]
     fn update_plan_never_touches_choices() {
         let ids: Vec<_> = update_steps().iter().map(|s| s.id).collect();
-        assert_eq!(ids, ["prepare", "files", "secure", "engine", "service", "register", "start", "app"]);
+        assert_eq!(ids, ["prepare", "files", "secure", "engine", "scripts", "service", "register", "start", "app"]);
         for absent in ["autostart", "web", "firewall", "hooks", "documents", "dns", "shortcuts", "database"] {
             assert!(!ids.contains(&absent), "{absent} must not run during an update");
         }

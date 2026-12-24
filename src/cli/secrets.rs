@@ -35,7 +35,8 @@ pub fn run(home: &Home, cmd: SecretsCmd) -> Result<i32> {
 }
 
 fn scan(home: &Home, path: PathBuf, staged: bool, json: bool) -> Result<i32> {
-    let cfg = home.load_config()?.secrets;
+    let mut cfg = home.load_config()?.secrets;
+    dwarpal::protection::stealer::traps::allow_in(home, &mut cfg.allow_paths);
     let target = normalize(&path);
     if !target.exists() {
         bail!("{} does not exist", target.display());

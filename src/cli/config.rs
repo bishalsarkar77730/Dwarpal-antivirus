@@ -94,6 +94,7 @@ fn apply(home: &Home, file: &Path, sha256: Option<&str>, json: bool) -> Result<i
             return Ok(EXIT_FAILURE);
         }
     };
+    dwarpal::protection::lock::check_config(home, &cfg)?;
     home.require_secure_write("Saving settings")?;
     home.save_config(&cfg)?;
     log::info!("settings replaced from {}", file.display());

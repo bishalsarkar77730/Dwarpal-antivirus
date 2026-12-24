@@ -1,4 +1,4 @@
-use crate::install::{cli_args, read_config};
+use crate::install::{cli_args, dwarpal_home, read_config};
 use crate::plan::{
     db_dir_or_default, remove_except, run_plan, uninstall_steps, Facts, Layout, Outcome, Report, Step,
     UninstallOptions, RUN_NAME,
@@ -6,6 +6,8 @@ use crate::plan::{
 use crate::{drives, sys};
 use anyhow::{anyhow, Result};
 use dwarpal::platform::service;
+use dwarpal::protection::lock;
+use dwarpal::protection::scripts::register;
 use dwarpal::protection::snapshots::vaultdir;
 use dwarpal_ui::win::set_run_entry;
 use serde_json::Value;
@@ -95,6 +97,9 @@ impl Uninstaller {
     }
 
     fn stop(&self) -> Outcome {
+        if lock::remove(&dwarpal_home(&self.layout)).is_err() {
+            let _ = lock::pause_for_setup(&dwarpal_home(&self.layout));
+        }
         let removed = service::uninstall();
         let Some(cli) = self.cli() else {
             return match removed {
@@ -105,10 +110,16 @@ impl Uninstaller {
         };
         let result = sys::run(&cli, &self.args(&["stop"]), Duration::from_secs(25), false);
         thread::sleep(Duration::from_millis(600));
+        let online = sys::run(&cli, &self.args(&["panic", "off"]), LONG, false);
+        let _ = sys::run(&cli, &self.args(&["net", "unblock", "--all"]), LONG, false);
         let _ = sys::run(&cli, &self.args(&["tripwire", "remove"]), SHORT, false);
+        let _ = sys::run(&cli, &self.args(&["traps", "remove"]), SHORT, false);
         let _ = sys::run(&cli, &self.args(&["stealer", "disarm"]), SHORT, false);
         match (removed, result) {
             (Err(e), _) => Outcome::fail(format!("the Windows service could not be removed: {e:#}")),
+            (Ok(_), Ok((0, _))) if !matches!(online, Ok((0, _))) => Outcome::warn(
+                "The panic button could not be checked. If the internet stays off, Windows turns it back on at the time limit",
+            ),
             (Ok(svc), Ok((0, _))) => Outcome::ok(if svc {
                 "Protection stopped and the Windows service removed"
             } else {
@@ -255,6 +266,9 @@ impl Uninstaller {
                 }
                 let removed = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
                 if removed.is_err() {
+                    if path.is_file() {
+                        sys::remove_at_restart(&path);
+                    }
                     locked.push(e.file_name().to_string_lossy().into_owned());
                 }
             }
@@ -263,7 +277,11 @@ impl Uninstaller {
         if locked.is_empty() {
             Outcome::ok("Program files removed")
         } else {
-            Outcome::fail(format!("still in use, removed when you close this window: {}", locked.join(", ")))
+            sys::remove_at_restart(dir);
+            Outcome::warn(format!(
+                "still used by an open program, removed when you close it or restart the PC: {}",
+                locked.join(", ")
+            ))
         }
     }
 
@@ -274,6 +292,10 @@ impl Uninstaller {
                 sys::kill_app();
                 Outcome::ok("App closed")
             }
+            "scripts" => match register::unregister() {
+                Ok(_) => Outcome::ok("Windows no longer asks Dwarpal about scripts"),
+                Err(e) => Outcome::fail(format!("{e:#}")),
+            },
             "firewall" => self.soft(&["firewall", "disable"], LONG, "Firewall rules removed"),
             "web" => self.soft(&["web", "disable"], LONG, "Web Shield is off"),
             "dns" => self.dns(),

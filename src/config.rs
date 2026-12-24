@@ -1,8 +1,10 @@
 use crate::detection::feeds::DetectionConfig;
+use crate::detection::inspect::FileChecksConfig;
 use crate::devguard::secrets::SecretsConfig;
 use crate::devguard::typosquat::TyposquatConfig;
 use crate::dns::resolver::ResolverConfig;
 use crate::dns::DnsConfig;
+use crate::firewall::panic::PanicConfig;
 use crate::firewall::FirewallConfig;
 use crate::platform::apps::AppsConfig;
 use crate::platform::checkup::CheckupConfig;
@@ -13,17 +15,23 @@ use crate::protection::behavior::BehaviorConfig;
 use crate::protection::clipboard::ClipboardConfig;
 use crate::protection::extensions::ExtensionsConfig;
 use crate::protection::idlescan::IdleScanConfig;
+use crate::protection::keyboard::KeyboardConfig;
+use crate::protection::netwatch::NetWatchConfig;
+use crate::protection::network::NetworkConfig;
 use crate::protection::persistence::PersistenceConfig;
 use crate::protection::privacy::PrivacyConfig;
 use crate::protection::pup::PupConfig;
 use crate::protection::remote::RemoteConfig;
+use crate::protection::scripts::ScriptsConfig;
 use crate::protection::snapshots::SnapshotConfig;
+use crate::protection::stealer::traps::TrapsConfig;
 use crate::protection::stealer::StealerConfig;
 use crate::protection::tripwire::TripwireConfig;
 use crate::protection::usb::UsbConfig;
 use crate::util::{self, read_json, write_json_atomic};
 use crate::web::links::LinkCheckConfig;
 use crate::web::WebConfig;
+use crate::weekly::WeeklyConfig;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -92,9 +100,12 @@ pub struct Config {
     pub tripwire: TripwireConfig,
     pub persistence: PersistenceConfig,
     pub usb: UsbConfig,
+    pub keyboard: KeyboardConfig,
+    pub network: NetworkConfig,
     pub secrets: SecretsConfig,
     pub service: ServiceConfig,
     pub stealer: StealerConfig,
+    pub traps: TrapsConfig,
     pub checkup: CheckupConfig,
     pub privacy: PrivacyConfig,
     pub clipboard: ClipboardConfig,
@@ -110,7 +121,12 @@ pub struct Config {
     pub apps: AppsConfig,
     pub behavior: BehaviorConfig,
     pub runguard: RunGuardConfig,
+    pub scripts: ScriptsConfig,
+    pub weekly: WeeklyConfig,
+    pub file_checks: FileChecksConfig,
     pub performance: PerformanceConfig,
+    pub panic: PanicConfig,
+    pub netwatch: NetWatchConfig,
 }
 
 impl Default for Config {
@@ -133,9 +149,12 @@ impl Default for Config {
             tripwire: TripwireConfig::default(),
             persistence: PersistenceConfig::default(),
             usb: UsbConfig::default(),
+            keyboard: KeyboardConfig::default(),
+            network: NetworkConfig::default(),
             secrets: SecretsConfig::default(),
             service: ServiceConfig::default(),
             stealer: StealerConfig::default(),
+            traps: TrapsConfig::default(),
             checkup: CheckupConfig::default(),
             privacy: PrivacyConfig::default(),
             clipboard: ClipboardConfig::default(),
@@ -151,7 +170,12 @@ impl Default for Config {
             apps: AppsConfig::default(),
             behavior: BehaviorConfig::default(),
             runguard: RunGuardConfig::default(),
+            scripts: ScriptsConfig::default(),
+            weekly: WeeklyConfig::default(),
+            file_checks: FileChecksConfig::default(),
             performance: PerformanceConfig::default(),
+            panic: PanicConfig::default(),
+            netwatch: NetWatchConfig::default(),
         }
     }
 }
@@ -446,6 +470,7 @@ impl Home {
     }
 
     pub fn save_config(&self, cfg: &Config) -> Result<()> {
+        crate::protection::lock::check_config(self, cfg)?;
         self.write_secure_json(&self.config_path(), cfg)
     }
 

@@ -2,8 +2,9 @@ use super::{AppEvent, Shared};
 use anyhow::{bail, Context, Result};
 use dwarpal_ui::text::{t, tf};
 use dwarpal_ui::win::wide;
+use dwarpal_update_verify as update_verify;
+use ed25519_dalek::VerifyingKey;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -32,6 +33,7 @@ pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const REPO: Option<&str> = option_env!("DWARPAL_UPDATE_REPO");
 const USER_AGENT: &str = "Dwarpal-Updater";
 const SUMS: &str = "SHA256SUMS.txt";
+const KEYS: &str = include_str!("../../../update-keys.txt");
 const DAY: u64 = 24 * 60 * 60;
 const MAX_INSTALLER: u64 = 512 * 1024 * 1024;
 const MAX_SUMS: u64 = 1024 * 1024;
@@ -137,10 +139,26 @@ pub struct Release {
     pub page: String,
     pub installer: Asset,
     pub sums: Asset,
+    pub signature: Option<Asset>,
 }
 
 pub fn installer_name(version: &Version) -> String {
-    format!("DwarpalSetup-{version}.exe")
+    update_verify::installer_name(&version.to_string())
+}
+
+fn parse_update_keys(text: &str) -> Result<Vec<VerifyingKey>> {
+    match update_verify::parse_keys(text) {
+        Ok(keys) if keys.is_empty() => bail!("{}", t("update.no_key")),
+        Ok(keys) => Ok(keys),
+        Err(e) => {
+            log::error!("app updates are off: {e}");
+            bail!("{}", t("update.no_key"))
+        }
+    }
+}
+
+fn update_keys() -> Result<Vec<VerifyingKey>> {
+    parse_update_keys(KEYS)
 }
 
 pub fn valid_repo(slug: &str) -> bool {
@@ -180,8 +198,9 @@ pub fn parse_release(v: &Value, repo: &str) -> Result<Release> {
     let list = v["assets"].as_array().map(Vec::as_slice).unwrap_or_default();
     let installer = asset(list, &installer_name(&version), repo)?;
     let sums = asset(list, SUMS, repo)?;
+    let signature = asset(list, &update_verify::signature_name(&installer.name), repo).ok();
     let page = v["html_url"].as_str().unwrap_or_default().to_string();
-    Ok(Release { version, page, installer, sums })
+    Ok(Release { version, page, installer, sums, signature })
 }
 
 pub fn parse_sums(text: &str, name: &str) -> Option<String> {
@@ -217,10 +236,10 @@ pub fn signature_policy(current: &Signer, update: &Signer) -> Result<Option<Stri
             *code as u32
         ),
         (Signer::Unsigned, Signer::Unsigned) => {
-            Ok(Some("this is an unsigned build and so is the update; only the checksum was verified".into()))
+            Ok(Some("this is an unsigned build and so is the update; its checksum and Dwarpal update signature matched".into()))
         }
         (Signer::Unsigned, Signer::Trusted(s)) => {
-            Ok(Some(format!("this is an unsigned build; the update is signed by \"{s}\" and its checksum matched")))
+            Ok(Some(format!("this is an unsigned build; the update is signed by \"{s}\" and its checksum and Dwarpal update signature matched")))
         }
     }
 }
@@ -346,6 +365,7 @@ pub fn status(shared: &Shared) -> Value {
     };
     json!({
         "configured": repo().is_some(),
+        "can_install": repo().is_some() && update_keys().is_ok(),
         "repo": repo(),
         "current": CURRENT,
         "auto": ui.auto_update(),
@@ -498,6 +518,23 @@ fn download_sums(asset: &Asset) -> Result<String> {
     Ok(text)
 }
 
+fn download_signature(asset: Option<&Asset>) -> Result<Vec<u8>> {
+    let Some(asset) = asset else { bail!("{}", t("update.sig_missing")) };
+    let resp = agent(Duration::from_secs(60)).get(&asset.url).call().map_err(|e| match e {
+        ureq::Error::Status(404, _) => anyhow::anyhow!("{}", t("update.sig_missing")),
+        e => http_error(e, "update.what.download"),
+    })?;
+    let mut data = vec![];
+    resp.into_reader()
+        .take(update_verify::MAX_SIGNATURE_FILE as u64 + 1)
+        .read_to_end(&mut data)
+        .context("reading the update's signature")?;
+    if update_verify::parse_signature(&data).is_err() {
+        bail!("{}", t("update.sig_damaged"));
+    }
+    Ok(data)
+}
+
 fn download_installer(shared: &Shared, asset: &Asset, dest: &Path) -> Result<()> {
     if asset.size > MAX_INSTALLER {
         bail!("the installer is unexpectedly large ({} bytes)", asset.size);
@@ -537,17 +574,54 @@ fn download_installer(shared: &Shared, asset: &Asset, dest: &Path) -> Result<()>
     Ok(())
 }
 
-fn sha256_of(file: &mut File) -> Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
+struct Expected<'a> {
+    version: &'a Version,
+    checksum: &'a str,
+    signature: &'a [u8],
+    keys: &'a [VerifyingKey],
+    publisher: &'a Signer,
+}
+
+fn check_locked(dest: &Path, file: &mut File, want: &Expected) -> Result<Signer> {
+    let (size, sha256) = update_verify::measure(file).context("reading the downloaded installer")?;
+    if hex::encode(sha256) != want.checksum {
+        bail!("{}", t("update.checksum"));
     }
-    Ok(hex::encode(hasher.finalize()))
+    let update = update_verify::Update {
+        version: want.version.to_string(),
+        file: dest.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string(),
+        size,
+        sha256,
+    };
+    if let Err(e) = update_verify::verify(want.keys, &update, want.signature) {
+        log::error!("update {} was refused: {e}", want.version);
+        bail!(
+            "{}",
+            t(match e {
+                update_verify::Error::NoKeys | update_verify::Error::BadKeys(_) => "update.no_key",
+                update_verify::Error::Malformed => "update.sig_damaged",
+                _ => "update.sig_wrong",
+            })
+        );
+    }
+    let update = signer(dest, Some(file));
+    if let Some(warning) = signature_policy(want.publisher, &update)? {
+        log::warn!("{warning}");
+    }
+    Ok(update)
+}
+
+fn check_installer(dest: &Path, want: &Expected) -> Result<(File, Signer)> {
+    let opened = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(dest)
+        .with_context(|| format!("opening {}", dest.display()));
+    let checked = opened.and_then(|mut file| check_locked(dest, &mut file, want).map(|signer| (file, signer)));
+    if checked.is_err() {
+        let _ = fs::remove_file(dest);
+    }
+    checked
 }
 
 fn launch_elevated(exe: &Path, owner: isize) -> Result<()> {
@@ -586,6 +660,7 @@ fn install_inner(shared: &Arc<Shared>) -> Result<Value> {
     if repo().is_none() {
         bail!("{}", t("update.no_source"));
     }
+    let keys = update_keys()?;
     let mut release = shared.updates.lock().ok().and_then(|u| u.latest.clone());
     if release.is_none() {
         check(shared, true)?;
@@ -596,6 +671,7 @@ fn install_inner(shared: &Arc<Shared>) -> Result<Value> {
         bail!("{}", tf("update.newest", &[("version", CURRENT)]));
     }
     set_phase(shared, Phase::Downloading, 0);
+    let signature = download_signature(release.signature.as_ref())?;
     let sums = download_sums(&release.sums)?;
     let expected = parse_sums(&sums, &release.installer.name)
         .with_context(|| format!("SHA256SUMS.txt has no checksum for {}", release.installer.name))?;
@@ -605,23 +681,17 @@ fn install_inner(shared: &Arc<Shared>) -> Result<Value> {
     let dest = dir.join(&release.installer.name);
     download_installer(shared, &release.installer, &dest)?;
     set_phase(shared, Phase::Verifying, 100);
-    let mut file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(&dest)
-        .with_context(|| format!("opening {}", dest.display()))?;
-    let actual = sha256_of(&mut file)?;
-    if actual != expected {
-        drop(file);
-        let _ = fs::remove_file(&dest);
-        bail!("{}", t("update.checksum"));
-    }
     let me = std::env::current_exe().context("finding the running app")?;
-    let current = signer(&me, None);
-    let update = signer(&dest, Some(&file));
-    if let Some(warning) = signature_policy(&current, &update)? {
-        log::warn!("{warning}");
-    }
+    let (file, update) = check_installer(
+        &dest,
+        &Expected {
+            version: &release.version,
+            checksum: &expected,
+            signature: &signature,
+            keys: &keys,
+            publisher: &signer(&me, None),
+        },
+    )?;
     set_phase(shared, Phase::Launching, 100);
     let owner = shared.hwnd.load(Ordering::SeqCst);
     let launched = launch_elevated(&dest, owner);
@@ -657,6 +727,7 @@ pub fn install(shared: &Arc<Shared>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer as _, SigningKey};
 
     fn v(s: &str) -> Version {
         Version::parse(s).unwrap()
@@ -720,6 +791,21 @@ mod tests {
         assert_eq!(r.installer.url, url);
         assert_eq!(r.installer.size, 9_000_000);
         assert_eq!(r.sums.name, "SHA256SUMS.txt");
+        assert_eq!(r.signature, None);
+
+        let mut signed = release_json("v0.4.0", url);
+        let add = |j: &mut Value, link: String| {
+            let item = json!({ "name": "DwarpalSetup-0.4.0.exe.sig", "size": 160, "browser_download_url": link });
+            j["assets"].as_array_mut().unwrap().push(item);
+        };
+        add(&mut signed, format!("{url}.sig"));
+        let sig = parse_release(&signed, "owner/dwarpal").unwrap().signature.unwrap();
+        assert_eq!(sig.name, "DwarpalSetup-0.4.0.exe.sig");
+        assert_eq!(sig.url, format!("{url}.sig"));
+
+        let mut elsewhere = release_json("v0.4.0", url);
+        add(&mut elsewhere, "https://evil.example/DwarpalSetup-0.4.0.exe.sig".into());
+        assert_eq!(parse_release(&elsewhere, "owner/dwarpal").unwrap().signature, None);
         assert!(r.page.ends_with("/v0.4.0"));
     }
 
@@ -766,6 +852,168 @@ mod tests {
         assert!(signature_policy(&Signer::Unsigned, &Signer::Trusted("CN=X".into())).unwrap().is_some());
         assert!(signature_policy(&Signer::Unsigned, &Signer::Invalid(5)).is_err());
         assert!(signature_policy(&Signer::Invalid(5), &Signer::Unsigned).is_err());
+    }
+
+    struct Lab {
+        dir: tempfile::TempDir,
+        version: Version,
+        signature: Vec<u8>,
+        keys: Vec<VerifyingKey>,
+    }
+
+    fn test_key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn sign_as(key: &SigningKey, version: &str, file: &str, data: &[u8]) -> Vec<u8> {
+        let (size, sha256) = update_verify::measure(&mut &data[..]).unwrap();
+        let update = update_verify::Update { version: version.into(), file: file.into(), size, sha256 };
+        update_verify::format_signature(&key.sign(&update_verify::message(&update).unwrap())).into_bytes()
+    }
+
+    impl Lab {
+        fn new() -> Self {
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                version: v("9.1.0"),
+                signature: sign_as(&test_key(1), "9.1.0", "DwarpalSetup-9.1.0.exe", b"new installer"),
+                keys: vec![test_key(1).verifying_key()],
+            }
+        }
+
+        fn dest(&self) -> PathBuf {
+            self.dir.path().join(installer_name(&self.version))
+        }
+
+        fn check(&self, data: &[u8]) -> Result<(File, Signer)> {
+            fs::write(self.dest(), data).unwrap();
+            let checksum = hex::encode(update_verify::measure(&mut &data[..]).unwrap().1);
+            check_installer(
+                &self.dest(),
+                &Expected {
+                    version: &self.version,
+                    checksum: &checksum,
+                    signature: &self.signature,
+                    keys: &self.keys,
+                    publisher: &Signer::Unsigned,
+                },
+            )
+        }
+
+        fn refuses(&self, data: &[u8], message: &str) {
+            let err = self.check(data).unwrap_err().to_string();
+            assert_eq!(err, t(message));
+            assert!(!self.dest().exists(), "the refused installer must be deleted");
+        }
+    }
+
+    #[test]
+    fn accepts_a_signed_update_and_keeps_it_locked() {
+        let lab = Lab::new();
+        let (file, signer) = lab.check(b"new installer").unwrap();
+        assert_eq!(signer, Signer::Unsigned);
+        assert!(OpenOptions::new().write(true).open(lab.dest()).is_err());
+        assert!(fs::remove_file(lab.dest()).is_err());
+        assert!(fs::rename(lab.dest(), lab.dir.path().join("x.exe")).is_err());
+        drop(file);
+        assert_eq!(fs::read(lab.dest()).unwrap(), b"new installer");
+    }
+
+    #[test]
+    fn refuses_a_tampered_installer_even_with_a_matching_checksum() {
+        Lab::new().refuses(b"bad installer", "update.sig_wrong");
+    }
+
+    #[test]
+    fn refuses_a_signature_from_another_key() {
+        let mut lab = Lab::new();
+        lab.signature = sign_as(&test_key(7), "9.1.0", "DwarpalSetup-9.1.0.exe", b"new installer");
+        lab.refuses(b"new installer", "update.sig_wrong");
+    }
+
+    #[test]
+    fn refuses_an_old_release_dressed_up_as_a_new_one() {
+        let mut lab = Lab::new();
+        lab.signature = sign_as(&test_key(1), "0.4.0", "DwarpalSetup-0.4.0.exe", b"old installer");
+        lab.refuses(b"old installer", "update.sig_wrong");
+        lab.signature = sign_as(&test_key(1), "0.4.0", "DwarpalSetup-9.1.0.exe", b"old installer");
+        lab.refuses(b"old installer", "update.sig_wrong");
+    }
+
+    #[test]
+    fn refuses_a_signature_for_another_file_name() {
+        let mut lab = Lab::new();
+        lab.signature = sign_as(&test_key(1), "9.1.0", "Other-9.1.0.exe", b"new installer");
+        lab.refuses(b"new installer", "update.sig_wrong");
+    }
+
+    #[test]
+    fn refuses_damaged_signature_files() {
+        let mut lab = Lab::new();
+        let good = lab.signature.clone();
+        for bad in [vec![], good[..good.len() / 2].to_vec(), b"<html></html>".to_vec(), vec![0xff; 4096]] {
+            lab.signature = bad;
+            lab.refuses(b"new installer", "update.sig_damaged");
+        }
+    }
+
+    #[test]
+    fn refuses_a_wrong_checksum() {
+        let lab = Lab::new();
+        fs::write(lab.dest(), b"new installer").unwrap();
+        let want = Expected {
+            version: &lab.version,
+            checksum: &"0".repeat(64),
+            signature: &lab.signature,
+            keys: &lab.keys,
+            publisher: &Signer::Unsigned,
+        };
+        assert_eq!(check_installer(&lab.dest(), &want).unwrap_err().to_string(), t("update.checksum"));
+        assert!(!lab.dest().exists());
+    }
+
+    #[test]
+    fn still_needs_the_same_publisher() {
+        let lab = Lab::new();
+        fs::write(lab.dest(), b"new installer").unwrap();
+        let checksum = hex::encode(update_verify::measure(&mut &b"new installer"[..]).unwrap().1);
+        let want = Expected {
+            version: &lab.version,
+            checksum: &checksum,
+            signature: &lab.signature,
+            keys: &lab.keys,
+            publisher: &Signer::Trusted("CN=Dwarpal".into()),
+        };
+        assert!(check_installer(&lab.dest(), &want).is_err());
+        assert!(!lab.dest().exists());
+    }
+
+    #[test]
+    fn accepts_the_second_key() {
+        let mut lab = Lab::new();
+        lab.keys = vec![test_key(2).verifying_key(), test_key(1).verifying_key()];
+        assert!(lab.check(b"new installer").is_ok());
+    }
+
+    #[test]
+    fn refuses_everything_without_a_key() {
+        let mut lab = Lab::new();
+        lab.keys.clear();
+        lab.refuses(b"new installer", "update.no_key");
+        for text in ["", "\r\n", "not a key"] {
+            assert_eq!(parse_update_keys(text).unwrap_err().to_string(), t("update.no_key"));
+        }
+        assert!(parse_update_keys(&hex::encode(test_key(1).verifying_key().to_bytes())).is_ok());
+    }
+
+    #[test]
+    fn a_missing_signature_stops_before_any_download() {
+        assert_eq!(download_signature(None).unwrap_err().to_string(), t("update.sig_missing"));
+    }
+
+    #[test]
+    fn the_shipped_key_list_is_valid() {
+        update_verify::parse_keys(KEYS).unwrap();
     }
 
     #[test]

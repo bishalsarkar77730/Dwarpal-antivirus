@@ -265,10 +265,12 @@ mod imp {
 pub use imp::{delete_if_empty, delete_tree, get_string, set_string};
 pub use imp::{delete_value, exists, get_dword, string_values, subkeys};
 
+const MAX_EXPANDED: usize = 64 * 1024;
+
 pub fn expand_env(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find('%') {
+    while let Some(start) = rest.find('%').filter(|_| out.len() < MAX_EXPANDED) {
         out.push_str(&rest[..start]);
         let after = &rest[start + 1..];
         match after.find('%') {

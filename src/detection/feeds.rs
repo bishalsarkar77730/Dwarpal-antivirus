@@ -3,6 +3,7 @@ use crate::detection::bazaar;
 use crate::detection::hashdb::{self, Entry, HashDb};
 use crate::detection::location::{self, dir_size, NEEDED_BYTES};
 use crate::detection::md5list::{self, Md5List};
+use crate::detection::sandbox::{self, Content};
 use crate::detection::yara::{self, YaraRules};
 use crate::detection::yarapack::{self, RepoInfo};
 use crate::util::{read_json, sha256_bytes, sha256_file, write_atomic, write_json_atomic};
@@ -27,6 +28,10 @@ pub const VIRUSSHARE_LISTS: u32 = 520;
 const KNOWN_FILES: &[&str] = &[HASHES_FILE, RULES_FILE, ADVISORY_FILE, VIRUSSHARE_FILE];
 const MAX_ADVISORY: usize = 300_000;
 const MAX_LIST_FILE: u64 = 64 * 1024 * 1024;
+const MAX_LIST_SET: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_LIST_NUMBER: u32 = 10_000;
+const LIST_NAMES: &str =
+    "they are named like VirusShare_00519.md5, or VirusShare_0-510_MR4n6_Hash_Sets_RAW_2026_Q3.zip from MantaRay";
 const PART_FILE: &str = ".malwarebazaar-full.part";
 const MAX_FULL_FEED: u64 = 1024 * 1024 * 1024;
 const MAX_SMALL_FEED: u64 = 128 * 1024 * 1024;
@@ -48,6 +53,7 @@ pub struct DetectionConfig {
     pub yara_max_bytes: u64,
     pub yara_timeout_ms: u64,
     pub yara_disabled_rules: Vec<String>,
+    pub sandbox: bool,
     pub data_dir: Option<PathBuf>,
     pub location_confirmed: bool,
     pub threatfox_url: String,
@@ -71,6 +77,7 @@ impl Default for DetectionConfig {
             yara_max_bytes: 32 * 1024 * 1024,
             yara_timeout_ms: 5000,
             yara_disabled_rules: vec![],
+            sandbox: true,
             data_dir: None,
             location_confirmed: false,
             threatfox_url: "https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/full.csv.zip".into(),
@@ -167,6 +174,7 @@ pub struct DbStatus {
     pub virusshare_total_lists: u32,
     pub virusshare_next: Option<u32>,
     pub virusshare_bytes: u64,
+    pub sandbox: sandbox::Status,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -353,22 +361,22 @@ fn file_intact(dir: &Path, rec: &FileRecord, name: &str) -> bool {
         && sha256_file(&path).is_ok_and(|s| s.eq_ignore_ascii_case(&rec.sha256))
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Loaded {
     pub hashes: Option<Arc<HashDb>>,
-    pub yara: Option<Arc<YaraRules>>,
+    pub content: Arc<Content>,
     pub advisory: Option<Arc<HashDb>>,
     pub virusshare: Option<Arc<Md5List>>,
     pub version: u64,
 }
 
-type CacheKey = (PathBuf, PathBuf, u64, bool, bool, bool, u64, u64, Vec<String>);
+type CacheKey = (PathBuf, PathBuf, u64, bool, bool, bool, bool, u64, u64, Vec<String>);
 
 #[derive(Default)]
 struct CacheSlot {
     key: Option<CacheKey>,
     hashes: Weak<HashDb>,
-    yara: Weak<YaraRules>,
+    content: Weak<Content>,
     advisory: Weak<HashDb>,
     virusshare: Weak<Md5List>,
 }
@@ -377,9 +385,6 @@ static CACHE: Mutex<Option<CacheSlot>> = Mutex::new(None);
 
 pub fn load(home: &Home, cfg: &DetectionConfig) -> Loaded {
     let manifest = DbManifest::load(home);
-    if manifest.version == 0 {
-        return Loaded::default();
-    }
     let dir = db_dir(home, cfg);
     let key: CacheKey = (
         home.root.clone(),
@@ -388,35 +393,48 @@ pub fn load(home: &Home, cfg: &DetectionConfig) -> Loaded {
         cfg.hashes,
         cfg.yara,
         cfg.virusshare,
+        cfg.sandbox,
         cfg.yara_max_bytes,
         cfg.yara_timeout_ms,
         cfg.yara_disabled_rules.clone(),
     );
+    let rules_ok = |c: &Arc<Content>| !cfg.yara || c.has_rules() || !manifest.files.contains_key(RULES_FILE);
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let slot = guard.get_or_insert_with(CacheSlot::default);
     if slot.key.as_ref() == Some(&key) {
         let hashes = slot.hashes.upgrade();
-        let yara = slot.yara.upgrade();
+        let content = slot.content.upgrade().filter(&rules_ok);
         let hashes_ok = !cfg.hashes || hashes.is_some() || !manifest.files.contains_key(HASHES_FILE);
-        let yara_ok = !cfg.yara || yara.is_some() || !manifest.files.contains_key(RULES_FILE);
         let advisory = slot.advisory.upgrade();
         let virusshare = slot.virusshare.upgrade();
         let advisory_ok = !cfg.hashes || advisory.is_some() || !manifest.files.contains_key(ADVISORY_FILE);
         let virusshare_ok = !cfg.virusshare || virusshare.is_some() || !manifest.files.contains_key(VIRUSSHARE_FILE);
-        if hashes_ok && yara_ok && advisory_ok && virusshare_ok {
-            return Loaded { hashes, yara, advisory, virusshare, version: manifest.version };
+        if let Some(content) = content.filter(|_| hashes_ok && advisory_ok && virusshare_ok) {
+            return Loaded { hashes, content, advisory, virusshare, version: manifest.version };
         }
     }
     let hashes = if cfg.hashes { load_hashes(&dir, &manifest, HASHES_FILE) } else { None };
     let advisory = if cfg.hashes { load_hashes(&dir, &manifest, ADVISORY_FILE) } else { None };
     let virusshare = if cfg.virusshare { load_virusshare(&dir, &manifest) } else { None };
-    let yara = if cfg.yara { load_yara(&dir, &manifest, cfg) } else { None };
+    let content = match slot.content.upgrade().filter(|c| rules_ok(c) && slot.key.as_ref() == Some(&key)) {
+        Some(same) => same,
+        None => {
+            let sources = if cfg.yara { rule_sources(&dir, &manifest, cfg) } else { vec![] };
+            let options = sandbox::Options {
+                sandbox: cfg.sandbox,
+                max_bytes: cfg.yara_max_bytes,
+                timeout: Duration::from_millis(cfg.yara_timeout_ms.max(100)),
+            };
+            let same_place = slot.key.as_ref().is_some_and(|k| k.0 == key.0 && k.1 == key.1);
+            Content::new(home, &sources, options, slot.content.upgrade().filter(|_| same_place))
+        }
+    };
     slot.key = Some(key);
     slot.hashes = hashes.as_ref().map(Arc::downgrade).unwrap_or_default();
-    slot.yara = yara.as_ref().map(Arc::downgrade).unwrap_or_default();
+    slot.content = Arc::downgrade(&content);
     slot.advisory = advisory.as_ref().map(Arc::downgrade).unwrap_or_default();
     slot.virusshare = virusshare.as_ref().map(Arc::downgrade).unwrap_or_default();
-    Loaded { hashes, yara, advisory, virusshare, version: manifest.version }
+    Loaded { hashes, content, advisory, virusshare, version: manifest.version }
 }
 
 fn load_virusshare(dir: &Path, manifest: &DbManifest) -> Option<Arc<Md5List>> {
@@ -441,23 +459,17 @@ fn load_hashes(dir: &Path, manifest: &DbManifest, name: &str) -> Option<Arc<Hash
     }
 }
 
-fn load_yara(dir: &Path, manifest: &DbManifest, cfg: &DetectionConfig) -> Option<Arc<YaraRules>> {
-    let src = verified_read(dir, manifest, RULES_FILE)?;
-    let src = String::from_utf8_lossy(&src);
+fn rule_sources(dir: &Path, manifest: &DbManifest, cfg: &DetectionConfig) -> Vec<String> {
+    let Some(src) = verified_read(dir, manifest, RULES_FILE) else { return vec![] };
+    let src = String::from_utf8_lossy(&src).into_owned();
     let mut disabled = builtin_disabled_rules();
     disabled.extend(cfg.yara_disabled_rules.iter().cloned());
     let (trimmed, dropped) = yarapack::drop_rules(&src, &disabled);
-    let compiled = if dropped > 0 {
-        YaraRules::compile(&trimmed).or_else(|e| {
-            log::warn!("YARA rules failed to compile without the disabled rules ({e:#}); loading all of them");
-            YaraRules::compile(&src)
-        })
+    if dropped > 0 {
+        vec![trimmed, src]
     } else {
-        YaraRules::compile(&src)
-    };
-    let rules = compiled.map_err(|e| log::warn!("YARA rules failed to compile: {e:#}")).ok()?;
-    let rules = rules.with_limits(cfg.yara_max_bytes, Duration::from_millis(cfg.yara_timeout_ms.max(100)));
-    (rules.count() > 0).then(|| Arc::new(rules))
+        vec![src]
+    }
 }
 
 fn agent() -> ureq::Agent {
@@ -1081,29 +1093,119 @@ fn list_number(path: &Path) -> Option<u32> {
     (digits.len() == 5 && plain).then(|| digits.parse().ok()).flatten()
 }
 
-fn find_lists(paths: &[PathBuf]) -> Result<BTreeMap<u32, PathBuf>> {
-    let mut found = BTreeMap::new();
+fn list_set(path: &Path) -> Option<(u32, u32)> {
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let rest = name.strip_prefix("virusshare_")?;
+    let stem = rest.strip_suffix(".zip").or_else(|| rest.strip_suffix(".md5"))?;
+    let (range, tail) = stem.split_once('_')?;
+    let (first, last) = range.split_once('-')?;
+    let number = |d: &str| (d.len() <= 5 && d.bytes().all(|b| b.is_ascii_digit())).then(|| d.parse::<u32>().ok())?;
+    let (first, last) = (number(first)?, number(last)?);
+    (tail.starts_with("mr4n6_hash_sets") && first <= last && last < MAX_LIST_NUMBER).then_some((first, last))
+}
+
+#[derive(Debug)]
+struct ListFile {
+    path: PathBuf,
+    first: u32,
+    last: u32,
+    size: u64,
+}
+
+fn is_zip(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
+
+fn open_zip(path: &Path) -> Result<zip::ZipArchive<File>> {
+    zip::ZipArchive::new(File::open(path)?).context("the zip is damaged or not fully downloaded")
+}
+
+fn zipped_lists(zip: &mut zip::ZipArchive<File>) -> Result<Vec<(usize, u64)>> {
+    let mut found = Vec::new();
+    for i in 0..zip.len() {
+        let e = zip.by_index(i)?;
+        if e.is_file() && e.name().to_ascii_lowercase().ends_with(".md5") {
+            found.push((i, e.size()));
+        }
+    }
+    Ok(found)
+}
+
+fn list_file(path: &Path) -> Option<ListFile> {
+    let single = list_number(path).map(|n| (n, n));
+    let (first, last) = single.or_else(|| list_set(path))?;
+    Some(ListFile { path: path.to_path_buf(), first, last, size: 0 })
+}
+
+fn list_size(list: &ListFile) -> Result<u64> {
+    let (size, limit) = if is_zip(&list.path) {
+        (zipped_lists(&mut open_zip(&list.path)?)?.iter().fold(0u64, |n, (_, s)| n.saturating_add(*s)), MAX_LIST_SET)
+    } else {
+        let limit = if list.first == list.last { MAX_LIST_FILE } else { MAX_LIST_SET };
+        (fs::metadata(&list.path)?.len(), limit)
+    };
+    if size > limit {
+        bail!("it is too large");
+    }
+    Ok(size)
+}
+
+struct Metered<'a, R> {
+    inner: R,
+    left: u64,
+    done: &'a mut u64,
+    total: u64,
+}
+
+impl<R: Read> Read for Metered<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.left =
+            self.left.checked_sub(n as u64).ok_or_else(|| std::io::Error::other("it is larger than it says"))?;
+        *self.done += n as u64;
+        meter_bytes(*self.done, Some(self.total));
+        Ok(n)
+    }
+}
+
+fn read_list(list: &ListFile, builder: &mut md5list::Builder, done: &mut u64, total: u64) -> Result<u64> {
+    if !is_zip(&list.path) {
+        return builder.add_text(Metered { inner: File::open(&list.path)?, left: list.size, done, total });
+    }
+    let mut zip = open_zip(&list.path)?;
+    let mut added = 0;
+    for (i, size) in zipped_lists(&mut zip)? {
+        added += builder.add_text(Metered { inner: zip.by_index(i)?, left: size, done: &mut *done, total })?;
+    }
+    Ok(added)
+}
+
+fn find_lists(paths: &[PathBuf]) -> Result<Vec<ListFile>> {
+    let mut found = Vec::new();
     for p in paths {
         if p.is_dir() {
-            for e in fs::read_dir(p).with_context(|| format!("opening {}", p.display()))?.flatten() {
-                let path = e.path();
-                if let Some(n) = list_number(&path).filter(|_| path.is_file()) {
-                    found.insert(n, path);
-                }
-            }
+            let entries = fs::read_dir(p).with_context(|| format!("opening {}", p.display()))?;
+            found.extend(entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).filter_map(|p| list_file(&p)));
         } else if p.is_file() {
-            let n = list_number(p).with_context(|| {
-                format!("{} is not a VirusShare list; they are named like VirusShare_00519.md5", p.display())
-            })?;
-            found.insert(n, p.clone());
+            found
+                .push(list_file(p).with_context(|| format!("{} is not a VirusShare list; {LIST_NAMES}", p.display()))?);
         } else {
             bail!("{} does not exist", p.display());
         }
     }
     if found.is_empty() {
-        bail!("no VirusShare lists found there; they are named like VirusShare_00519.md5");
+        bail!("no VirusShare lists found there; {LIST_NAMES}");
+    }
+    found.sort_by(|a, b| (a.first, a.last, &a.path).cmp(&(b.first, b.last, &b.path)));
+    found.dedup_by(|a, b| a.path == b.path);
+    for list in &mut found {
+        list.size = list_size(list).with_context(|| format!("could not read {}", file_name(&list.path)))?;
     }
     Ok(found)
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 pub fn import_virusshare(home: &Home, paths: &[PathBuf], progress: &mut dyn FnMut(&str)) -> Result<ImportReport> {
@@ -1126,35 +1228,27 @@ pub fn import_virusshare(home: &Home, paths: &[PathBuf], progress: &mut dyn FnMu
     if old.is_none() {
         forget_virusshare(&mut manifest);
     }
-    let bytes: u64 = lists.values().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
+    let bytes: u64 = lists.iter().map(|l| l.size).sum();
     let kept = old.as_ref().map_or(0, |o| o.len() as u64) * md5list::BYTES_PER_HASH;
     location::check_location_for(&dir, bytes / 32 * md5list::WORK_BYTES_PER_HASH + kept + 32 * 1024 * 1024)?;
     meter_step("importing");
-    progress(&format!("Reading {} VirusShare list{}", lists.len(), if lists.len() == 1 { "" } else { "s" }));
+    progress(&format!("Reading {} VirusShare file{}", lists.len(), if lists.len() == 1 { "" } else { "s" }));
     let mut report = ImportReport::default();
     let mut builder = md5list::Builder::new(&dir)?;
     let mut done = 0;
-    for (n, path) in &lists {
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let outcome = if size > MAX_LIST_FILE {
-            Err(anyhow::anyhow!("it is too large"))
-        } else {
-            File::open(path).map_err(anyhow::Error::from).and_then(|f| builder.add_text(f))
-        };
-        match outcome {
+    let mut numbers = BTreeSet::new();
+    for list in &lists {
+        let name = file_name(&list.path);
+        match read_list(list, &mut builder, &mut done, bytes) {
             Ok(0) => report.skipped.push(format!("{name}: no hashes in it")),
-            Ok(_) => {
-                report.lists += 1;
-                manifest.virusshare_lists.insert(*n);
-            }
+            Ok(_) => numbers.extend(list.first..=list.last),
             Err(e) => bail!("could not read {name}: {e:#}"),
         }
-        done += size;
-        meter_bytes(done, Some(bytes));
     }
+    report.lists = numbers.len();
+    manifest.virusshare_lists.extend(numbers);
     if report.lists == 0 {
-        bail!("none of the files contain hashes; download them again from virusshare.com/hashes");
+        bail!("none of the files contain hashes; download them again, and take the RAW zips if you use MantaRay's");
     }
     meter_step("saving");
     progress("Sorting and saving the list");
@@ -1254,6 +1348,7 @@ pub fn status(home: &Home, cfg: &DetectionConfig, verify: bool) -> DbStatus {
         virusshare_total_lists: VIRUSSHARE_LISTS,
         virusshare_next: (0..VIRUSSHARE_LISTS).rev().find(|n| !manifest.virusshare_lists.contains(n)),
         virusshare_bytes: manifest.files.get(VIRUSSHARE_FILE).map_or(0, |r| r.size),
+        sandbox: sandbox::status(home, cfg.sandbox),
     }
 }
 
@@ -1785,6 +1880,59 @@ mod tests {
         assert_eq!(n("VirusShare_00001x.md5"), None);
         assert_eq!(n("VirusShare_00001.zip"), None);
         assert_eq!(n("setup.exe.md5"), None);
+        let set = |s: &str| list_set(Path::new(s));
+        assert_eq!(set("VirusShare_0-510_MR4n6_Hash_Sets_RAW_2026_Q3.zip"), Some((0, 510)));
+        assert_eq!(set("VirusShare_511-511_MR4n6_Hash_Sets_RAW_2026_Q3_U01 (1).zip"), Some((511, 511)));
+        assert_eq!(set("VirusShare_0-510_MR4n6_Hash_Sets_2026_Q3.md5"), Some((0, 510)));
+        assert_eq!(set("VirusShare_510-0_MR4n6_Hash_Sets_RAW_2026_Q3.zip"), None);
+        assert_eq!(set("VirusShare_0-99999_MR4n6_Hash_Sets_RAW_2026_Q3.zip"), None);
+        assert_eq!(set("VirusShare_-5_MR4n6_Hash_Sets_RAW.zip"), None);
+        assert_eq!(set("VirusShare_0-510_samples.zip"), None);
+        assert_eq!(set("VirusShare_0-510_MR4n6_Hash_Sets_RAW_2026_Q3.zip.crdownload"), None);
+    }
+
+    fn write_zip(path: &Path, files: &[(&str, &str)]) {
+        let mut z = zip::ZipWriter::new(File::create(path).unwrap());
+        for (name, text) in files {
+            z.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(text.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    #[test]
+    fn mantaray_zips_and_single_lists_are_read_from_one_folder() {
+        let (t, home) = home();
+        let mut cfg = Config::default();
+        cfg.detection.location_confirmed = true;
+        home.save_config(&cfg).unwrap();
+        let from = t.path().join("lists");
+        fs::create_dir_all(&from).unwrap();
+        let line = |b: &[u8]| hex::encode_upper(md5list::md5_bytes(b)) + "\n";
+        let set = from.join("VirusShare_0-510_MR4n6_Hash_Sets_RAW_2026_Q3.zip");
+        let log = line(b"only in the log");
+        write_zip(&set, &[("a.md5", &(line(b"one") + &line(b"two"))), ("a_Log.txt", &log), ("CHECKSUM.txt", &log)]);
+        write_zip(&from.join("VirusShare_511-511_MR4n6_Hash_Sets_RAW_U01.zip"), &[("b.md5", &line(b"three"))]);
+        write_zip(&from.join("VirusShare_0-511_MR4n6_Hash_Sets_Autopsy.zip"), &[("c.kdb", "x")]);
+        write_zip(&from.join("photos.zip"), &[("d.md5", &line(b"photo"))]);
+        fs::write(from.join("VirusShare_00519.md5"), line(b"one") + &line(b"four")).unwrap();
+        let r = import_virusshare(&home, std::slice::from_ref(&from), &mut |_| {}).unwrap();
+        assert_eq!((r.lists, r.total, r.skipped.len()), (513, 4, 1));
+        let cfg = home.load_config().unwrap();
+        assert_eq!(status(&home, &cfg.detection, true).virusshare_next, Some(518));
+        let list = load(&home, &cfg.detection).virusshare.unwrap();
+        for b in [&b"one"[..], b"two", b"three", b"four"] {
+            assert!(list.contains(&md5list::md5_bytes(b)));
+        }
+        assert!(!list.contains(&md5list::md5_bytes(b"photo")));
+        assert!(!list.contains(&md5list::md5_bytes(b"only in the log")));
+
+        let whole = fs::read(&set).unwrap();
+        fs::write(&set, &whole[..whole.len() / 2]).unwrap();
+        let e = import_virusshare(&home, std::slice::from_ref(&set), &mut |_| {}).unwrap_err();
+        assert!(format!("{e:#}").contains("not fully downloaded"), "{e:#}");
+        assert_eq!(status(&home, &cfg.detection, true).virusshare_count, 4);
+        assert!(load(&home, &cfg.detection).virusshare.is_some());
     }
 
     #[test]

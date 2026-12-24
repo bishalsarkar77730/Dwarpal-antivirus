@@ -54,6 +54,8 @@ fn is_mp3(d: &[u8]) -> bool {
     starts(d, b"ID3") || (d.len() >= 2 && d[0] == 0xFF && d[1] & 0xE0 == 0xE0)
 }
 
+const SAVE_DIRS: &[&str] = &["my games", "saved games", "savegames", "savedgames"];
+
 const TEXT_EXTS: &[&str] = &[
     "txt", "csv", "tsv", "md", "json", "xml", "html", "htm", "log", "ini", "cfg", "conf", "yml", "yaml", "toml", "py",
     "rs", "js", "ts", "jsx", "tsx", "c", "cc", "cpp", "h", "hpp", "java", "kt", "cs", "go", "rb", "php", "sql", "ps1",
@@ -84,6 +86,7 @@ pub(super) fn expected_magic(ext: &str) -> Option<fn(&[u8]) -> bool> {
         "exe" | "dll" | "sys" => |d| starts(d, b"MZ"),
         "kdbx" => |d| starts(d, &[0x03, 0xD9, 0xA2, 0x9A]),
         "sqlite" | "db" => |d| starts(d, b"SQLite format 3"),
+        "ts" => |d| d.len() > 188 && d[0] == 0x47 && d[188] == 0x47,
         e if TEXT_EXTS.contains(&e) => |_| false,
         _ => return None,
     };
@@ -157,7 +160,21 @@ pub(super) fn suspicious(path: &Path, sample: &[u8], change: &Change, ev: Eviden
         return false;
     }
     let ext_changed = matches!(change, Change::Renamed { from } if ext_of(from) != ext);
-    ext_changed || ev.existed_before || ev.replaces_vanished
+    ext_changed || ev.replaces_vanished || (ev.existed_before && !game_save(path))
+}
+
+pub(super) fn is_text(ext: &str) -> bool {
+    TEXT_EXTS.contains(&ext)
+}
+
+pub(super) fn game_save(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::Normal(n) => {
+            let n = n.to_string_lossy().to_lowercase();
+            SAVE_DIRS.contains(&n.as_str())
+        }
+        _ => false,
+    })
 }
 
 pub(super) fn replaces(new: &Path, old: &Path) -> bool {
@@ -188,9 +205,7 @@ impl Burst {
     }
 
     pub fn record(&mut self, path: PathBuf, now: Instant) -> bool {
-        while self.hits.front().is_some_and(|(t, _)| now.duration_since(*t) > self.window) {
-            self.hits.pop_front();
-        }
+        self.prune(now);
         if !self.hits.iter().any(|(_, p)| *p == path) {
             self.hits.push_back((now, path));
         }
@@ -200,8 +215,23 @@ impl Burst {
         self.hits.len() >= self.threshold
     }
 
+    fn prune(&mut self, now: Instant) {
+        while self.hits.front().is_some_and(|(t, _)| now.duration_since(*t) > self.window) {
+            self.hits.pop_front();
+        }
+    }
+
     pub fn count(&self) -> usize {
         self.hits.len()
+    }
+
+    pub fn reached(&mut self, now: Instant) -> bool {
+        self.prune(now);
+        self.hits.len() >= self.threshold
+    }
+
+    pub fn paths(&self) -> impl DoubleEndedIterator<Item = &PathBuf> + '_ {
+        self.hits.iter().map(|(_, p)| p)
     }
 
     pub fn clear(&mut self) {
@@ -228,8 +258,8 @@ impl Recent {
         }
     }
 
-    pub fn any(&self, f: impl Fn(&Path) -> bool) -> bool {
-        self.items.iter().any(|(_, p)| f(p))
+    pub fn find(&self, f: impl Fn(&Path) -> bool) -> Option<&Path> {
+        self.items.iter().map(|(_, p)| p.as_path()).find(|p| f(p))
     }
 
     pub fn paths(&self) -> Vec<PathBuf> {
@@ -323,6 +353,17 @@ mod tests {
         assert!(suspicious(Path::new(r"C:\d\data.docx.locked"), &data, &renamed, ev(false), 7.5));
         let paired = Evidence { existed_before: false, replaces_vanished: true };
         assert!(suspicious(Path::new(r"C:\d\a.xlsx.enc"), &data, &Change::Created, paired, 7.5));
+    }
+
+    #[test]
+    fn packed_game_saves_are_fine_until_they_are_renamed() {
+        let data = noise(4096, 12);
+        let save = Path::new(r"C:\d\My Games\Rocket\slot1.sav");
+        assert!(!suspicious(save, &data, &Change::Modified, ev(true), 7.5));
+        let renamed = Change::Renamed { from: save.to_path_buf() };
+        let locked = Path::new(r"C:\d\My Games\Rocket\slot1.sav.locked");
+        assert!(suspicious(locked, &data, &renamed, ev(true), 7.5));
+        assert!(suspicious(Path::new(r"C:\d\My Games\notes.txt"), &data, &Change::Modified, ev(true), 7.5));
     }
 
     #[test]

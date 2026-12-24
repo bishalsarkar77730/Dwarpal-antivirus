@@ -14,6 +14,7 @@ pub enum Category {
     Messenger,
     Developer,
     Custom,
+    Trap,
 }
 
 impl Category {
@@ -24,6 +25,7 @@ impl Category {
             Category::Messenger => "messenger",
             Category::Developer => "developer secret",
             Category::Custom => "protected file",
+            Category::Trap => "trap file",
         }
     }
 

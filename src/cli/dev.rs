@@ -316,10 +316,11 @@ fn commit_check(home: Option<PathBuf>) -> Result<bool> {
         return Ok(false);
     }
     let home = Home::resolve(home)?;
-    let cfg = home.load_config()?.secrets;
+    let mut cfg = home.load_config()?.secrets;
     if !cfg.enabled {
         return Ok(false);
     }
+    dwarpal::protection::stealer::traps::allow_in(&home, &mut cfg.allow_paths);
     logging::init(&home, "hook", false);
     let started = Instant::now();
     let repo = git::repo_root(&std::env::current_dir()?)?;

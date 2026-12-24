@@ -12,6 +12,12 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        for dll in ["user32", "shell32", "rstrtmgr"] {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
+        }
+    }
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let version = env::var("CARGO_PKG_VERSION").unwrap();

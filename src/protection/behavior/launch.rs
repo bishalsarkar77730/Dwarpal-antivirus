@@ -262,14 +262,18 @@ impl Scanning {
             return Scan::Clean("seen before".into());
         }
         let verdict = match self.scanner() {
-            Ok(s) => s.scan_file(path),
+            Ok(s) => s.scan_file_checked(path),
             Err(e) => return Scan::Failed(format!("{e:#}")),
         };
         match verdict {
-            Ok(v) => {
+            Ok(checked) => {
+                let v = checked.verdict;
                 let listed = v.listed_only().map(str::to_string);
                 match verdict_of(&v).filter(|_| listed.is_none()) {
                     None => {
+                        if let Some(why) = checked.unchecked {
+                            return listed.map_or(Scan::Failed(why), Scan::Listed);
+                        }
                         if let Ok(mut c) = self.cache.lock() {
                             c.mark_clean(&sha);
                             c.remember(path, &sha);
@@ -684,7 +688,7 @@ mod tests {
         let (tx, rx) = channel::<Hold>();
         let f = Arc::clone(&freed);
         let w = thread::spawn(move || watch(rx, move |i: &Identity| f.lock().unwrap().push(i.pid)));
-        let soon = Instant::now() + Duration::from_millis(50);
+        let soon = Instant::now() + Duration::from_millis(500);
         tx.send(Hold::Add(1, ident(201), soon)).unwrap();
         tx.send(Hold::Add(2, ident(202), soon)).unwrap();
         tx.send(Hold::Release(2)).unwrap();

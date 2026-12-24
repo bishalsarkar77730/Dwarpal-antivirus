@@ -11,7 +11,7 @@ use dwarpal::protection::extensions::{self, ScanOptions};
 use dwarpal::protection::idlescan::{self, Outcome};
 use dwarpal::protection::tripwire::{self, TripwireState};
 use dwarpal::protection::usb::{self, drives};
-use dwarpal::protection::{clipboard, persistence, privacy, pup, stealer};
+use dwarpal::protection::{clipboard, persistence, privacy, pup, scripts, stealer};
 use dwarpal_ui::text::{t, tf};
 use dwarpal_ui::win::open_uri;
 use serde_json::{json, Value};
@@ -104,6 +104,7 @@ pub fn handle(shared: &Arc<Shared>, cmd: &str, args: &Value) -> Result<Value> {
         c if c.starts_with("winsec.") => super::winsec::handle(shared, c, args),
         c if c.starts_with("behavior.") => super::behavior::handle(shared, c, args),
         c if c.starts_with("runguard.") => super::runguard::handle(shared, c, args),
+        c if c.starts_with("keyboard.") || c.starts_with("network.") => super::devices::handle(shared, c, args),
         _ => bail!("unknown command `{cmd}`"),
     }
 }
@@ -195,8 +196,11 @@ fn protection_details(home: &Home) -> Result<Value> {
     let cfg = home.load_config()?;
     let persist = persistence::State::load(home);
     let trip = TripwireState::load(home);
+    let theft = stealer::status(home, &cfg);
     Ok(json!({
-        "stealer": stealer::status(home, &cfg),
+        "traps": stealer::traps::status(home, &cfg, &theft),
+        "stealer": theft,
+        "scripts": scripts::status(home, &cfg),
         "idle": idlescan::status(home).ok(),
         "tripwire": {
             "decoys": trip.decoys.len(),

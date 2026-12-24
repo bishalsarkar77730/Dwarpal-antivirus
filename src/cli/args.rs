@@ -21,6 +21,15 @@ pub struct Cli {
     )]
     pub secure_root: Option<PathBuf>,
 
+    #[arg(long, global = true, help = "Read the settings PIN from standard input instead of asking for it")]
+    pub pin_stdin: bool,
+
+    #[arg(long, global = true, hide = true, value_name = "CODE", conflicts_with = "pin_stdin")]
+    pub pin_token: Option<String>,
+
+    #[arg(long, global = true, hide = true)]
+    pub lock_check: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -63,6 +72,10 @@ pub enum Command {
     Dev(DevCmd),
     #[command(subcommand, about = "Self-healing layered firewall (Windows)")]
     Firewall(FirewallCmd),
+    #[command(subcommand, about = "Show which programs use the internet and block the ones you don't trust")]
+    Net(super::net::NetCmd),
+    #[command(subcommand, about = "Panic button: cut the internet off, and turn it back on")]
+    Panic(super::panic::PanicCmd),
     #[command(subcommand, about = "Change your DNS in one command (AdGuard, Cloudflare, Google, Quad9...)")]
     Dns(DnsCmd),
     #[command(subcommand, about = "Web Shield: block malware and phishing websites in every browser")]
@@ -75,6 +88,10 @@ pub enum Command {
     Persistence(super::persistence::PersistenceCmd),
     #[command(subcommand, about = "Scan USB drives automatically when they are plugged in")]
     Usb(super::usb::UsbCmd),
+    #[command(subcommand, about = "Warn when an unknown keyboard, or a USB stick posing as one, is plugged in")]
+    Keyboard(super::keyboard::KeyboardCmd),
+    #[command(subcommand, about = "Check the Wi-Fi security, the router and its DNS servers")]
+    Network(super::network::NetworkCmd),
     #[command(subcommand, about = "Find API keys, tokens and passwords in code and block commits that contain them")]
     Secrets(super::secrets::SecretsCmd),
     #[command(subcommand, about = "Run protection as a Windows service")]
@@ -84,6 +101,8 @@ pub enum Command {
         about = "Stop password, cookie and token stealers from reading browser and developer secrets"
     )]
     Stealer(super::stealer::StealerCmd),
+    #[command(subcommand, about = "Trap passwords: hidden fake logins that give password stealers away")]
+    Traps(super::traps::TrapsCmd),
     #[command(subcommand, about = "Security checkup: find and fix weak Windows settings")]
     Checkup(super::checkup::CheckupCmd),
     #[command(subcommand, about = "Camera and microphone alerts for unknown apps")]
@@ -98,6 +117,8 @@ pub enum Command {
     Remote(super::remote::RemoteCmd),
     #[command(subcommand, about = "Check a link from an SMS, WhatsApp or email before you open it")]
     Link(super::link::LinkCmd),
+    #[command(subcommand, about = "Check an Android app (.apk) before you put it on your phone")]
+    Apk(super::apk::ApkCmd),
     #[command(subcommand, about = "Turn on Windows' own hidden protections and keep them on")]
     Harden(super::harden::HardenCmd),
     #[command(subcommand, about = "Restore points for your files that ransomware can't wipe")]
@@ -106,12 +127,23 @@ pub enum Command {
     Apps(super::apps::AppsCmd),
     #[command(subcommand, about = "Watch what programs do and stop attack behaviour")]
     Behavior(super::behavior::BehaviorCmd),
+    #[command(subcommand, about = "Check PowerShell and other scripts right before Windows runs them")]
+    Scripts(super::scripts::ScriptsCmd),
     #[command(
         subcommand,
         name = "runguard",
         about = "Check a project before npm, python, cargo, go and other tools run its code"
     )]
     RunGuard(super::runguard::RunGuardCmd),
+    #[command(subcommand, about = "Ask for a PIN before protection is turned off or weakened")]
+    Lock(super::lock::LockCmd),
+    #[command(subcommand, about = "Check whether a password has appeared in a known data leak")]
+    Password(super::password::PasswordCmd),
+    #[command(about = "Show what Dwarpal did in the last seven days")]
+    Weekly {
+        #[arg(long, help = "Print the summary as JSON")]
+        json: bool,
+    },
     #[command(subcommand, about = "Full scan while the PC is idle and plugged in")]
     IdleScan(super::idlescan::IdleScanCmd),
     #[command(subcommand, about = "Start protection automatically at logon")]

@@ -8,6 +8,7 @@ pub mod secrets;
 pub mod typosquat;
 
 use crate::config::{Config, Home};
+use crate::detection::sandbox::{Check, Content};
 use crate::detection::{Scanner, SignatureFile, Verdict};
 use anyhow::Result;
 use rayon::prelude::*;
@@ -15,6 +16,7 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use walkdir::WalkDir;
 
 pub use deps::{Dep, Ecosystem};
@@ -124,6 +126,7 @@ pub struct DevGuard {
     squat: typosquat::TyposquatConfig,
     block: u32,
     warn: u32,
+    traps: Vec<PathBuf>,
 }
 
 impl DevGuard {
@@ -136,6 +139,7 @@ impl DevGuard {
             squat: cfg.typosquat.clone(),
             block: cfg.dev.block_score,
             warn: cfg.dev.warn_score,
+            traps: crate::protection::stealer::traps::paths(home),
         })
     }
 
@@ -155,9 +159,24 @@ impl DevGuard {
     }
 
     pub fn scan_blob(&self, subject: &str, path: Option<&Path>, file_name: &str, data: &[u8]) -> Option<Finding> {
+        self.scan_member(subject, path, file_name, data, &Check::Skipped)
+    }
+
+    pub fn content(&self) -> &Arc<Content> {
+        self.scanner.content()
+    }
+
+    pub fn scan_member(
+        &self,
+        subject: &str,
+        path: Option<&Path>,
+        file_name: &str,
+        data: &[u8],
+        earlier: &Check,
+    ) -> Option<Finding> {
         let mut score = 0;
         let mut reasons = Vec::new();
-        match self.scanner.scan_bytes(Path::new(file_name), data) {
+        match self.scanner.scan_bytes_checked(Path::new(file_name), data, earlier).verdict {
             Verdict::Malicious { threat } => {
                 score += 100;
                 reasons.push(format!("matches malware signature {threat} (+100)"));
@@ -178,6 +197,9 @@ impl DevGuard {
     }
 
     pub fn scan_file(&self, path: &Path) -> Option<Finding> {
+        if self.traps.iter().any(|t| t == path) {
+            return None;
+        }
         let meta = fs::metadata(path).ok()?;
         if !meta.is_file() {
             return None;

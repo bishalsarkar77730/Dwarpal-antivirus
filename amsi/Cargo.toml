@@ -1,0 +1,37 @@
+[package]
+name = "dwarpal-amsi"
+version = "0.6.0"
+edition = "2021"
+description = "Dwarpal script scanner: hands scripts to the Dwarpal service before Windows runs them"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "dwarpal_amsi"
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_System_Antimalware",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[features]
+lab = []

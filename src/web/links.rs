@@ -1,8 +1,10 @@
 pub mod clip;
 mod data;
 mod lookalike;
+pub mod names;
 mod parse;
 mod punycode;
+pub mod qr;
 #[cfg(test)]
 mod tests;
 

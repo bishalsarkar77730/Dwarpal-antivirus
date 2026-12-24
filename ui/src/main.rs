@@ -6,6 +6,11 @@ mod app;
 #[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(exe) = dwarpal_ui::win::sibling("dwarpal.exe") {
+        if dwarpal::platform::safepath::link_kind(&exe) == dwarpal::platform::safepath::Link::Plain {
+            dwarpal::detection::sandbox::use_worker(exe);
+        }
+    }
     let tray_only = args.iter().any(|a| a == "--tray");
     let route = args.iter().position(|a| a == "--open").and_then(|i| args.get(i + 1)).cloned();
     if !dwarpal_ui::win::first_instance("Local\\DwarpalDesktopApp") {

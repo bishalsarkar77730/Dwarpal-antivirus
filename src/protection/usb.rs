@@ -59,7 +59,8 @@ const PROGRAM_EXT: &[&str] = &[
 ];
 const SCAN_EXT: &[&str] = &[
     "exe", "scr", "com", "pif", "bat", "cmd", "vbs", "vbe", "js", "jse", "wsf", "wsh", "ps1", "hta", "cpl", "msi",
-    "jar", "lnk", "dll", "inf", "sys", "docm", "xlsm", "pptm", "zip", "rar", "7z", "iso", "py", "sh",
+    "jar", "lnk", "dll", "inf", "sys", "doc", "docm", "dotm", "xls", "xlsm", "xlsb", "ppt", "pptm", "apk", "apks",
+    "xapk", "zip", "rar", "7z", "iso", "py", "sh",
 ];
 const DOCUMENT_EXT: &[&str] = &[
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "jpg", "jpeg", "png", "gif", "bmp", "mp3", "mp4",
@@ -422,6 +423,18 @@ impl Plan {
     }
 }
 
+fn windows_setup(root: &Path, cmd: &str) -> bool {
+    let setup = root.join("setup.exe");
+    let name = cmd.trim().trim_matches('"').trim_start_matches(".\\").to_lowercase();
+    name == "setup.exe"
+        && drives::attributes(&setup) & HIDDEN == 0
+        && matches!(
+            crate::protection::persistence::trust::verify(&setup),
+            crate::protection::persistence::trust::Signature::Signed { signer, .. }
+                if signer.to_lowercase().starts_with("microsoft ")
+        )
+}
+
 fn inspect_root(root: &Path, plan: &mut Plan) {
     let Ok(rd) = fs::read_dir(root) else { return };
     for e in rd.flatten() {
@@ -433,6 +446,9 @@ fn inspect_root(root: &Path, plan: &mut Plan) {
         }
         if name == "autorun.inf" {
             if let Some(cmd) = autorun_launch(&read_text(&path, 64 * 1024)) {
+                if windows_setup(root, &cmd) {
+                    continue;
+                }
                 plan.add(path.clone(), Kind::Autorun, format!("autorun.inf launches {cmd}"));
                 for c in split_args(&cmd) {
                     let c = clean_token(&c);
@@ -854,7 +870,8 @@ mod tests {
         fs::write(&hidden, b"MZ hidden").unwrap();
         hide(&hidden);
         fs::write(root.join("report.pdf"), b"%PDF-1.4 real document").unwrap();
-        fs::write(root.join("sample.bin"), b"MZ DWARPAL-SELFTEST-MALWARE-SIGNATURE").unwrap();
+        fs::write(root.join("sample.bin"), format!("MZ {}", ["DWARPAL", "SELFTEST", "MALWARE", "SIGNATURE"].join("-")))
+            .unwrap();
         let report = run(&home, &root, Options { quarantine: true, repair: true });
         let kind_of = |n: &str| report.findings.iter().find(|f| lower_name(&f.path) == n).map(|f| f.kind);
         assert_eq!(kind_of("autorun.inf"), Some(Kind::Autorun));

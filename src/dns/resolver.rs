@@ -389,7 +389,7 @@ impl Supervisor {
         else {
             return;
         };
-        if port != 53 || !active(&self.home) {
+        if port != 53 || !active(&self.home) || crate::firewall::panic::is_active(&self.home) {
             self.watch.clear();
             return;
         }

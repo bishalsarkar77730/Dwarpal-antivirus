@@ -343,6 +343,10 @@ textarea.field { display: block; width: 100%; height: auto; min-height: 92px; pa
 .dialog > h2, .dialog > p, .dialog > .check { margin-left: 24px; margin-right: 24px; }
 .dialog > h2 { font: 600 20px/28px "Segoe UI Variable Display", "Segoe UI", sans-serif; margin-top: 22px; margin-bottom: 10px; }
 .dialog > p { color: var(--ink-2); }
+.dialog > .fields { display: grid; gap: 12px; margin: 14px 24px 0; }
+.dialog .fields label { display: grid; gap: 4px; color: var(--ink-2); font-size: 13px; }
+.dialog .fields .field { width: 100%; box-sizing: border-box; }
+.dialog .fields .wrong { min-height: 18px; color: var(--bad); font-size: 12px; line-height: 18px; }
 .dialog .actions { justify-content: flex-end; margin-top: 22px; padding: 20px 24px; background: var(--well); border-top: 1px solid var(--stroke); }
 .dialog .actions .btn { min-width: 96px; }
 .check { display: flex; gap: 10px; align-items: flex-start; margin-top: 14px; padding: 0; cursor: pointer; }
@@ -429,3 +433,6 @@ html.maximized .grips { display: none; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+.btn .uac { margin-left: 0; }
+.card > .actions + .setting, .card > p + .setting.link { margin-top: 12px; }
+.item .line > b { font-size: 12px; font-weight: 600; }

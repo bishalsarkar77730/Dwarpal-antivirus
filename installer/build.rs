@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const PAYLOAD: [&str; 2] = ["dwarpal.exe", "dwarpal-ui.exe"];
+const PAYLOAD: [&str; 4] = ["dwarpal.exe", "dwarpal-ui.exe", "dwarpal-amsi.dll", "dwarpal-amsi32.dll"];
 
 fn rc_path(p: &Path) -> String {
     p.display().to_string().replace('\\', "\\\\")

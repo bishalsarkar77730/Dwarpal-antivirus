@@ -1,9 +1,11 @@
 use crate::detection::hashdb::{clean_family, parse_sha256, Entry, THREATFOX, URLHAUS};
+use crate::util::next_line;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Seek};
+use std::io::{BufReader, Read, Seek};
 use std::sync::Arc;
 
+const MAX_LINE: usize = 64 * 1024;
 const CONFIRMED: u32 = 75;
 const TEXT_TYPES: &[&str] = &["html", "txt", "unknown"];
 
@@ -58,9 +60,10 @@ pub fn parse_reader<R: Read>(reader: R, out: &mut Vec<Entry>, limit: usize) -> R
         }
         a
     };
-    for line in BufReader::new(reader).split(b'\n') {
-        let line = line?;
-        let line = String::from_utf8_lossy(&line);
+    let mut reader = BufReader::new(reader);
+    let mut raw = Vec::new();
+    while next_line(&mut reader, &mut raw, MAX_LINE)? {
+        let line = String::from_utf8_lossy(&raw);
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -128,9 +131,10 @@ fn named(source: &str, raw: &str, sha: &[u8; 32]) -> Arc<str> {
 
 fn threatfox_csv<R: Read>(reader: R, out: &mut ThreatFox) -> Result<bool> {
     let mut cols: Option<(usize, usize, Option<usize>, Option<usize>)> = None;
-    for line in BufReader::new(reader).split(b'\n') {
-        let line = line?;
-        let line = String::from_utf8_lossy(&line);
+    let mut reader = BufReader::new(reader);
+    let mut raw = Vec::new();
+    while next_line(&mut reader, &mut raw, MAX_LINE)? {
+        let line = String::from_utf8_lossy(&raw);
         let line = line.trim();
         let Some((value, kind, family, confidence)) = cols else {
             if line.contains("ioc_value") {

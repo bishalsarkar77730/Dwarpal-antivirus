@@ -139,8 +139,14 @@ mod fw {
 
     pub fn disable(home: &Home) -> Result<i32> {
         require_admin("disabling the firewall")?;
+        match dwarpal::firewall::panic::release(home) {
+            Ok(true) => println!("The internet is back on."),
+            Ok(false) => {}
+            Err(e) => eprintln!("the panic button could not be undone cleanly: {e:#}"),
+        }
         let mut cfg = home.load_config()?;
         cfg.firewall.enabled = false;
+        let unblocked = std::mem::take(&mut cfg.firewall.blocked_apps).len();
         home.save_config(&cfg)?;
         println!("Waiting for the firewall sentinel to stand down...");
         thread::sleep(Duration::from_secs(3));
@@ -149,6 +155,9 @@ mod fw {
         state.layer = 0;
         state.save(home);
         println!("Firewall protection disabled: removed {removed} Dwarpal rule(s) and restored the default policy.");
+        if unblocked > 0 {
+            println!("{unblocked} blocked program(s) can use the internet again.");
+        }
         Ok(EXIT_OK)
     }
 

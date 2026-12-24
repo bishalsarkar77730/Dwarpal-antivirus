@@ -1,21 +1,27 @@
 mod apps;
 mod behavior;
 pub mod commands;
+mod devices;
 mod dnsguard;
 mod features;
 mod links;
+mod lock;
 mod monitor;
+mod net;
+mod pwned;
 mod remote;
 mod runguard;
 mod snapshots;
 mod tray;
 mod updater;
 mod watchdog;
+mod weekly;
 mod winsec;
 
 use anyhow::Result;
 use dwarpal::config::{Config, Home};
 use dwarpal::detection::SignatureFile;
+use dwarpal::protection::lock::{clear_thread, hide, supply, wipe, Hidden};
 use dwarpal::util::{read_json, write_json_atomic};
 use dwarpal_ui::shell::{self, Asset, Spec, Surface};
 use dwarpal_ui::win;
@@ -68,6 +74,8 @@ struct UiState {
     update_checked_at: u64,
     #[serde(default)]
     update_notified: String,
+    #[serde(default)]
+    leak_check_agreed: bool,
 }
 
 impl UiState {
@@ -253,8 +261,16 @@ fn close_window(surface: &mut Option<Surface>, shared: &Shared) {
     *surface = None;
 }
 
+fn take_hidden(msg: &mut Value, key: &str) -> Option<Hidden> {
+    match msg.get_mut(key).map(Value::take) {
+        Some(Value::String(text)) => Some(hide(text)),
+        _ => None,
+    }
+}
+
 fn dispatch(shared: &Arc<Shared>, body: &str, surface: &mut Option<Surface>) {
-    let Ok(msg) = serde_json::from_str::<Value>(body) else { return };
+    let Ok(mut msg) = serde_json::from_str::<Value>(body) else { return };
+    let (pin, secret) = (take_hidden(&mut msg, "pin"), take_hidden(&mut msg, "secret"));
     let cmd = msg["cmd"].as_str().unwrap_or_default().to_string();
     match cmd.as_str() {
         "win.drag" => {
@@ -299,9 +315,17 @@ fn dispatch(shared: &Arc<Shared>, body: &str, surface: &mut Option<Surface>) {
             let args = msg["args"].clone();
             let shared = Arc::clone(shared);
             thread::spawn(move || {
-                let (ok, data) = match commands::handle(&shared, &cmd, &args) {
+                let done = if cmd == "pwned.check" {
+                    pwned::check(&shared, secret)
+                } else {
+                    supply(pin, secret);
+                    let done = commands::handle(&shared, &cmd, &args);
+                    clear_thread();
+                    done
+                };
+                let (ok, data) = match done {
                     Ok(v) => (true, v),
-                    Err(e) => (false, json!(format!("{e:#}"))),
+                    Err(e) => (false, lock::describe(&e)),
                 };
                 shared.send(AppEvent::Reply(id, ok, data));
             });
@@ -354,6 +378,7 @@ pub fn run(tray_only: bool, route: Option<String>) -> Result<()> {
     start_session_guards(&shared.home);
     apps::start_session(&shared.home);
     watchdog::start(Arc::clone(&shared), if tray_only { Duration::from_secs(20) } else { Duration::from_secs(5) });
+    weekly::start(Arc::clone(&shared));
     let mut surface: Option<Surface> = None;
     let mut first_route = (!tray_only).then(|| route.unwrap_or_default());
     let mut maximized = false;
@@ -369,7 +394,10 @@ pub fn run(tray_only: bool, route: Option<String>) -> Result<()> {
             }
             Event::UserEvent(ev) => match ev {
                 AppEvent::Open(route) => open_window(target, &mut surface, &shared, &tray, route),
-                AppEvent::Ui(body) => dispatch(&shared, &body, &mut surface),
+                AppEvent::Ui(mut body) => {
+                    dispatch(&shared, &body, &mut surface);
+                    wipe(&mut body);
+                }
                 AppEvent::Reply(id, ok, data) => {
                     if let Some(s) = &surface {
                         s.send(&json!({ "type": "reply", "id": id, "ok": ok, "data": data }));

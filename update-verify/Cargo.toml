@@ -1,0 +1,12 @@
+[package]
+name = "dwarpal-update-verify"
+version = "0.1.0"
+edition = "2021"
+description = "Checks the offline signature on Dwarpal updates"
+license = "MIT"
+publish = false
+
+[dependencies]
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"] }
+hex = "0.4"
+sha2 = "0.10"

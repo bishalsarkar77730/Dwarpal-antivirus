@@ -35,7 +35,10 @@ pub enum DbCmd {
     },
     #[command(about = "Add VirusShare hash lists you downloaded yourself; matches only warn")]
     Import {
-        #[arg(value_name = "PATH", help = "VirusShare_NNNNN.md5 files, or a folder that holds them")]
+        #[arg(
+            value_name = "PATH",
+            help = "VirusShare_NNNNN.md5 files, MantaRay RAW zips, or a folder that holds them"
+        )]
         paths: Vec<PathBuf>,
         #[arg(long, conflicts_with = "paths", help = "Delete the imported VirusShare lists")]
         remove: bool,
@@ -110,8 +113,10 @@ fn import(home: &Home, paths: &[PathBuf], remove: bool) -> Result<i32> {
         return Ok(EXIT_OK);
     }
     if paths.is_empty() {
-        println!("Download lists from https://virusshare.com/hashes in your browser, then run:");
-        println!("  dwarpal db import <folder with the VirusShare_NNNNN.md5 files>");
+        println!("Download these in your browser and keep them in one folder, without unzipping:");
+        println!("  the RAW zips   https://sourceforge.net/projects/mantarayforensics/files/VirusShare_Hash_Sets/RAW/");
+        println!("  newer lists    https://virusshare.com/hashes");
+        println!("Then run: dwarpal db import <folder>");
         return Ok(EXIT_FAILURE);
     }
     dwarpal::platform::perf::enter_background_mode();

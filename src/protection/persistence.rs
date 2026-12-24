@@ -300,6 +300,10 @@ fn handle(home: &Home, cfg: &Config, scanner: &mut Option<Scanner>, entry: &Entr
             return outcome;
         }
     }
+    if entry.category == Category::Task && crate::firewall::panic::is_own_task(&entry.name, &entry.command) {
+        outcome.action = Action::Ignored("Dwarpal's own entry".into());
+        return outcome;
+    }
     if let Some(why) = allowed(cfg, entry, outcome.target.as_deref()) {
         outcome.action = Action::Ignored(why);
         return outcome;
@@ -630,6 +634,12 @@ pub fn guard(home: Home) {
 }
 
 #[cfg(all(test, windows))]
+pub(crate) fn check_one(home: &Home, cfg: &Config, entry: &Entry) -> Outcome {
+    let look_only = Config { auto_quarantine: false, ..cfg.clone() };
+    handle(home, &look_only, &mut None, entry)
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::alerts;
@@ -722,7 +732,7 @@ mod tests {
         assert!(reg::create_string(&run, "Tool", &format!("\"{}\" /autostart", tool.display())));
         assert!(reg::create_string(&run, "Helper", &format!("{}\\trusted-helper.exe", files.display())));
         let evil = files.join("evil.exe");
-        fs::write(&evil, b"MZ DWARPAL-SELFTEST-MALWARE-SIGNATURE").unwrap();
+        fs::write(&evil, format!("MZ {}", ["DWARPAL", "SELFTEST", "MALWARE", "SIGNATURE"].join("-"))).unwrap();
         assert!(reg::create_string(&run, "Updater", &format!("cmd /c start \"\" \"{}\"", evil.display())));
         fs::write(startup.join("note.bat"), b"echo hi").unwrap();
 

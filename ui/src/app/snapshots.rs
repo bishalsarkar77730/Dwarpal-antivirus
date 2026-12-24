@@ -116,12 +116,14 @@ fn vault_set(shared: &Shared, path: &Path) -> Result<Value> {
     if let Some(problem) = preflight(home, &cfg, &dir) {
         bail!("{problem}");
     }
+    let target = dir.display().to_string();
+    let by_cli = || admin_json(shared, &["snapshots", "vault-location", "set", target.as_str(), "--json"]);
+    if dwarpal::protection::lock::applies(home) {
+        return by_cli();
+    }
     match vaultdir::relocate(home, &dir) {
         Ok(rep) => Ok(serde_json::to_value(rep)?),
-        Err(e) if config_needs_admin(&e) => {
-            let target = dir.display().to_string();
-            admin_json(shared, &["snapshots", "vault-location", "set", target.as_str(), "--json"])
-        }
+        Err(e) if config_needs_admin(&e) => by_cli(),
         Err(e) => Err(e),
     }
 }

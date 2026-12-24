@@ -1,6 +1,6 @@
 use super::reg;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -161,7 +161,7 @@ pub fn split_command(cmd: &str) -> Option<(String, String)> {
         let end = rest.find('"')?;
         return Some((rest[..end].to_string(), rest[end + 1..].trim().to_string()));
     }
-    let lower = cmd.to_lowercase();
+    let lower = cmd.to_ascii_lowercase();
     let mut search = 0;
     while let Some(i) = lower[search..].find(".exe") {
         let end = search + i + 4;
@@ -282,6 +282,7 @@ fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
 
 pub fn parse_task_xml(text: &str) -> Vec<Task> {
     let mut out: Vec<Task> = Vec::new();
+    let mut known: HashSet<String> = HashSet::new();
     for chunk in text.split("<!--").skip(1) {
         let Some((name, body)) = chunk.split_once("-->") else { continue };
         let name = name.trim();
@@ -301,11 +302,11 @@ pub fn parse_task_xml(text: &str) -> Vec<Task> {
                 };
                 let full = if args.trim().is_empty() { quoted } else { format!("{quoted} {}", args.trim()) };
                 let task = Task { name: name.to_string(), command: full };
-                if !out.contains(&task) {
+                if known.insert(format!("{}\n{}", task.name, task.command)) {
                     out.push(task);
                 }
             }
-            let consumed = rest.find("</Exec>").map(|i| i + "</Exec>".len()).unwrap_or(rest.len());
+            let consumed = exec.as_ptr() as usize - rest.as_ptr() as usize + exec.len() + "</Exec>".len();
             rest = &rest[consumed..];
         }
     }

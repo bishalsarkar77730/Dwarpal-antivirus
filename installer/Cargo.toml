@@ -1,6 +1,6 @@
 [package]
 name = "dwarpal-setup"
-version = "0.4.7"
+version = "0.6.0"
 edition = "2021"
 description = "Dwarpal installer and uninstaller"
 license = "MIT"

@@ -1,6 +1,7 @@
 use crate::alerts;
 use crate::config::{Config, Home};
 use crate::detection::defender::{self, Opinion};
+use crate::detection::sandbox;
 use crate::detection::scanner::{Scanner, Verdict};
 use crate::devguard::{self, archive, deps, DevGuard, Finding, Severity};
 use crate::platform::perf::{self, GameDetector};
@@ -11,12 +12,14 @@ use crate::protection::snapshots::vaultdir;
 use crate::protection::vault::{Heal, Manifest, Vault};
 use crate::util::{normalize, read_pid, sha256_file};
 use crate::web;
+use crate::weekly;
 use anyhow::{bail, Result};
 use log::{debug, error, info, warn};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -41,6 +44,7 @@ const TRIM_AFTER: usize = 20;
 const TRIM_EVERY: Duration = Duration::from_secs(60);
 const DEFENDER_PAUSE_POLL: Duration = Duration::from_secs(1);
 const FULL_HEAL_EVERY: Duration = Duration::from_secs(6 * 3600);
+const ARCHIVE_DOUBTS: usize = 3;
 const MAX_ARCHIVE: u64 = 300 * 1024 * 1024;
 const DEFENDER_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFENDER_REPEAT: Duration = Duration::from_secs(600);
@@ -94,17 +98,21 @@ fn guard_list() -> Vec<(&'static str, GuardFn)> {
         list.push(("dns-guard", crate::dns::resolver::guard));
         list.push(("offline-scan", crate::detection::offline::guard));
         list.push(("winsec", crate::platform::winsec::guard));
+        list.push(("netwatch", crate::protection::netwatch::guard));
     }
     {
         list.push(("feeds", crate::detection::feeds::guard));
         list.push(("tripwire", crate::protection::tripwire::guard));
         list.push(("persistence", crate::protection::persistence::guard));
         list.push(("usb", crate::protection::usb::guard));
+        list.push(("keyboard", crate::protection::keyboard::guard));
+        list.push(("network", crate::protection::network::guard));
         list.push(("stealer", crate::protection::stealer::guard));
         list.push(("idle-scan", crate::protection::idlescan::guard));
         list.push(("extensions", crate::protection::extensions::guard));
         list.push(("snapshots", crate::protection::snapshots::guard));
         list.push(("behavior", crate::protection::behavior::guard));
+        list.push(("scripts", crate::protection::scripts::guard));
         list.push(("apps", crate::platform::apps::guard));
     }
     list
@@ -237,6 +245,7 @@ pub fn run(home: &Home, supervised: bool) -> Result<()> {
 
 pub fn run_service(home: &Home, stop: Arc<AtomicBool>) -> Result<()> {
     service::set_service_mode(true);
+    sandbox::watch_stop(Arc::clone(&stop));
     crate::migrate::ensure_at_start(home);
     if let Ok(cfg) = home.load_config() {
         crate::detection::feeds::protect_db_dir(home, &crate::detection::feeds::db_dir(home, &cfg.detection));
@@ -293,8 +302,16 @@ fn ignore_stop_file(home: &Home, last_alert: &mut Option<Instant>) {
 }
 
 fn scanner_inputs_of(cfg: &Config) -> String {
-    serde_json::json!([cfg.detection, cfg.exclude, cfg.trusted, cfg.heuristic_threshold, cfg.max_scan_bytes])
-        .to_string()
+    serde_json::json!([
+        cfg.detection,
+        cfg.exclude,
+        cfg.trusted,
+        cfg.heuristic_threshold,
+        cfg.max_scan_bytes,
+        cfg.file_checks,
+        cfg.links
+    ])
+    .to_string()
 }
 
 fn run_mode(home: &Home, mode: Mode<'_>) -> Result<()> {
@@ -310,7 +327,9 @@ fn run_mode(home: &Home, mode: Mode<'_>) -> Result<()> {
         fs::write(home.engine_pid_file(), my_pid.to_string())?;
     }
 
+    sandbox::publish_to(home);
     let scanner = Scanner::new(home, &cfg)?;
+    scanner.content().warm();
     let vault = Vault::new(home, &cfg);
     let manifest = vault.load()?;
     let dev = DevGuard::new(home, &cfg, false)?;
@@ -516,11 +535,14 @@ fn run_mode(home: &Home, mode: Mode<'_>) -> Result<()> {
             engine.update_watches(&mut watcher, &mut watched, &watch_paths);
             engine.sweep();
             engine.prune_reported();
+            weekly::flush(home, weekly::Keeper::Service);
             last_sweep = Some(Instant::now());
         }
     }
 
+    crate::firewall::panic::shutdown(home);
     crate::dns::resolver::shutdown(home);
+    weekly::flush_now(home, weekly::Keeper::Service);
     if matches!(mode, Mode::Standalone { .. }) && read_pid(&home.engine_pid_file()) == Some(my_pid) {
         let _ = fs::remove_file(home.engine_pid_file());
     }
@@ -593,6 +615,7 @@ impl Engine {
         self.deep_archives.borrow_mut().shrink();
         self.defender_waiting.borrow_mut().shrink();
         self.reported.borrow_mut().shrink_to_fit();
+        self.scanner.content().trim();
     }
 
     fn prune_reported(&self) {
@@ -710,23 +733,44 @@ impl Engine {
                 self.neutralize(path, &with_origin(&threat, origin.as_deref()));
             }
             Ok(v @ Verdict::Suspicious { .. }) => {
-                let listed = v.listed_only().is_some();
+                let listed = v.listed_only().is_some() || v.file_check_only();
+                let kind = if v.app_only() { "apk" } else { "suspicious" };
                 let Verdict::Suspicious { score, reasons } = v else { return };
                 warn!("SUSPICIOUS (score {score}) {subject}: {}", reasons.join(", "));
                 alerts::record_kind(
                     &self.home,
-                    "suspicious",
+                    kind,
                     "warning",
                     &subject,
-                    &format!("suspicious (score {score}): {}", reasons.join(", ")),
+                    &if kind == "apk" {
+                        reasons.join(" ")
+                    } else {
+                        format!("suspicious (score {score}): {}", reasons.join(", "))
+                    },
                     None,
                 );
                 if listed {
                     self.after_clean(path, origin.as_deref());
                 }
             }
-            Ok(Verdict::Clean) => self.after_clean(path, origin.as_deref()),
+            Ok(Verdict::Clean) => {
+                self.describe_app(path);
+                self.after_clean(path, origin.as_deref());
+            }
             Err(e) => debug!("could not scan {subject}: {e:#}"),
+        }
+    }
+
+    fn describe_app(&self, path: &Path) {
+        if !self.scanner.checks_app(path) {
+            return;
+        }
+        let Ok(mut file) = fs::File::open(path) else { return };
+        let Ok(report) = self.scanner.app_report(&mut file, "") else { return };
+        let detail = report.alert();
+        if !alerts::already_recorded(&self.home, &detail) {
+            info!("{}: {detail}", path.display());
+            alerts::record_kind(&self.home, "apk", "info", &path.display().to_string(), &detail, None);
         }
     }
 
@@ -764,26 +808,48 @@ impl Engine {
 
     fn inspect_archive(&self, path: &Path, origin: Option<&str>) {
         let mut verdict: Option<String> = None;
-        let result = archive::walk_members(path, |member, data| {
-            if verdict.is_some() {
-                return;
-            }
+        let mut doubts: Vec<(bool, String)> = Vec::new();
+        let result = archive::walk_members(self.scanner.content(), path, &mut |m| {
+            let (member, data) = (m.name, m.data);
             let leaf = member.rsplit('/').next().unwrap_or(member);
-            if let Verdict::Malicious { threat } = self.scanner.scan_bytes(Path::new(leaf), data) {
+            let checked = self.scanner.scan_bytes_checked(Path::new(leaf), data, &m.check);
+            if let Verdict::Malicious { threat } = checked.verdict {
                 verdict = Some(format!("{threat} inside {member}"));
-            } else if let Some(f) = self.dev.scan_blob(member, None, leaf, data) {
+            } else if let Some(f) = self.dev.scan_member(member, None, leaf, data, &m.check) {
                 if f.severity == Severity::Critical {
                     let why = f.reasons.iter().take(2).cloned().collect::<Vec<_>>().join("; ");
                     verdict = Some(format!("DevGuard.Archive: {member} ({why})"));
                 }
             }
+            if verdict.is_some() {
+                return ControlFlow::Break(());
+            }
+            if doubts.len() < ARCHIVE_DOUBTS {
+                if let Some(v) = self.scanner.member_warning(leaf, data) {
+                    let app = v.app_only();
+                    if let Verdict::Suspicious { reasons, .. } = v {
+                        doubts.push((app, format!("{} Found inside: {member}", reasons.join(", "))));
+                    }
+                }
+            }
+            ControlFlow::Continue(())
         });
+        if verdict.is_none() && !doubts.is_empty() && !self.trusted_now(path) {
+            for (app, detail) in &doubts {
+                warn!("SUSPICIOUS {}: {detail}", path.display());
+                let kind = if *app { "apk" } else { "suspicious" };
+                alerts::record_kind(&self.home, kind, "warning", &path.display().to_string(), detail, None);
+            }
+        }
         match (result, verdict) {
-            (Ok(_), Some(threat)) if !self.trusted_now(path) => {
+            (_, Some(threat)) if !self.trusted_now(path) => {
                 warn!("malicious content inside archive {}: {threat}", path.display());
                 self.neutralize(path, &with_origin(&threat, origin));
             }
             (Err(e), _) => debug!("could not inspect archive {}: {e:#}", path.display()),
+            (Ok(archive::Walked { problem: Some(why), .. }), None) => {
+                debug!("could not inspect all of archive {}: {why}", path.display())
+            }
             _ => debug!("clean archive: {}", path.display()),
         }
     }

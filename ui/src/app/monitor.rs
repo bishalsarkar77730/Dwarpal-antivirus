@@ -41,6 +41,8 @@ fn needs_attention(a: &Alert) -> bool {
                 "persistence"
                     | "privacy"
                     | "usb"
+                    | "keyboard"
+                    | "network"
                     | "extension"
                     | "pup"
                     | "stealer"
@@ -48,7 +50,11 @@ fn needs_attention(a: &Alert) -> bool {
                     | "remote"
                     | "apps"
                     | "behavior"
+                    | "script"
                     | "runguard"
+                    | "net"
+                    | "lock"
+                    | "apk"
             )
         }
         _ => false,
@@ -56,7 +62,9 @@ fn needs_attention(a: &Alert) -> bool {
 }
 
 fn worth_notifying(a: &Alert) -> bool {
-    needs_attention(a) || is_healed(a) || matches!(a.kind.as_str(), "usb" | "scan" | "link" | "offline-scan")
+    needs_attention(a)
+        || is_healed(a)
+        || matches!(a.kind.as_str(), "usb" | "keyboard" | "network" | "scan" | "link" | "offline-scan" | "panic")
 }
 
 fn read_from(home: &Home, offset: u64) -> (Vec<Alert>, u64) {
@@ -102,28 +110,39 @@ fn single(a: &Alert) -> (String, String) {
         "firewall" => (t("note.firewall").into(), detail),
         "web" => (t("note.web").into(), detail),
         "dev" => (t("note.dev").into(), format!("{}: {detail}", file_name(&a.subject))),
-        "ransomware" => (t("note.ransomware").into(), detail),
+        "ransomware" if critical => (t("note.ransomware").into(), detail),
+        "ransomware" => (t("note.ransomware.warning").into(), detail),
         "stealer" if critical => (t("note.stealer").into(), a.subject.clone()),
+        "stealer" if a.subject.contains("trap file") => (t("note.trap").into(), a.subject.clone()),
         "stealer" => (t("note.stealer.warning").into(), a.subject.clone()),
         "behavior" if critical => (t("note.behavior").into(), detail),
         "behavior" => (t("note.behavior.warning").into(), detail),
+        "script" if critical => (t("note.script").into(), detail),
+        "script" => (t("note.script.warning").into(), detail),
         "runguard" if critical => (t("note.runguard").into(), a.subject.clone()),
         "runguard" => (t("note.runguard.warning").into(), a.subject.clone()),
         "persistence" if critical => (t("note.persistence.critical").into(), a.subject.clone()),
         "persistence" => (t("note.persistence").into(), a.subject.clone()),
         "usb" if critical || a.level == "warning" => (t("note.usb.threat").into(), a.subject.clone()),
         "usb" => (t("note.usb").into(), a.subject.clone()),
+        "keyboard" if a.level == "warning" => (t("note.keyboard.warning").into(), detail),
+        "keyboard" => (t("note.keyboard").into(), detail),
+        "network" => (a.subject.clone(), detail),
         "privacy" => (t("note.privacy").into(), detail),
         "clipboard" => (t("note.clipboard").into(), detail),
         "link" => (t("note.link").into(), detail),
+        "apk" => (t("note.apk").into(), detail),
         "remote" if critical => (t("note.remote.critical").into(), detail),
         "remote" => (t("note.remote").into(), detail),
+        "net" => (t("note.net").into(), a.subject.clone()),
+        "panic" => (t("note.panic").into(), detail),
         "extension" => (t("note.extension").into(), a.subject.clone()),
         "pup" => (t("note.pup").into(), a.subject.clone()),
         "scan" => (t("note.scan").into(), detail),
         "apps" => (t("note.apps").into(), a.subject.clone()),
         "defender" => (t("note.defender").into(), a.subject.clone()),
         "winsec" => (t("note.winsec").into(), a.subject.clone()),
+        "lock" => (a.subject.clone(), detail),
         _ => (t("note.attention").into(), detail),
     }
 }
@@ -204,6 +223,7 @@ fn run(shared: &Arc<Shared>) {
         let running = service::protection_running(&home);
         let gaming = games.active();
         heartbeat.update(&home, gaming);
+        super::tray::set_offline(dwarpal::firewall::panic::is_active(&home));
         if tick % 3 == 1 {
             if let Some(idle) = idlescan::session_idle_secs() {
                 let _ = idlescan::write_idle_heartbeat(&home, idle);
@@ -229,6 +249,10 @@ fn run(shared: &Arc<Shared>) {
             }
             if queued.iter().all(|a| a.kind == "apps") {
                 shared.send(AppEvent::NotifyRoute { title, body, route: "scan/apps".into() });
+            } else if queued.iter().all(|a| a.kind == "net") {
+                shared.send(AppEvent::NotifyRoute { title, body, route: "network".into() });
+            } else if queued.iter().all(|a| a.kind == "panic") {
+                shared.send(AppEvent::NotifyRoute { title, body, route: "overview".into() });
             } else {
                 shared.send(AppEvent::Notify { title, body, alert });
             }
@@ -339,6 +363,14 @@ mod tests {
     }
 
     #[test]
+    fn only_risky_android_apps_notify() {
+        let risky = alert("apk", "warning", "Android app: Help Desk looks risky.");
+        assert!(needs_attention(&risky) && worth_notifying(&risky));
+        assert_eq!(summary(&[risky]).0, "Risky Android app");
+        assert!(!worth_notifying(&alert("apk", "info", "nothing obvious was found")));
+    }
+
+    #[test]
     fn heals_alone_are_not_alarming() {
         let (title, _, alert) = summary(&[alert("healed", "warning", "healed (was deleted)")]);
         assert_eq!(title, "File repaired");
@@ -362,6 +394,16 @@ mod tests {
         assert!(needs_attention(&def));
         assert_eq!(summary(&[def]).0, "Microsoft Defender was switched off");
         assert!(!needs_attention(&alert("watchdog", "warning", "x")));
+    }
+
+    #[test]
+    fn network_and_panic_alerts_have_their_own_titles() {
+        let net = Alert { subject: "Unknown program online: a.exe".into(), ..alert("net", "warning", "x") };
+        assert!(needs_attention(&net) && worth_notifying(&net));
+        assert_eq!(summary(&[net]).0, "Unknown program is using the internet");
+        let back = alert("panic", "info", "The internet is back on.");
+        assert!(worth_notifying(&back) && !needs_attention(&back));
+        assert_eq!(summary(&[back]), ("Panic button".into(), "The internet is back on.".into(), false));
     }
 
     #[test]

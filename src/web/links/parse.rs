@@ -128,17 +128,19 @@ fn authority_char(c: char) -> bool {
 
 fn trim_trailing(s: &str) -> &str {
     let mut end = s.len();
+    let (open, mut closed) = (s.matches('(').count(), s.matches(')').count());
     loop {
         let cur = &s[..end];
         let Some(c) = cur.chars().next_back() else { break };
         let drop = match c {
             '.' | ',' | ';' | ':' | '!' | '?' | ']' | '}' | '*' | '\u{2026}' | '\u{0964}' | '-' | '_' => true,
-            ')' => cur.matches('(').count() < cur.matches(')').count(),
+            ')' => open < closed,
             _ => false,
         };
         if !drop {
             break;
         }
+        closed -= usize::from(c == ')');
         end -= c.len_utf8();
     }
     &s[..end]

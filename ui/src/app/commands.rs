@@ -9,12 +9,15 @@ use dwarpal::devguard::{git, DevGuard};
 use dwarpal::dns::{self, PROVIDERS};
 use dwarpal::firewall::{FirewallState, LAYER_NAMES};
 use dwarpal::platform::{autostart, browsers, process_alive, service, stop_processes_running, terminate};
+use dwarpal::protection::lock;
 use dwarpal::protection::quarantine::Quarantine;
 use dwarpal::protection::vault::Vault;
 use dwarpal::util::{normalize, read_pid};
 use dwarpal::web::WebState;
 use dwarpal_ui::text::{t, tf};
-use dwarpal_ui::win::{quote, reveal, run_elevated, run_entry, run_hidden, set_run_entry, sibling};
+use dwarpal_ui::win::{
+    quote, reveal, run_elevated, run_entry, run_hidden, run_hidden_with_input, set_run_entry, sibling,
+};
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::fs;
@@ -39,13 +42,17 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("tripwire.enabled", "/tripwire/enabled"),
     ("stealer.enabled", "/stealer/enabled"),
     ("stealer.kill", "/stealer/kill"),
+    ("traps.enabled", "/traps/enabled"),
     ("behavior.enabled", "/behavior/enabled"),
+    ("scripts.enabled", "/scripts/enabled"),
     ("behavior.launch_guard", "/behavior/launch_guard"),
     ("runguard.enabled", "/runguard/enabled"),
     ("persistence.enabled", "/persistence/enabled"),
     ("usb.enabled", "/usb/enabled"),
     ("usb.scan_on_insert", "/usb/scan_on_insert"),
     ("usb.repair", "/usb/repair"),
+    ("keyboard.enabled", "/keyboard/enabled"),
+    ("network.enabled", "/network/enabled"),
     ("privacy.enabled", "/privacy/enabled"),
     ("privacy.alert_on", "/privacy/alert_on"),
     ("clipboard.enabled", "/clipboard/enabled"),
@@ -65,6 +72,11 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("detection.yara", "/detection/yara"),
     ("detection.virusshare", "/detection/virusshare"),
     ("links.check_clipboard", "/links/check_clipboard"),
+    ("netwatch.enabled", "/netwatch/enabled"),
+    ("panic.minutes", "/panic/minutes"),
+    ("weekly.enabled", "/weekly/enabled"),
+    ("file_checks.office", "/file_checks/office"),
+    ("file_checks.android", "/file_checks/android"),
 ];
 
 const ENGINE_SETTINGS: &[&str] = &["auto_quarantine", "defender_check", "game_mode", "background_priority"];
@@ -179,13 +191,23 @@ pub fn handle(shared: &Arc<Shared>, cmd: &str, args: &Value) -> Result<Value> {
         "update.status" => Ok(updater::status(shared)),
         "update.check" => updater::check(shared, true),
         "update.install" => updater::install(shared),
-        "update.setAuto" => Ok(updater::set_auto(shared, args["on"].as_bool().unwrap_or(true))),
+        "update.setAuto" => {
+            let on = args["on"].as_bool().unwrap_or(true);
+            if !on {
+                super::lock::confirm(shared)?;
+            }
+            Ok(updater::set_auto(shared, on))
+        }
         "db.location" => Ok(db_location(home)),
         "db.pick" => Ok(db_pick(home)),
         "db.setLocation" => db_set_location(shared, Path::new(str_arg(args, "path")?)),
         "db.confirm" => db_confirm(shared, args["path"].as_str().map(PathBuf::from)),
         c if c.starts_with("remote.") => super::remote::handle(shared, c, args),
+        c if c.starts_with("net.") || c.starts_with("panic.") => super::net::handle(shared, c, args),
         c if c.starts_with("links.") => super::links::handle(shared, c, args),
+        c if c.starts_with("lock.") => super::lock::handle(shared, c),
+        c if c.starts_with("weekly.") => super::weekly::handle(shared, c),
+        c if c.starts_with("pwned.") => super::pwned::handle(shared, c, args),
         _ => features::handle(shared, cmd, args),
     }
 }
@@ -348,6 +370,8 @@ pub fn status(shared: &Arc<Shared>, full: bool) -> Value {
         },
     });
     v["remote"] = dwarpal::protection::remote::summary(home);
+    v["panic"] = json!(dwarpal::firewall::panic::summary(home, cfg.panic.minutes));
+    v["lock"] = super::lock::status(home);
     if full {
         let (roots, files) = Vault::new(home, &cfg).load().map(|m| (m.roots, m.files.len())).unwrap_or_default();
         v["protected"] = json!({ "roots": roots, "files": files });
@@ -391,13 +415,31 @@ fn failure(code: i32, out: &str) -> anyhow::Error {
 
 pub fn run_cli_code(shared: &Shared, args: &[&str]) -> Result<(i32, String)> {
     let exe = cli_exe(&shared.home)?;
-    run_hidden(&exe, &full_args(&shared.home, args))
+    let done = match lock::payload() {
+        Some(pin) => {
+            let mut with_pin = vec!["--pin-stdin"];
+            with_pin.extend(args);
+            run_hidden_with_input(&exe, &full_args(&shared.home, &with_pin), pin.as_bytes())?
+        }
+        None => run_hidden(&exe, &full_args(&shared.home, args))?,
+    };
+    super::lock::answer(done)
 }
 
 pub fn run_admin_code(shared: &Shared, args: &[&str]) -> Result<(i32, String)> {
     let exe = cli_exe(&shared.home)?;
     let owner = shared.hwnd.load(Ordering::SeqCst);
-    run_elevated(&exe, &full_args(&shared.home, args), owner)
+    super::lock::before_admin(shared, args)?;
+    let handoff = match lock::payload() {
+        Some(pin) => Some(lock::pass::Handoff::start(&pin)?),
+        None => None,
+    };
+    let mut with_pin: Vec<&str> = Vec::new();
+    if let Some(h) = &handoff {
+        with_pin.extend(["--pin-token", h.token()]);
+    }
+    with_pin.extend(args);
+    super::lock::answer(run_elevated(&exe, &full_args(&shared.home, &with_pin), owner)?)
 }
 
 pub fn run_cli(shared: &Shared, args: &[&str]) -> Result<String> {
@@ -430,6 +472,10 @@ pub fn config_needs_admin(e: &anyhow::Error) -> bool {
 }
 
 pub fn save_config(shared: &Shared, cfg: &Config) -> Result<()> {
+    match lock::check_config(&shared.home, cfg) {
+        Err(e) if lock::refusal(&e).is_none() && config_needs_admin(&e) => return apply_config_elevated(shared, cfg),
+        checked => checked?,
+    }
     if !shared.home.can_write_secure() {
         return apply_config_elevated(shared, cfg);
     }
@@ -537,8 +583,12 @@ fn folders_add(shared: &Shared, kind: &str) -> Result<Value> {
             if home.contains(&dir) {
                 bail!("{}", t("location.own"));
             }
+            let vault = Vault::new(home, &cfg);
+            if vault.load().is_ok_and(|m| m.roots.contains(&dir)) {
+                super::lock::confirm(shared)?;
+            }
             let scanner = Scanner::new(home, &cfg)?;
-            let report = Vault::new(home, &cfg).protect(&dir, &scanner)?;
+            let report = vault.protect(&dir, &scanner)?;
             Ok(json!({
                 "path": dir,
                 "files": report.files,
@@ -560,7 +610,10 @@ fn folders_remove(shared: &Shared, kind: &str, path: &str) -> Result<Value> {
             save_config(shared, &cfg)?;
             Ok(Value::Null)
         }
-        "protect" => Ok(json!(Vault::new(home, &cfg).unprotect(Path::new(path))?)),
+        "protect" => {
+            super::lock::confirm(shared)?;
+            Ok(json!(Vault::new(home, &cfg).unprotect(Path::new(path))?))
+        }
         _ => bail!("unknown folder kind `{kind}`"),
     }
 }
@@ -573,6 +626,8 @@ fn set_autostart(shared: &Shared, on: bool) -> Result<Value> {
     } else {
         if autostart::is_enabled() {
             run_admin(shared, &["autostart", "disable"])?;
+        } else {
+            super::lock::confirm(shared)?;
         }
         set_run_entry(RUN_ENTRY, None)?;
     }
@@ -644,6 +699,9 @@ fn restore(shared: &Shared, id: &str, trust: bool) -> Result<Value> {
     if secure_store(&entry) {
         return via_cli(shared, true);
     }
+    if lock::applies(home) {
+        return via_cli(shared, false);
+    }
     if trust {
         let mut cfg = home.load_config()?;
         let sha = entry["sha256"].as_str().unwrap_or_default().to_lowercase();
@@ -698,10 +756,7 @@ fn scan_targets(args: &Value) -> Result<Vec<PathBuf>> {
 }
 
 pub fn background_thread() {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
-    unsafe {
-        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-    }
+    dwarpal::platform::perf::enter_thread_background();
 }
 
 fn scan_start(shared: &Arc<Shared>, args: &Value) -> Result<Value> {
@@ -733,6 +788,7 @@ fn run_scan(shared: &Shared, targets: &[PathBuf]) -> Result<()> {
     let home = &shared.home;
     let cfg: Config = home.load_config()?;
     let scanner = Scanner::new(home, &cfg)?;
+    scanner.content().warm();
     let started = Instant::now();
     shared.push(json!({ "type": "scan", "phase": "walking" }));
     let mut files: Vec<PathBuf> = Vec::new();
@@ -867,6 +923,12 @@ pub fn quick_toggle(shared: &Arc<Shared>) {
     let shared = Arc::clone(shared);
     thread::spawn(move || {
         let running = service::protection_running(&shared.home);
+        if running && lock::applies(&shared.home) {
+            shared.send(AppEvent::Open(Some("protection".into())));
+            let (title, body) = (t("toggle.locked").into(), t("toggle.locked.body").into());
+            shared.send(AppEvent::Notify { title, body, alert: false });
+            return;
+        }
         let result =
             if running { run_cli_admin(&shared, &["stop"]).map(|_| Value::Null) } else { start_protection(&shared) };
         let (title, body) = match (&result, running) {
@@ -1045,11 +1107,15 @@ fn access_denied(msg: &str) -> bool {
 }
 
 fn apply_location(shared: &Shared, dir: &Path) -> Result<()> {
+    let target = dir.display().to_string();
+    if lock::applies(&shared.home) {
+        feeds::check_location(dir)?;
+        return run_cli_admin(shared, &["db", "location", "--set", target.as_str()]).map(|_| ());
+    }
     let local = feeds::check_location(dir).and_then(|_| feeds::relocate(&shared.home, dir));
     match local {
         Ok(()) => Ok(()),
         Err(e) if config_needs_admin(&e) => {
-            let target = dir.display().to_string();
             run_cli_admin(shared, &["db", "location", "--set", target.as_str()])?;
             Ok(())
         }

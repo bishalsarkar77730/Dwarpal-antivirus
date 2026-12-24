@@ -272,9 +272,8 @@ impl Policy {
         }
         let s = get(&mut cached);
         match (s.signed, location) {
-            (false, Location::System) => Class::Unknown,
+            (_, l) if l.protected() => Class::Unknown,
             (false, _) => Class::Hostile { spoof: false, script_host: false },
-            (true, l) if l.protected() => Class::Unknown,
             (true, _) => Class::Risky,
         }
     }
@@ -507,10 +506,7 @@ mod tests {
         assert_eq!(classify(stealer, "Chrome saved passwords", signed("Some Vendor")), Class::Risky);
         let pf = r"C:\Program Files\Some Vendor\tool.exe";
         assert_eq!(classify(pf, "Chrome saved passwords", signed("Some Vendor")), Class::Unknown);
-        assert_eq!(
-            classify(pf, "Chrome saved passwords", Sig::default()),
-            Class::Hostile { spoof: false, script_host: false }
-        );
+        assert_eq!(classify(pf, "Chrome saved passwords", Sig::default()), Class::Unknown);
         assert_eq!(classify(r"C:\Windows\System32\dllhost.exe", "Chrome cookies", Sig::default()), Class::Unknown);
     }
 

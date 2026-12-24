@@ -19,6 +19,9 @@ Checked on 2026-12-23. Licenses change; check them again before each release.
 | malicious_extension_sentry (toborrm9) | Browser extension blocklist | See extensions module | CC BY 4.0 (data), MIT (code) | Yes, with attribution |
 | Microsoft vsmarketplace RemovedPackages.md | VS Code extension blocklist | See extensions module | MIT | Yes |
 | OSV.dev API | DevGuard package vulnerability lookups | Off (`dev.osv_lookup`) | Per advisory source, mostly CC BY 4.0 | Yes, with attribution |
+| Pwned Passwords range API (Have I Been Pwned) | Leaked password check | Off until the user agrees | No licence or attribution required for this API | Yes |
+
+Pwned Passwords is a lookup, not a download. For each check the user starts, Dwarpal sends the first 5 characters of the password's SHA-1 fingerprint and compares the answer on the PC. The password, the full fingerprint and the result are not sent or saved.
 
 ## MalwareBazaar
 
@@ -45,6 +48,7 @@ Checked on 2026-12-23. Licenses change; check them again before each release.
 - Publisher: VirusShare, https://virusshare.com/hashes
 - Its rules don't allow bots or scripts to download from the site, so Dwarpal must never fetch these lists itself. The user saves them in a browser and imports them.
 - The lists are not shipped with Dwarpal or shared further. The collection also contains harmless files, so a match only warns.
+- MantaRay Forensics, https://sourceforge.net/projects/mantarayforensics/, republishes the lists as zip files without duplicates and without many known harmless files. Its release log gives no license. The user downloads these zips too; Dwarpal only reads them.
 
 ## YARA Forge core pack
 

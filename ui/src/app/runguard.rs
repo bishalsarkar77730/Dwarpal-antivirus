@@ -11,6 +11,7 @@ pub fn handle(shared: &Arc<Shared>, cmd: &str, args: &Value) -> Result<Value> {
     match cmd {
         "runguard.status" => status(&shared.home),
         "runguard.allow" => {
+            super::lock::confirm(shared)?;
             let message = runguard::allow(&shared.home, Path::new(str_arg(args, "path")?))?;
             Ok(json!(message))
         }

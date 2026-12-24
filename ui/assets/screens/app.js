@@ -69,6 +69,7 @@ const T = {
     "unit.swap.one": "{n} swap blocked", "unit.swap.other": "{n} swaps blocked",
     "unit.finding.one": "{n} critical finding", "unit.finding.other": "{n} critical findings",
     "unit.decoy.one": "{n} decoy file", "unit.decoy.other": "{n} decoy files",
+    "unit.trap.one": "{n} trap file", "unit.trap.other": "{n} trap files",
     "unit.guarded.one": "Guarding {n} file", "unit.guarded.other": "Guarding {n} files",
 
     "chrome.off": "Protection is off",
@@ -149,6 +150,8 @@ const T = {
     "db.title": "Detection database",
     "db.summary": "{hashes} known-malware hashes and {rules} detection rules. Updated {when}.",
     "db.never": "Not downloaded yet.",
+    "db.sandbox.fallback": "The separate, locked-down scan process isn't working, so files are checked inside Dwarpal itself. Protection still works.",
+    "db.sandbox.reduced": "The scan process runs with less isolation than usual on this PC.",
     "db.disk": "{size} on disk",
     "db.update": "Update now",
     "db.updating": "Updating...",
@@ -172,9 +175,10 @@ const T = {
     "db.hashes.sub": "Fingerprints of known malware from MalwareBazaar, ThreatFox and URLhaus by abuse.ch. Needs a free Auth-Key.",
     "db.vs": "Bigger malware list (VirusShare)",
     "db.vs.sub": "About 43 million more fingerprints, many of them older malware. A match only shows a warning and the file is never removed automatically, because VirusShare also contains harmless files.",
-    "db.vs.none": "VirusShare doesn't allow apps to download its lists, so save them from its website in your browser. Then choose the folder you saved them in. There are {total} lists, 2 to 4 MB each. All of them take about 350 MB on this PC.",
+    "db.vs.none": "Download the lists in your browser, because VirusShare doesn't allow apps to do it. MantaRay offers almost all of them as RAW zip files, about 1.1 GB. Get newer single lists from virusshare.com. Keep everything in one folder without unzipping, then choose that folder here. The lists take about 350 MB on this PC.",
     "db.vs.some": "{lists} of {total} lists added · {count} fingerprints · {size} on disk",
     "db.vs.next": "Newest list you don't have yet: {name}",
+    "db.vs.zips": "Get the zip files",
     "db.vs.site": "Open virusshare.com",
     "db.vs.add": "Add lists",
     "db.vs.remove": "Remove lists",
@@ -206,6 +210,7 @@ const T = {
     "up.launching": "Starting the installer. Windows will ask for permission.",
     "up.checking": "Checking for updates...",
     "up.available": "Version {v} is available.",
+    "up.nokey": "Version {v} is available, but this copy has no update key, so it can't install updates by itself.",
     "up.current": "You're up to date. Last checked {when}.",
     "up.never": "Not checked yet.",
     "up.install": "Update to {v}",
@@ -386,17 +391,30 @@ const T = {
     "k.dev": "Malicious code in a project",
     "k.dev.risky": "Risky code in a project",
     "k.suspicious": "Suspicious file",
+    "k.unchecked": "File not fully checked",
     "k.ransomware": "Ransomware stopped",
     "k.ransomware.warn": "Ransomware warning",
     "k.stealer": "Password stealer stopped",
     "k.stealer.warn": "A program read your saved passwords",
+    "k.trap": "A program opened a trap file",
     "k.behavior": "Dangerous program behaviour",
     "k.behavior.warn": "Unusual program behaviour",
+    "k.script": "Dangerous script blocked",
+    "k.script.warn": "Unusual script",
+    "sc.title": "Script scanning",
+    "sc.sub": "Checks PowerShell, JavaScript, VBScript and Office macros right before Windows runs them, even when they are hidden or never saved as a file.",
+    "sc.line": "{n} scripts checked.",
+    "sc.blocked": "{n} blocked.",
+    "sc.off": "Not connected",
     "k.persistence": "New startup program",
     "k.persistence.bad": "Harmful startup program removed",
     "k.persistence.found": "Harmful startup program found",
     "k.usb": "USB drive checked",
     "k.usb.threat": "Threat found on a USB drive",
+    "k.keyboard": "New keyboard connected",
+    "k.keyboard.warn": "This keyboard may be fake",
+    "k.network": "Network notice",
+    "k.network.warn": "Network warning",
     "k.privacy.camera": "Camera turned on",
     "k.privacy.mic": "Microphone turned on",
     "k.clipboard": "Clipboard swap blocked",
@@ -447,6 +465,10 @@ const T = {
     "pr.pause": "Pause",
     "pr.autoq": "Quarantine threats automatically",
     "pr.autoq.sub": "Stops a running threat and moves the file to quarantine the moment it's found.",
+    "pr.files.office": "Check Office files for risky macros",
+    "pr.files.office.sub": "Finds macros and links in Word, Excel and PowerPoint files that run or download programs by themselves. Ordinary macros are left alone.",
+    "pr.files.android": "Check Android apps",
+    "pr.files.android.sub": "When an .apk file is downloaded or copied here, Dwarpal reads what it could do on a phone and warns you if it looks like a scam app.",
     "pr.defender": "Second opinion from Microsoft Defender",
     "pr.defender.sub": "New programs, scripts and archives you download are also checked by the Defender engine built into Windows. Runs on this PC, nothing is uploaded.",
     "pr.watched": "Watched folders",
@@ -505,6 +527,12 @@ const T = {
     "pr.stealer.active": "Guarding {n} files.",
     "pr.stealer.partial": "Guarding only {n} of {total} files. The others could not be protected.",
     "pr.stealer.blocked": "{n} blocked so far.",
+    "pr.traps": "Trap passwords",
+    "pr.traps.sub": "Hides a few fake password and wallet files where password stealers look. An unknown program that opens one is stopped.",
+    "pr.traps.active": "{files} in place.",
+    "pr.traps.partial": "{ready} of {files} in place.",
+    "pr.traps.waiting": "Not working yet",
+    "pr.traps.needs": "Needs theft protection",
     "bh.group": "Program behaviour",
     "bh.title": "Behaviour monitor",
     "bh.sub": "Watches every program that starts and stops the ones that act like ransomware or malware, such as deleting your restore points, running hidden downloads or posing as a Windows process. Games and anti-cheat are never touched.",
@@ -535,6 +563,16 @@ const T = {
     "pr.usb.repair.sub": "Removes the fake shortcuts and shows your hidden folders again.",
     "pr.usb.scan": "Scan a USB drive",
     "pr.usb.scan.sub": "Check a drive that's plugged in now.",
+    "pr.kb": "Fake keyboard alert",
+    "pr.kb.sub": "Some USB sticks pretend to be a keyboard and type commands. Dwarpal tells you when an unknown keyboard is connected. It never records what you type.",
+    "pr.kb.known": "Watching. {n} known.",
+    "pr.kb.nocommands": "Turn on behaviour protection to also catch commands that start right after a keyboard is connected.",
+    "pr.kb.inactive": "Not watching: {why}.",
+    "pr.kb.mine": "It's mine",
+    "pr.kb.mine.done": "Marked as yours.",
+    "pr.kb.new": "Connected {when}. If you didn't plug it in, unplug it.",
+    "pr.kb.risky": "Connected {when}. It could type commands on its own. If you don't know it, unplug it.",
+    "pr.kb.typed": "A command started right after it was connected {when}. Unplug it if you didn't open anything.",
     "pr.group.full": "Full scan",
     "pr.full": "Full scan when the PC is idle",
     "pr.full.sub": "Scans every drive while you're away. It pauses as soon as you're back or a game starts.",
@@ -621,6 +659,21 @@ const T = {
     "pv.remote.always": "Until you remove it",
     "pv.remote.forget.done": "Removed from trusted tools.",
 
+    "net.wifi": "Wi-Fi and router",
+    "net.wifi.sub": "Checks how well your Wi-Fi is protected and whether the router or its DNS servers changed. Everything stays on this PC.",
+    "net.wifi.check": "Check now",
+    "net.wifi.checking": "Checking...",
+    "net.wifi.failed": "The network could not be checked: {why}",
+    "net.wifi.none": "This PC isn't connected to a network with a router.",
+    "net.wifi.signin": "This network wants you to sign in or accept its terms in a browser first.",
+    "net.wifi.accept": "I changed this",
+    "net.wifi.accepted": "Dwarpal won't warn about these DNS servers again.",
+    "net.wifi.public": "Public network",
+    "net.wifi.private": "Private network",
+    "net.wifi.company": "Company network",
+    "net.wifi.auto": "Check when the network changes",
+    "net.wifi.auto.sub": "Tells you when something looks wrong.",
+    "net.wifi.inactive": "Not running: {why}.",
     "net.web": "Web Shield",
     "net.web.on": "On. {n} malware and phishing sites are blocked in every browser.",
     "net.web.on_updated": "On. {n} malware and phishing sites are blocked in every browser, list updated {when}.",
@@ -642,7 +695,7 @@ const T = {
     "net.fw.l1": "Hardened", "net.fw.l1.sub": "Shields up: no unsolicited inbound connections at all.",
     "net.fw.l2": "Lockdown", "net.fw.l2.sub": "Only approved apps may go online. Opt-in.",
     "net.fw.off.title": "Turn off the Dwarpal firewall?",
-    "net.fw.off.body": "Dwarpal removes its rules and puts Windows Firewall back to its defaults. Windows Firewall itself stays on.",
+    "net.fw.off.body": "Dwarpal removes its rules, unblocks any apps you blocked and puts Windows Firewall back to its defaults. Windows Firewall itself stays on.",
     "net.fw.is_on": "Firewall protection is on.",
     "net.fw.is_off": "Firewall protection is off.",
     "net.dns": "DNS",
@@ -702,6 +755,39 @@ const T = {
     "ln.clip.sub": "If you copy a link that looks like a scam, Dwarpal shows one notification. Copied text is never stored.",
     "ln.clip.off": "Needs the clipboard guard, under Privacy, to be on.",
     "k.link": "Scam link copied",
+    "k.apk": "Risky Android app",
+    "k.apk.info": "Android app checked",
+    "qr.title": "Check a QR code",
+    "qr.sub": "Pick a photo or screenshot of a QR code to see what it does before you scan it. The picture stays on this PC and no link is opened.",
+    "qr.pick": "Choose picture",
+    "qr.paste": "Or press Ctrl+V here to paste a screenshot.",
+    "qr.none": "No QR code to show",
+    "qr.payee": "Pays to: {name}",
+    "qr.noname": "no name given",
+    "qr.id": "Payment ID: {id}",
+    "qr.amount": "Amount: {amount}",
+    "qr.amount.none": "Amount: not set, you would type it yourself",
+    "qr.repeating": "This asks for permission to take money again and again.",
+    "qr.note": "Message: {note}",
+    "qr.v.pay": "Payment",
+    "qr.v.info": "Not a link",
+    "qr.pay": "Scanning a QR code is for paying, never for receiving money.",
+    "qr.pay.sub": "If someone says this code will send you money, a refund or a prize, it's a scam. You never need to enter your UPI PIN to receive money.",
+    "qr.big": "That picture is too large. Pick one under 20 MB.",
+    "apk.title": "Check an Android app",
+    "apk.sub": "Got an .apk file on WhatsApp, SMS or email? See what it could do on a phone before anyone installs it.",
+    "apk.pick": "Choose file",
+    "apk.r.nothing": "Nothing obvious",
+    "apk.r.some": "Some risky permissions",
+    "apk.r.risky": "Looks risky",
+    "apk.r.malware": "Known malware",
+    "apk.malware": "This file is known malware: {threat}. Delete it and don't install it.",
+    "apk.unread": "This app could not be checked",
+    "apk.unread.sub": "Some harmful apps are damaged on purpose so that they can't be checked.",
+    "apk.noname": "App without a name",
+    "apk.why": "Why it looks risky",
+    "apk.can": "What it can do if you allow it",
+    "apk.advice": "Don't install apps sent on WhatsApp, SMS or email. Get apps only from the Play Store.",
 
     "dev.hooks": "Scan every git clone and pull",
     "dev.hooks.sub": "Works for git, GitHub Desktop and the gh tool. Each new clone, pull and checkout is checked for malicious code before you run it, and each commit is checked for leaked secrets.",
@@ -824,6 +910,121 @@ const T = {
     "st.cat.service": "Services",
     "st.cat.task": "Scheduled tasks",
     "st.cat.startup-folder": "Startup folder",
+    "unit.minute.one": "{n} minute", "unit.minute.other": "{n} minutes",
+    "unit.connection.one": "{n} connection", "unit.connection.other": "{n} connections",
+    "k.net": "Unknown program online",
+    "k.panic": "Panic button",
+    "chrome.offline": "Internet cut off",
+    "chrome.offline.sub": "By the panic button.",
+    "pn.title": "Panic button",
+    "pn.sub": "Think something bad is running? Cut this PC off the internet right away, save a restore point and see what started recently. The internet comes back by itself after {time}.",
+    "pn.go": "Cut the internet off",
+    "pn.ask": "Cut the internet off?",
+    "pn.ask.body": "Calls, downloads and online games will disconnect at once, and so will your printer and other devices on your home network. You can turn the internet back on with one click. It also comes back by itself after {time}.",
+    "pn.on": "The internet is cut off",
+    "pn.on.sub": "It comes back by itself at the latest: {when}. Dwarpal keeps protecting this PC.",
+    "pn.off": "Turn the internet back on",
+    "pn.done": "The internet is cut off.",
+    "pn.back": "The internet is back on.",
+    "pn.problem": "Problem: {why}.",
+    "pn.copy.pending": "Making a restore point...",
+    "pn.copy.done": "A restore point was made.",
+    "pn.copy.failed": "No restore point was made: {why}",
+    "pn.programs": "Started in the 30 minutes before",
+    "pn.programs.none": "No programs were started in the 30 minutes before.",
+    "pn.programs.more": "And {n} more.",
+    "pn.startup": "New startup programs in the last day",
+    "pn.events": "Unusual behaviour",
+    "na.title": "Internet use by app",
+    "na.sub": "Shows which programs are connected to the internet, and warns you once when a new, unsigned program from Downloads, the desktop or a temporary folder goes online. Games are left alone.",
+    "na.stopped": "Protection is off, so there are no warnings right now.",
+    "na.loading": "Checking which programs are online...",
+    "na.none": "No program is using the internet right now.",
+    "na.first": "First seen {when}",
+    "na.udp": "Windows doesn't record where to",
+    "na.more": "{n} more",
+    "na.all": "Show all {n}",
+    "na.less": "Show fewer",
+    "na.games.one": "{n} game or excluded program is not shown.", "na.games.other": "{n} game or excluded programs are not shown.",
+    "na.unknown": "Unknown",
+    "na.blocked": "Blocked",
+    "na.block": "Block",
+    "na.unblock": "Unblock",
+    "na.allow": "Allow",
+    "na.blocked.title": "Blocked programs",
+    "na.fwoff": "Windows Firewall is off, so blocked programs can still go online.",
+    "na.ask": "Block {name}?",
+    "na.ask.body": "It won't be able to use the internet or your home network until you unblock it.",
+    "na.done": "{name} is blocked.",
+    "na.undone": "{name} can use the internet again.",
+    "na.allowed": "Dwarpal won't warn about {name} again.",
+    "lock.title": "Settings lock",
+    "lock.sub": "Ask for a PIN before protection is turned off or weakened: pausing protection, switching shields off, adding exclusions or trusted files, and restoring from quarantine. Turning protection on never asks.",
+    "lock.limit": "This stops other people who use this PC. It doesn't stop an administrator, or malware that already has administrator rights.",
+    "lock.loose": "Protection runs in your account, not as a Windows service, so someone who knows Dwarpal's files can get around the lock.",
+    "lock.since": "On since {when}.",
+    "lock.change": "Change PIN",
+    "lock.forgot": "Forgot the PIN?",
+    "lock.forgot.sub": "An administrator can remove the lock without it. Windows asks for permission, and it's recorded in Activity.",
+    "lock.remove": "Remove lock",
+    "lock.remove.title": "Remove the lock without the PIN?",
+    "lock.remove.body": "Anyone who uses this PC can then change Dwarpal's settings, until you set a new PIN.",
+    "lock.removed": "The settings lock was removed.",
+    "lock.set.title": "Choose a PIN",
+    "lock.set.body": "Use at least 6 digits, or a password with at least 8 characters. Dwarpal can't show it to you later.",
+    "lock.change.title": "Change the PIN",
+    "lock.current": "Current PIN",
+    "lock.new": "New PIN",
+    "lock.again": "New PIN again",
+    "lock.differ": "The two PINs are not the same.",
+    "lock.missing": "Fill in every box.",
+    "lock.done.on": "The settings lock is on.",
+    "lock.done.off": "The settings lock is off.",
+    "lock.done.changed": "The PIN was changed.",
+    "lock.ask.title": "Enter the PIN",
+    "lock.ask.body": "Dwarpal's settings are locked, and this change makes protection weaker. Forgot the PIN? An administrator can remove the lock on the Settings page.",
+    "lock.pin": "PIN",
+    "lock.continue": "Continue",
+    "lock.cancelled": "No PIN was entered, so nothing was changed.",
+    "k.lock": "Settings lock",
+    "wk.title": "The last seven days",
+    "wk.sub": "From this PC's own records. Nothing is sent anywhere.",
+    "wk.files": "files checked",
+    "wk.quarantined": "moved to quarantine",
+    "wk.serious": "serious alerts",
+    "wk.repaired": "files repaired",
+    "wk.sites": "site lookups blocked",
+    "wk.scripts": "scripts blocked",
+    "wk.since": "Files and sites are counted since {when}.",
+    "wk.source": "Quarantine, alert, repair and script numbers come from the list below, so clearing it clears them too.",
+    "wk.db": "Detection database updated {when}.",
+    "wk.db.none": "The detection database has not been downloaded yet.",
+    "wk.scan": "Last full scan {when}: {files}, {threats}.",
+    "wk.scan.none": "No full scan has finished yet.",
+    "wk.fine": "Nothing needs your attention.",
+    "wk.open": "Open",
+    "wk.a.off": "Protection is off",
+    "wk.a.db_none": "The detection database has not been downloaded",
+    "wk.a.db_old": "The detection database is {n} days old",
+    "wk.a.scan_none": "No full scan has finished yet",
+    "wk.a.scan_old": "The last full scan was {n} days ago",
+    "wk.a.apps.one": "{n} outdated app has known security holes",
+    "wk.a.apps.other": "{n} outdated apps have known security holes",
+    "wk.a.dns": "The DNS guard stopped working",
+    "wk.a.update": "A new version of Dwarpal is ready",
+    "wk.notify": "Weekly notification",
+    "wk.notify.sub": "One quiet notification a week. Never during a game or a full-screen app, and never right after Windows starts.",
+    "lk.group": "Leaked passwords",
+    "lk.title": "Check a password",
+    "lk.sub": "See whether a password has turned up in a known data leak.",
+    "lk.agree": "Agree and turn on",
+    "lk.stop": "Turn this check off",
+    "lk.placeholder": "Password to check",
+    "lk.check": "Check",
+    "lk.privacy": "Only the first 5 characters of the password's fingerprint are sent. The password is not saved.",
+    "lk.found.one": "Seen {n} time in known leaks. Change it everywhere you use it, and pick a new password for each site.",
+    "lk.found.other": "Seen {n} times in known leaks. Change it everywhere you use it, and pick a new password for each site.",
+    "lk.clean": "Not found in the leaks this service knows. That doesn't prove it's strong. Keep it long, and use it on one site only.",
   },
 };
 
@@ -847,15 +1048,36 @@ const pending = new Map();
 let nextId = 1;
 const S = {
   status: null, alerts: null, quarantine: null, dns: null, scan: null, dev: {}, page: "overview", sub: null, filter: "all", lastKey: "",
-  checkup: null, reboot: {}, usb: null, usbJob: null, full: null, ext: null, pup: null, startup: null, privacy: null, details: null, devInfo: null, dbStatus: null,
+  checkup: null, reboot: {}, usb: null, usbJob: null, full: null, ext: null, pup: null, startup: null, privacy: null, details: null, devInfo: null, dbStatus: null, panic: null, net: null, wifi: null, netAll: false,
 };
 
-function call(cmd, args = {}) {
+function request(cmd, args, hidden) {
   const id = nextId++;
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
-    window.ipc.postMessage(JSON.stringify({ id, cmd, args }));
+    window.ipc.postMessage(JSON.stringify(Object.assign({}, hidden, { id, cmd, args })));
   });
+}
+function replyError(data) {
+  if (!data || !data.lock) return new Error(String(data));
+  return Object.assign(new Error(data.message), { lock: data.lock });
+}
+let pinTurn = Promise.resolve();
+function callWithPin(cmd, args, hidden, first) {
+  const run = pinTurn.then(async () => {
+    let note = first.lock === "refused" ? first.message : "";
+    for (;;) {
+      const v = await askHidden({ title: t("lock.ask.title"), body: t("lock.ask.body"), note, fields: [t("lock.pin")], confirm: t("lock.continue") });
+      if (!v) throw new Error(t("lock.cancelled"));
+      try { return await request(cmd, args, Object.assign({}, hidden, { pin: v[0] })); }
+      catch (e) { if (!e.lock) throw e; note = e.message; }
+    }
+  });
+  pinTurn = run.catch(() => {});
+  return run;
+}
+function call(cmd, args = {}, hidden = null) {
+  return request(cmd, args, hidden).catch(e => { if (e.lock) return callWithPin(cmd, args, hidden, e); throw e; });
 }
 function post(msg) { window.ipc.postMessage(JSON.stringify(msg)); }
 function win(cmd) {
@@ -890,12 +1112,13 @@ window.__dwarpalReceive = (msg) => {
     const p = pending.get(msg.id);
     if (!p) return;
     pending.delete(msg.id);
-    msg.ok ? p.resolve(msg.data) : p.reject(new Error(String(msg.data)));
+    msg.ok ? p.resolve(msg.data) : p.reject(replyError(msg.data));
   } else if (msg.type === "status") {
     S.status = Object.assign({}, S.status || {}, msg);
     if (msg.fresh && S.alerts) S.alerts = msg.fresh.slice().reverse().concat(S.alerts);
     if (msg.fresh && msg.fresh.some(a => a.quarantine_id)) S.quarantine = null;
     paintChrome();
+    loadPanic();
     refreshIfChanged();
     if (here("scan", "usb") && !S.usbJob?.live) call("usb.status").then(v => { const k = JSON.stringify(v.drives); if (k !== JSON.stringify(S.usb?.drives)) { S.usb = v; render(); } }).catch(() => {});
   } else if (msg.type === "scan") {
@@ -1014,6 +1237,36 @@ function dialog({ title, body, confirm = t("common.ok"), danger = false, check =
   });
 }
 
+function askHidden({ title, body, note = "", fields, confirm, admin = false, problem = null }) {
+  return new Promise((resolve) => {
+    const m = $("#modal");
+    m.innerHTML = html`<div class="dialog" role="dialog" aria-modal="true">
+      <h2>${title}</h2><p>${body}</p>
+      <div class="fields">${fields.map(label => html`<label>${label}<input class="field" type="password" autocomplete="off" spellcheck="false" maxlength="128"></label>`)}
+        <p class="wrong" role="alert">${note}</p></div>
+      <div class="actions">
+        <button class="btn ghost" data-dlg="no">${t("common.cancel")}</button>
+        <button class="btn primary" data-dlg="yes">${adminIcon(admin)}${confirm}</button>
+      </div></div>`.s;
+    m.hidden = false;
+    const boxes = [...m.querySelectorAll("input")];
+    const done = (value) => { boxes.forEach(x => { x.value = ""; }); m.onclick = null; m.onkeydown = null; m.hidden = true; m.innerHTML = ""; resolve(value); };
+    const submit = () => {
+      const values = boxes.map(x => x.value);
+      const wrong = values.some(v => !v) ? t("lock.missing") : problem ? problem(values) : "";
+      if (!wrong) return done(values);
+      $(".wrong", m).textContent = wrong;
+      (boxes.find(x => !x.value) || boxes[boxes.length - 1]).focus();
+    };
+    m.onclick = (e) => {
+      const b = e.target.closest("[data-dlg]");
+      if (b) b.dataset.dlg === "yes" ? submit() : done(null);
+    };
+    m.onkeydown = (e) => { if (e.key === "Enter" && e.target.matches("input")) { e.preventDefault(); submit(); } };
+    setTimeout(() => boxes[0].focus(), 30);
+  });
+}
+
 async function act(btn, fn, okText) {
   if (btn) btn.classList.add("busy");
   try {
@@ -1042,6 +1295,7 @@ function go(route) {
   const [page, arg] = route.split("/");
   S.page = PAGE_KEYS.includes(page) ? page : "overview";
   S.sub = SUBS.includes(`${S.page}/${arg}`) ? arg : null;
+  S.leak = null;
   document.querySelectorAll("#nav a, .nav-end a").forEach(a => a.classList.toggle("on", a.dataset.go === S.page));
   const token = ++NAV.token;
   const key = S.sub ? `${S.page}/${S.sub}` : S.page;
@@ -1064,6 +1318,7 @@ function go(route) {
   if (here("scan", "extensions") && !S.ext) runExtensions();
   if (here("scan", "adware") && !S.pup) runPup();
   if (here("scan", "apps")) loadApps(false);
+  if (here("overview") && arg === "panic") loaded.then(() => panicAsk());
   if (S.page === "checkup" && !S.checkup && !S.checkupBusy) runCheckup();
 }
 
@@ -1077,14 +1332,20 @@ async function load(page, sub = null) {
   need(page === "protection" && !sub, async () => { S.details = await call("protection.details"); });
   need(page === "protection" && !sub, async () => { S.snap = await call("snapshots.status").catch(() => S.snap); });
   need(page === "protection" && !sub, async () => { S.behavior = await call("behavior.status").catch(() => S.behavior); });
+  need(page === "protection" && !sub, async () => { S.keyboards = await call("keyboard.status").catch(() => S.keyboards); });
   if (page === "protection" && !sub) loadWinsec(false);
+  if (page === "network" && !sub) loadNet();
+  if (page === "overview") loadPanic();
   need(page === "protection" && sub === "startup", async () => { S.startup = await call("persistence.list"); });
   need(page === "settings", async () => { S.update = await call("update.status").catch(() => S.update); });
   need(page === "overview" || page === "activity", async () => { S.alerts = await call("alerts.list"); });
   need(page === "quarantine", async () => { S.quarantine = await call("quarantine.list"); });
   need(page === "network", async () => { S.dns = await call("dns.overview"); });
   need(page === "network", async () => { S.guard = await call("dnsguard.status").catch(() => S.guard); });
+  need(page === "network" && !sub, loadNetwork);
+  need(page === "activity", async () => { S.week = await call("weekly.summary").catch(() => S.week); });
   need(page === "privacy", async () => { S.privacy = await call("privacy.status"); });
+  need(page === "privacy", async () => { S.pwned = await call("pwned.status").catch(() => S.pwned); });
   need(page === "privacy", async () => { S.remote = await call("remote.status").catch(() => S.remote); });
   need(page === "developer", async () => { S.devInfo = await call("dev.status"); });
   need(page === "developer", async () => { S.runguard = await call("runguard.status").catch(() => S.runguard); });
@@ -1149,12 +1410,12 @@ function pageKey() {
   const st = S.status || {};
   if (S.sub) return null;
   switch (S.page) {
-    case "overview": return JSON.stringify([st.running, st.unseen, st.threats, st.healed, st.quarantined, st.gaming, st.firewall, st.dns, st.web, st.autostart, st.watch, st.protected, st.projects, st.settings, st.shields, st.remote, (S.alerts || []).length, S.db && S.db.confirmed]);
+    case "overview": return JSON.stringify([st.running, st.unseen, st.threats, st.healed, st.quarantined, st.gaming, st.firewall, st.dns, st.web, st.autostart, st.watch, st.protected, st.projects, st.settings, st.shields, st.remote, panicKey(st), (S.alerts || []).length, S.db && S.db.confirmed]);
     case "protection": return JSON.stringify([st.settings, st.watch, st.protected, st.running, st.service, S.db]);
-    case "settings": return JSON.stringify([st.settings, st.trusted, st.autostart, st.service, S.update]);
+    case "settings": return JSON.stringify([st.settings, st.trusted, st.autostart, st.service, st.lock, S.update]);
     case "privacy": return JSON.stringify([st.settings, st.remote]);
     case "developer": return JSON.stringify([st.projects, st.settings, st.globalHooks]);
-    case "network": return JSON.stringify([st.firewall, st.dns, st.web]);
+    case "network": return JSON.stringify([st.firewall, st.dns, st.web, st.running]);
     case "quarantine": return JSON.stringify([st.quarantined]);
     default: return null;
   }
@@ -1173,7 +1434,8 @@ function paintChrome() {
   $("#nav-a").textContent = st.unseen ? st.unseen : "";
   const issues = S.checkup ? S.checkup.checks.filter(c => !c.ignored && (c.status === "risk" || c.status === "warning")).length : 0;
   $("#nav-c").textContent = issues ? issues : "";
-  const state = !st.running ? ["warn", t("chrome.off"), t("chrome.off.sub")]
+  const state = st.panic && st.panic.active ? ["warn", t("chrome.offline"), t("chrome.offline.sub")]
+    : !st.running ? ["warn", t("chrome.off"), t("chrome.off.sub")]
     : st.unseen ? ["bad", t("chrome.attention"), tn("unit.alert", st.unseen) + "."]
     : ["", t("chrome.protected"), st.gaming ? t("chrome.gaming") : t("chrome.quiet")];
   $("#side-foot").innerHTML = html`<div class="mini"><div class="row"><span class="dot ${state[0]}"></span>${state[1]}</div><p>${state[2]}</p></div>`.s;
@@ -1213,6 +1475,41 @@ function linkRow(ic, title, sub, to) {
   return html`<div class="setting link" data-go="${to}" tabindex="0"><div class="badge-ic">${icon(ic)}</div>
     <div class="body"><div class="title">${title}</div><div class="sub">${sub}</div></div>${icon("chev")}</div>`;
 }
+async function loadNetwork() {
+  try { S.wifi = await call("network.check"); S.wifiError = ""; }
+  catch (e) { S.wifiError = e.message || String(e); }
+}
+function networkCard() {
+  const n = S.wifi;
+  const status = (n && n.status) || {};
+  const report = (n && n.report) || {};
+  const links = report.links || [];
+  const on = setting("network.enabled");
+  const badge = tone => icon(tone === "ok" ? "check" : tone === "warn" ? "alert" : "info");
+  const linkView = l => html`<h3 class="group-title">${[l.adapter, l.category ? t("net.wifi." + l.category) : ""].filter(Boolean).join(" · ")}</h3>
+    <div class="list">${l.lines.map(x => html`<div class="item"><div class="badge-ic ${x.tone === "info" ? "" : x.tone}">${badge(x.tone)}</div>
+      <div class="body"><div class="sub" style="white-space:normal">${x.text}</div></div></div>`)}</div>
+    ${l.can_accept ? html`<div class="actions"><button class="btn sm" data-act="net-accept">${adminHint()}${t("net.wifi.accept")}</button></div>` : ""}`;
+  return html`<div class="glass card">
+    <div class="section-head"><div><h2>${t("net.wifi")}</h2><p class="faint small" style="margin-top:2px">${t("net.wifi.sub")}</p></div>
+      <button class="btn sm ghost" data-act="net-check">${icon("refresh")}${t("net.wifi.check")}</button></div>
+    ${S.wifiError ? html`<div class="callout warn">${icon("alert")}<div>${t("net.wifi.failed", { why: S.wifiError })}</div></div>`
+      : !n ? html`<p class="faint small">${t("net.wifi.checking")}</p>`
+      : links.length ? links.map(linkView) : html`<p class="faint small">${t("net.wifi.none")}</p>`}
+    ${report.sign_in ? html`<p class="faint small">${t("net.wifi.signin")}</p>` : ""}
+    ${row({ title: t("net.wifi.auto"), sub: t("net.wifi.auto.sub"), key: "network.enabled", line: on && n && !status.active ? t("net.wifi.inactive", { why: status.message || "" }) : "" })}
+  </div>`;
+}
+function keyboardRows() {
+  const k = S.keyboards;
+  const on = setting("keyboard.enabled");
+  const line = !on || !k ? "" : !k.active ? t("pr.kb.inactive", { why: k.message || "" })
+    : [t("pr.kb.known", { n: (k.known || []).length }), k.commands ? "" : t("pr.kb.nocommands")].filter(Boolean).join(" ");
+  const risky = d => (d.signs || []).some(x => x === "storage" || x === "board");
+  return html`${row({ ic: "usb", tone: on ? (!k ? "" : k.active ? "ok" : "warn") : "", title: t("pr.kb"), sub: t("pr.kb.sub"), key: "keyboard.enabled", line })}
+    ${((k && k.review) || []).slice(0, 8).map(d => row({ title: d.name, sub: t(d.typed_commands ? "pr.kb.typed" : risky(d) ? "pr.kb.risky" : "pr.kb.new", { when: when(d.first_seen) }), nested: true,
+      control: html`<button class="btn sm" data-act="kb-mine" data-id="${d.id}">${adminHint()}${t("pr.kb.mine")}</button>` }))}`;
+}
 function guardSection(g) {
   const on = !!(g && g.enabled);
   const s = (g && g.stats) || {};
@@ -1226,6 +1523,107 @@ function guardSection(g) {
     ${on && g.failed ? html`<p class="faint small">${t("net.guard.failed", { when: when(g.failed), why: g.error || "" })}</p>` : ""}
     ${top.length ? html`<h3 class="group-title">${t("net.guard.top")}</h3><div class="glass rows list">${top.map(x => html`<div class="item">
       <div class="badge-ic warn">${icon("globe")}</div><div class="body"><div class="title">${x.domain}</div><div class="sub">${tn("unit.lookup", x.count)}</div></div></div>`)}</div>` : ""}`;
+}
+
+const panicKey = (st) => { const p = st.panic || {}; const r = (S.panic || {}).report || {}; return [p.active, p.started, p.problem, p.minutes, S.panicBusy, r.started, r.copy_state]; };
+async function loadPanic() {
+  const p = (S.status || {}).panic || {};
+  if (!p.active) { S.panic = null; return; }
+  const r = S.panic && S.panic.started === p.started ? S.panic.report : null;
+  if (S.panicLoading || (r && r.copy_state !== "pending")) return;
+  S.panicLoading = true;
+  S.panic = await call("panic.status").catch(() => S.panic);
+  S.panicLoading = false;
+  refreshIfChanged();
+}
+function panicPrograms(list) {
+  return list.map(p => html`<div class="item wrap"><div class="badge-ic ${p.signed ? "" : "warn"}">${icon(p.signed ? "apps" : "eye")}</div>
+    <div class="body"><div class="title">${p.name}</div><div class="sub" title="${p.path}">${p.signer} · ${when(p.started)} · ${shortPath(p.path, 70)}</div></div>
+    <button class="btn sm ghost" data-act="reveal" data-path="${p.path}">${t("set.open")}</button></div>`);
+}
+function panicLines(title, ic, list) {
+  return list && list.length ? html`<p class="eyebrow" style="margin-top:12px">${title}</p><div class="list">${list.map(l => html`<div class="item">
+    <div class="badge-ic">${icon(ic)}</div><div class="body"><div class="title">${l.title}</div><div class="sub" title="${l.detail}">${when(l.time)} · ${shortPath(l.detail, 80)}</div></div></div>`)}</div>` : "";
+}
+function panicCard(st) {
+  const p = st.panic || {};
+  const time = tn("unit.minute", p.minutes || 60);
+  const problem = p.problem ? t("pn.problem", { why: p.problem }) : "";
+  const busy = S.panicBusy ? "busy" : "";
+  if (!p.active) return html`<div class="glass card">${row({ ic: "power", title: t("pn.title"), sub: t("pn.sub", { time }), line: problem,
+    control: html`<button class="btn danger ${busy}" data-act="panic-on">${adminIcon(true)}${t("pn.go")}</button>` })}</div>`;
+  const r = S.panic && S.panic.started === p.started ? S.panic.report : null;
+  const copy = r && ["pending", "done", "failed"].includes(r.copy_state) ? t("pn.copy." + r.copy_state, { why: r.copy_text || "" }) : "";
+  return html`<div class="glass card">
+    ${row({ ic: "power", tone: "warn", title: t("pn.on"), sub: p.until_text ? t("pn.on.sub", { when: when(p.until_text) }) : "", line: [copy, problem].filter(Boolean).join(" "),
+      control: html`<button class="btn primary" data-act="panic-off">${adminIcon(true)}${t("pn.off")}</button>` })}
+    ${r ? html`<p class="eyebrow" style="margin-top:12px">${t("pn.programs")}</p>
+      ${r.programs.length ? html`<div class="list">${panicPrograms(r.programs.slice(0, 15))}</div>` : html`<p class="faint small">${t("pn.programs.none")}</p>`}
+      ${r.programs.length + r.more_programs > 15 ? html`<p class="faint small">${t("pn.programs.more", { n: r.more_programs + Math.max(0, r.programs.length - 15) })}</p>` : ""}
+      ${panicLines(t("pn.startup"), "power", r.startup)}${panicLines(t("pn.events"), "pulse", r.events)}` : ""}</div>`;
+}
+async function panicAsk() {
+  const p = (S.status || {}).panic || {};
+  if (p.active) return panicOff(null);
+  if (S.panicBusy) return;
+  const ok = await dialog({ title: t("pn.ask"), body: t("pn.ask.body", { time: tn("unit.minute", p.minutes || 60) }), confirm: t("pn.go"), danger: true, admin: true });
+  if (!ok) return;
+  S.panicBusy = true;
+  render();
+  const r = await act(null, () => call("panic.on"), t("pn.done"));
+  S.panicBusy = false;
+  if (r) S.panic = r;
+  await refreshStatus().catch(() => render());
+}
+async function panicOff(b) {
+  const r = await act(b, () => call("panic.off"), t("pn.back"));
+  if (r !== undefined) S.panic = null;
+  await refreshStatus().catch(() => render());
+}
+
+let NET_POLL = null;
+async function loadNet() {
+  try { S.net = (await call("net.list")) || S.net; S.netError = null; }
+  catch (e) { S.netError = e.message || String(e); }
+  paintNet();
+  watchNet();
+}
+function watchNet() {
+  if (NET_POLL || !here("network") || document.hidden) return;
+  NET_POLL = setTimeout(() => {
+    NET_POLL = null;
+    if (here("network") && !document.hidden) loadNet();
+  }, 5000);
+}
+function paintNet() {
+  const box = $("#net-apps");
+  if (!box || box.querySelector(".busy")) return;
+  const out = netApps().s;
+  if (S.netHtml !== out || !box.firstElementChild) { box.innerHTML = out; S.netHtml = out; }
+}
+function netRow(a) {
+  const flagged = a.warned && !a.allowed && !a.blocked;
+  const btn = (act, label, cls) => html`<button class="btn sm ${cls}" data-act="${act}" data-path="${a.path}" data-name="${a.name}">${adminIcon(act !== "net-allow" || (S.status && S.status.hardened))}${label}</button>`;
+  const to = a.remotes.slice(0, 3).map(r => `${r.address} (${r.what})`);
+  const more = a.more + Math.max(0, a.remotes.length - 3);
+  if (more) to.push(t("na.more", { n: more }));
+  const facts = [a.signer, a.connections ? tn("unit.connection", a.connections) : "UDP", a.first_seen ? t("na.first", { when: when(a.first_seen) }) : ""].filter(Boolean);
+  return html`<div class="item wrap"><div class="body"><div class="title">${a.name}${a.blocked ? html` <span class="pill bad">${t("na.blocked")}</span>` : flagged ? html` <span class="pill warn">${t("na.unknown")}</span>` : ""}</div>
+      <div class="sub" title="${a.path}">${facts.join(" · ")}</div>
+      <div class="sub" title="${a.remotes.map(r => r.address + ":" + r.port).join("\n")}">${a.connections ? to.join(", ") : t("na.udp")}</div></div>
+    <div class="actions">${flagged ? btn("net-allow", t("na.allow"), "ghost") : ""}${a.blocked ? btn("net-unblock", t("na.unblock"), "") : a.refusal ? "" : btn("net-block", t("na.block"), flagged ? "danger" : "ghost")}</div></div>`;
+}
+function netApps() {
+  const n = S.net;
+  if (!n) return S.netError ? html`<p class="faint small">${S.netError}</p>` : html`<div class="progress indeterminate"><i></i></div><p class="faint small">${t("na.loading")}</p>`;
+  const list = S.netAll ? n.apps : n.apps.slice(0, 8);
+  const away = n.blocked.filter(b => !n.apps.some(a => a.path.toLowerCase() === b.path.toLowerCase()));
+  return html`${n.blocked.length && !n.firewall_on ? html`<div class="callout warn">${icon("alert")}<div>${t("na.fwoff")}</div></div>` : ""}
+    ${n.apps.length ? html`<div class="list">${list.map(netRow)}</div>` : html`<p class="faint small">${t("na.none")}</p>`}
+    ${n.apps.length > 8 ? html`<button class="btn sm ghost" data-act="net-all">${S.netAll ? t("na.less") : t("na.all", { n: n.apps.length })}</button>` : ""}
+    ${n.games_skipped ? html`<p class="faint small">${tn("na.games", n.games_skipped)}</p>` : ""}
+    ${away.length ? html`<p class="eyebrow" style="margin-top:12px">${t("na.blocked.title")}</p><div class="list">${away.map(b => html`<div class="item"><div class="body"><div class="title">${b.name}</div><div class="sub" title="${b.path}">${shortPath(b.path, 80)}</div></div>
+      <button class="btn sm" data-act="net-unblock" data-path="${b.path}" data-name="${b.name}">${adminIcon(true)}${t("na.unblock")}</button></div>`)}</div>` : ""}`;
 }
 
 function kindInfo(a) {
@@ -1243,21 +1641,30 @@ function kindInfo(a) {
   if (k === "dev") return ["code", warnOrBad || "warn", t(crit ? "k.dev" : "k.dev.risky")];
   if (k === "runguard") return ["code", crit ? "bad" : "warn", t(crit ? "k.runguard" : "k.runguard.warn")];
   if (k === "suspicious") return ["eye", "warn", t("k.suspicious")];
+  if (k === "scan-incomplete") return ["eye", "warn", t("k.unchecked")];
   if (k === "ransomware") return ["filelock", crit ? "bad" : "warn", t(crit ? "k.ransomware" : "k.ransomware.warn")];
+  if (k === "stealer" && !crit && /trap file/.test(a.subject || "")) return ["key", "warn", t("k.trap")];
   if (k === "stealer") return ["key", crit ? "bad" : "warn", t(crit ? "k.stealer" : "k.stealer.warn")];
   if (k === "behavior") return ["pulse", crit ? "bad" : "warn", t(crit ? "k.behavior" : "k.behavior.warn")];
+  if (k === "script") return ["code", crit ? "bad" : "warn", t(crit ? "k.script" : "k.script.warn")];
   if (k === "persistence") return ["power", warnOrBad, t(crit ? (a.quarantine_id ? "k.persistence.bad" : "k.persistence.found") : "k.persistence")];
   if (k === "usb") return ["usb", warnOrBad || "ok", t(warnOrBad ? "k.usb.threat" : "k.usb")];
+  if (k === "keyboard") return ["usb", warnOrBad, t(warnOrBad ? "k.keyboard.warn" : "k.keyboard")];
+  if (k === "network") return ["globe", warnOrBad, t(warnOrBad ? "k.network.warn" : "k.network")];
   if (k === "privacy") return [/microphone/i.test(`${a.subject} ${a.detail}`) && !/camera/i.test(`${a.subject} ${a.detail}`) ? "mic" : "camera", "warn", t(/microphone/i.test(`${a.subject} ${a.detail}`) && !/camera/i.test(`${a.subject} ${a.detail}`) ? "k.privacy.mic" : "k.privacy.camera")];
   if (k === "clipboard") return ["clip", "bad", t("k.clipboard")];
   if (k === "link") return ["link", "warn", t("k.link")];
+  if (k === "apk") return ["apps", warnOrBad, t(warnOrBad ? "k.apk" : "k.apk.info")];
   if (k === "remote") return ["monitor", crit ? "bad" : "warn", t(crit ? "k.remote.bank" : "k.remote")];
+  if (k === "net") return ["globe", "warn", t("k.net")];
+  if (k === "panic") return ["power", "", t("k.panic")];
   if (k === "extension") return ["puzzle", warnOrBad, t(crit ? (a.quarantine_id ? "k.extension.removed" : "k.extension.bad") : lv === "warning" ? "k.extension" : "k.extension.info")];
   if (k === "pup") return ["broom", lv === "info" ? "ok" : "warn", t(lv !== "info" ? "k.pup" : /backup/i.test(a.detail || "") ? "k.pup.reset" : "k.pup.removed")];
   if (k === "apps") return ["apps", "warn", t("k.apps")];
   if (k === "defender") return ["shield", "bad", t("k.defender")];
   if (k === "watchdog") return ["power", "warn", t("k.watchdog")];
   if (k === "winsec") return ["shield", "warn", t("k.winsec")];
+  if (k === "lock") return ["lock", "warn", t("k.lock")];
   if (k === "offline-scan") return ["radar", crit ? "bad" : lv === "warning" ? "warn" : "ok", t(lv === "info" ? "k.offline.clean" : "k.offline.found")];
   if (k === "scan") return ["radar", lv === "warning" ? "warn" : "ok", t(lv === "warning" ? "k.scan.threats" : "k.scan")];
   return ["pulse", crit ? "bad" : "", t(crit ? "k.alert" : "k.notice")];
@@ -1300,14 +1707,20 @@ function virusShareRow(ds) {
   const total = ds.virusshare_total_lists || 0;
   const line = have
     ? html`${t("db.vs.some", { lists: have, total, count: (ds.virusshare_count || 0).toLocaleString(), size: bytes(ds.virusshare_bytes) })}${ds.virusshare_next != null ? html`<br>${t("db.vs.next", { name: `VirusShare_${String(ds.virusshare_next).padStart(5, "0")}.md5` })}` : ""}`
-    : t("db.vs.none", { total });
+    : t("db.vs.none");
   const off = ds.updating ? "disabled" : "";
   return html`<div class="setting"><div class="body"><div class="title">${t("db.vs")}${adminHint()}</div><div class="sub">${t("db.vs.sub")}</div>
     <div class="sub">${line}</div>
     <div class="key-row"><button class="btn sm" data-act="db-lists-add" ${off}>${icon("folder")}${t("db.vs.add")}</button>
+      <button class="btn sm ghost" data-act="uri" data-uri="https://sourceforge.net/projects/mantarayforensics/files/VirusShare_Hash_Sets/RAW/">${icon("link")}${t("db.vs.zips")}</button>
       <button class="btn sm ghost" data-act="uri" data-uri="https://virusshare.com/hashes">${icon("link")}${t("db.vs.site")}</button>
       ${have ? html`<button class="btn sm ghost" data-act="db-lists-remove" ${off}>${t("db.vs.remove")}</button>` : ""}</div></div>
     ${have ? sw("detection.virusshare") : ""}</div>`;
+}
+
+function sandboxLine(s) {
+  if (!s || (s.mode !== "fallback" && s.mode !== "reduced")) return "";
+  return html`<div class="callout ${s.mode === "fallback" ? "warn" : ""}" style="margin-top:12px">${icon(s.mode === "fallback" ? "alert" : "info")}<div>${t(`db.sandbox.${s.mode}`)}</div></div>`;
 }
 
 function dbCard() {
@@ -1338,6 +1751,7 @@ function dbCard() {
     <p class="faint small" style="margin-top:8px">${t("db.note")}</p>
     ${ds.notice && !ds.last_error ? html`<div class="callout" style="margin-top:12px">${icon("info")}<div>${ds.notice}</div></div>` : ""}
     ${ds.last_error ? html`<div class="callout warn" style="margin-top:12px">${icon("alert")}<div>${ds.last_error}</div></div>` : ""}
+    ${sandboxLine(ds.sandbox)}
     ${S.dbError ? html`<div class="callout warn" style="margin-top:12px">${icon("alert")}<div>${S.dbError}</div></div>` : ""}
   </div>`;
 }
@@ -1457,6 +1871,16 @@ function runGuardCard() {
     </div>`;
 }
 
+function scriptRow() {
+  const s = (S.details || {}).scripts;
+  const on = setting("scripts.enabled");
+  const active = !!(s && s.active);
+  const why = s && !s.registered ? t("sc.off") : t("sh.stealer.service");
+  const control = html`<div class="actions">${on && s && !active ? html`<span class="pill warn" title="${s.message}">${why}</span>` : ""}${sw("scripts.enabled")}</div>`;
+  const line = on && active && s.checked ? [t("sc.line", { n: s.checked.toLocaleString() }), s.blocked ? t("sc.blocked", { n: s.blocked.toLocaleString() }) : ""].filter(Boolean).join(" ") : "";
+  return row({ ic: "code", tone: on ? (active || !s ? "ok" : "warn") : "", title: t("sc.title"), sub: t("sc.sub"), key: "scripts.enabled", control, line });
+}
+
 function behaviorCard() {
   const b = S.behavior;
   const on = setting("behavior.enabled");
@@ -1470,6 +1894,7 @@ function behaviorCard() {
     <div class="glass card">
       ${row({ ic: "pulse", tone: on ? (active || !b ? "ok" : "warn") : "", title: t("bh.title"), sub: t("bh.sub"), key: "behavior.enabled", control, line })}
       ${on ? row({ title: t("bh.launch"), sub: t("bh.launch.sub", { places }), key: "behavior.launch_guard", nested: true }) : ""}
+      ${scriptRow()}
       ${recent.length ? html`<p class="eyebrow" style="margin-top:12px">${t("bh.recent")}</p>
         <div class="list">${recent.map(e => html`<div class="item wrap">
           <div class="badge-ic ${tone(e)}">${icon("pulse")}</div>
@@ -1551,18 +1976,71 @@ function updatesCard() {
     : u.phase === "verifying" ? t("up.verifying")
     : u.phase === "launching" ? t("up.launching")
     : u.checking ? t("up.checking")
-    : u.available ? t("up.available", { v: u.latest })
+    : u.available ? t(u.can_install ? "up.available" : "up.nokey", { v: u.latest })
     : u.checked ? t("up.current", { when: when(u.checked) })
     : t("up.never");
   return html`<div class="glass card">
     <div class="setting"><div class="badge-ic ${u.available ? "warn" : u.configured ? "ok" : ""}">${icon("download")}</div>
       <div class="body"><div class="title">${t("up.title")}</div><div class="sub">${t("up.version", { v: u.current })} ${line}</div></div>
-      ${u.configured ? html`<div class="actions">${u.available ? html`<button class="btn primary ${busy ? "busy" : ""}" data-act="update-install" ${busy ? "disabled" : ""}>${t("up.install", { v: u.latest })}</button>` : ""}
+      ${u.configured ? html`<div class="actions">${u.available && u.can_install ? html`<button class="btn primary ${busy ? "busy" : ""}" data-act="update-install" ${busy ? "disabled" : ""}>${t("up.install", { v: u.latest })}</button>` : ""}
         <button class="btn ${u.checking ? "busy" : ""}" data-act="update-check" ${busy ? "disabled" : ""}>${t("up.check")}</button></div>` : ""}</div>
     ${u.phase === "downloading" ? html`<div class="progress"><i style="width:${u.progress}%"></i></div>` : ""}
     ${u.error && !busy && !u.checking ? html`<div class="callout warn">${icon("alert")}<div>${u.error}</div></div>` : ""}
     ${u.configured ? row({ title: t("up.auto"), sub: t("up.auto.sub"), control: sw("autoUpdate", u.auto) }) : ""}
   </div>`;
+}
+
+function lockCard(st) {
+  const k = st.lock || {};
+  const admin = !!st.hardened;
+  return html`<div class="glass card">
+    ${row({ ic: "lock", tone: k.enabled ? "ok" : "", title: t("lock.title"), sub: t("lock.sub"), line: k.enabled && k.since ? t("lock.since", { when: when(k.since) }) : "",
+      control: html`<div class="actions">${k.enabled ? html`<button class="btn" data-act="lock-change">${adminIcon(admin)}${t("lock.change")}</button>` : ""}
+        <button class="btn ${k.enabled ? "" : "primary"}" data-act="${k.enabled ? "lock-off" : "lock-set"}">${adminIcon(admin)}${k.enabled ? t("common.turn_off") : t("common.turn_on")}</button></div>` })}
+    ${k.enabled ? row({ title: t("lock.forgot"), sub: t("lock.forgot.sub"), nested: true, control: html`<button class="btn sm ghost" data-act="lock-reset">${adminIcon(true)}${t("lock.remove")}</button>` }) : ""}
+    <p class="faint small" style="margin-top:8px">${t("lock.limit")}${k.protected ? "" : " " + t("lock.loose")}</p>
+  </div>`;
+}
+
+function weekCard() {
+  const w = S.week;
+  if (!w) return "";
+  const facts = [["files", w.files], ["quarantined", w.quarantined], ["serious", w.serious], ["repaired", w.repaired], ["sites", w.sites], ["scripts", w.scripts]].filter(([, n]) => n != null);
+  const scan = w.full_scan;
+  const label = (a) => a.id === "apps" ? tn("wk.a.apps", a.count) : t(`wk.a.${a.id}`, { n: a.count });
+  const lines = [
+    w.database ? t("wk.db", { when: when(w.database) }) : t("wk.db.none"),
+    scan ? t("wk.scan", { when: when(scan.when), files: tn("unit.file", scan.files), threats: tn("unit.threat", scan.threats) }) : t("wk.scan.none"),
+  ];
+  const attention = w.attention || [];
+  return html`<div class="glass card">
+    <h2>${t("wk.title")}</h2><p class="faint small" style="margin-top:2px">${t("wk.sub")}</p>
+    <div class="facts">${facts.map(([k, n]) => html`<span><b>${Number(n).toLocaleString()}</b> ${t("wk." + k)}</span>`)}</div>
+    <p class="faint small" style="margin-top:8px">${lines.join(" ")}${w.counting_since ? " " + t("wk.since", { when: when(w.counting_since) }) : ""}</p>
+    ${attention.length ? html`<div class="list" style="margin-top:8px">${attention.map(a => html`<div class="item multi"><div class="badge-ic warn">${icon("alert")}</div>
+      <div class="body"><div class="title">${label(a)}</div></div><button class="btn sm" data-go="${a.route}">${t("wk.open")}</button></div>`)}</div>`
+      : html`<p class="small" style="margin-top:8px">${t("wk.fine")}</p>`}
+    ${row({ title: t("wk.notify"), sub: t("wk.notify.sub"), key: "weekly.enabled" })}
+    <p class="faint small" style="margin-top:8px">${t("wk.source")}</p>
+  </div>`;
+}
+
+function leakCard() {
+  const p = S.pwned;
+  if (!p) return "";
+  const seen = S.leak ? S.leak.seen : null;
+  return html`<h3 class="group-title">${t("lk.group")}</h3>
+    <div class="glass card">
+      ${row({ ic: "key", title: t("lk.title"), sub: t("lk.sub") })}
+      ${p.agreed ? html`<div class="key-row"><input class="field" id="leakpw" type="password" autocomplete="off" spellcheck="false" maxlength="256" aria-label="${t("lk.placeholder")}" placeholder="${t("lk.placeholder")}">
+          <button class="btn primary" data-act="leak-check">${t("lk.check")}</button></div>
+        ${seen === null ? "" : seen > 0 ? html`<div class="callout warn" style="margin-top:12px">${icon("alert")}<div>${tn("lk.found", seen)}</div></div>`
+          : html`<div class="callout" style="margin-top:12px">${icon("check")}<div>${t("lk.clean")}</div></div>`}
+        <p class="faint small" style="margin-top:8px">${t("lk.privacy")}</p>
+        <div class="key-row"><button class="btn sm ghost" data-act="leak-agree" data-on="0">${t("lk.stop")}</button></div>`
+      : html`<div class="callout" style="margin-top:8px">${icon("info")}<div>${p.sent}</div></div>
+        <div class="key-row"><button class="btn primary" data-act="leak-agree" data-on="1">${t("lk.agree")}</button></div>`}
+    </div>`;
 }
 
 function remoteSection(st) {
@@ -1729,6 +2207,7 @@ const PAGES = {
           <div class="facts">${facts.map(([n, label]) => html`<span><b>${n.toLocaleString()}</b> ${label}</span>`)}</div></div>
         <div class="actions">${button}</div>
       </div>
+      ${panicCard(st)}
       <h3 class="group-title">${t("ov.shields")}</h3>
       <div class="glass rows shields">${shieldRows(st).map(([ic, name, sub, tone, to]) => html`<div class="item link" data-go="${to}" tabindex="0">
         <div class="badge-ic ${tone}">${icon(ic)}</div>
@@ -1829,14 +2308,15 @@ const PAGES = {
     const has = (a, list) => list.includes(a.kind);
     const groups = {
       all: () => true,
-      threats: a => has(a, ["threat", "suspicious", "ransomware", "stealer", "behavior", "usb", "extension", "pup", "persistence", "scan"]) || /quarantined/.test(a.detail || ""),
+      threats: a => has(a, ["threat", "suspicious", "ransomware", "stealer", "behavior", "script", "usb", "keyboard", "extension", "pup", "persistence", "scan", "scan-incomplete", "apk"]) || /quarantined/.test(a.detail || ""),
       repairs: a => has(a, ["healed", "heal-failed"]) || /^healed/.test(a.detail || ""),
       privacy: a => has(a, ["privacy", "clipboard", "remote"]),
-      network: a => has(a, ["dns", "firewall", "web", "link"]),
+      network: a => has(a, ["dns", "firewall", "web", "link", "network"]),
       developer: a => has(a, ["dev", "runguard"]),
     };
     const list = all.filter(groups[S.filter] || groups.all);
     return html`
+      ${weekCard()}
       <div class="section-head"><div class="chips">${Object.keys(groups).map(k => html`<button class="chip ${S.filter === k ? "on" : ""}" data-filter="${k}">${t("act." + k)}</button>`)}</div>
         ${all.length ? html`<button class="btn sm ghost" data-act="alerts-clear">${icon("trash")}${t("act.clear")}</button>` : ""}</div>
       <div class="glass ${list.length ? "rows list" : ""}">${list.length ? list.slice(0, 250).map(alertRow) : empty(t("act.empty"), t("act.empty.sub"))}</div>`;
@@ -1859,6 +2339,11 @@ const PAGES = {
     const tripLine = setting("tripwire.enabled") && trip.decoys ? [t("pr.ransom.state", { decoys: tn("unit.decoy", trip.decoys), folders: tn("unit.folder", trip.folders || 0) }), trip.last ? t("pr.ransom.triggered", { when: when(trip.last) }) : ""].filter(Boolean).join(" ") : "";
     const stealerLine = !setting("stealer.enabled") ? "" : stl.active ? [(stl.armed || 0) < (stl.targets || 0) ? t("pr.stealer.partial", { n: stl.armed || 0, total: stl.targets }) : t("pr.stealer.active", { n: (stl.armed || 0).toLocaleString() }), stl.runtime && stl.runtime.blocked ? t("pr.stealer.blocked", { n: stl.runtime.blocked }) : ""].filter(Boolean).join(" ") : "";
     const stealerControl = html`<div class="actions">${setting("stealer.enabled") && S.details && !stl.active ? html`<span class="pill warn">${t("sh.stealer.service")}</span>` : ""}${sw("stealer.enabled")}</div>`;
+    const traps = det.traps || {};
+    const trapFiles = traps.files || [];
+    const trapReady = trapFiles.filter(f => f.intact).length;
+    const trapLine = !setting("traps.enabled") || !traps.active ? "" : trapReady < trapFiles.length ? t("pr.traps.partial", { ready: trapReady, files: tn("unit.trap", trapFiles.length) }) : t("pr.traps.active", { files: tn("unit.trap", trapReady) });
+    const trapControl = html`<div class="actions">${setting("traps.enabled") && S.details && !traps.active ? html`<span class="pill warn" title="${traps.message || ""}">${t(setting("stealer.enabled") ? "pr.traps.waiting" : "pr.traps.needs")}</span>` : ""}${sw("traps.enabled")}</div>`;
     const idleLine = !setting("idle_scan.enabled") ? "" : [idle.last_finished ? t("full.last", { when: when(idle.last_finished), files: tn("unit.file", idle.last_files || 0), threats: tn("unit.threat", idle.last_threats || 0) }) : t("full.never"), idle.next_due ? t("pr.full.next", { when: when(idle.next_due) }) : ""].filter(Boolean).join(" ");
     const running = st.running;
     return html`
@@ -1867,6 +2352,8 @@ const PAGES = {
           control: html`<button class="btn ${running ? "" : "primary"}" data-act="${running ? "stop" : "start"}">${adminIcon(running && st.hardened)}${running ? t("pr.pause") : t("common.turn_on")}</button>` })}
         ${row({ title: t("pr.autoq"), sub: t("pr.autoq.sub"), key: "auto_quarantine" })}
         ${row({ title: t("pr.defender"), sub: t("pr.defender.sub"), key: "defender_check" })}
+        ${row({ title: t("pr.files.office"), sub: t("pr.files.office.sub"), key: "file_checks.office" })}
+        ${row({ title: t("pr.files.android"), sub: t("pr.files.android.sub"), key: "file_checks.android" })}
       </div>
       <div class="grid2">
         <div class="glass card"><div class="section-head"><h2>${t("pr.watched")}</h2><button class="btn sm" data-act="folder-add" data-kind="watch">${icon("plus")}${t("common.add")}</button></div>
@@ -1884,6 +2371,7 @@ const PAGES = {
       <div class="glass card">
         ${row({ ic: "filelock", tone: setting("tripwire.enabled") ? "ok" : "", title: t("pr.ransom"), sub: t("pr.ransom.sub"), key: "tripwire.enabled", line: tripLine })}
         ${row({ ic: "key", tone: setting("stealer.enabled") ? (stl.active || !S.details ? "ok" : "warn") : "", title: t("pr.stealer"), sub: t("pr.stealer.sub"), key: "stealer.enabled", control: stealerControl, line: stealerLine })}
+        ${row({ ic: "key", tone: setting("traps.enabled") ? (traps.active || !S.details ? "ok" : "warn") : "", title: t("pr.traps"), sub: t("pr.traps.sub"), key: "traps.enabled", control: trapControl, line: trapLine })}
       </div>
       ${behaviorCard()}
       ${restoreCard()}
@@ -1894,6 +2382,7 @@ const PAGES = {
         ${row({ ic: "usb", tone: setting("usb.enabled") ? "ok" : "", title: t("pr.usb"), sub: t("pr.usb.sub"), key: "usb.enabled" })}
         ${setting("usb.enabled") ? html`${row({ title: t("pr.usb.insert"), key: "usb.scan_on_insert", nested: true })}${row({ title: t("pr.usb.repair"), sub: t("pr.usb.repair.sub"), key: "usb.repair", nested: true })}` : ""}
         ${linkRow("radar", t("pr.usb.scan"), t("pr.usb.scan.sub"), "scan/usb")}
+        ${keyboardRows()}
       </div>
       <h3 class="group-title">${t("pr.group.full")}</h3>
       <div class="glass card">
@@ -1943,7 +2432,8 @@ const PAGES = {
           line: setting("clipboard.enabled") ? (clip.swaps_blocked ? [t("pv.clipboard.stats", { swaps: tn("unit.swap", clip.swaps_blocked) }), clip.last_blocked ? t("pv.clipboard.last", { when: when(clip.last_blocked), detail: clip.last_detail || "" }) : ""].filter(Boolean).join(" ") : t("pv.clipboard.none")) : "" })}
         ${setting("clipboard.enabled") ? row({ title: t("pv.clipboard.kill"), sub: t("pv.clipboard.kill.sub"), key: "clipboard.kill", nested: true }) : ""}
       </div>
-      ${remoteSection(st)}`;
+      ${remoteSection(st)}
+      ${leakCard()}`;
   },
 
   network() {
@@ -1964,6 +2454,11 @@ const PAGES = {
           <button class="btn ${web.enabled ? "" : "primary"}" data-act="web" data-on="${web.enabled ? "0" : "1"}">${adminIcon(true)}${web.enabled ? t("common.turn_off") : t("common.turn_on")}</button></div></div>
         <p class="faint small">${t("net.web.note")}${web.repairs ? " " + t("net.web.repairs", { n: tn("unit.redirect", web.repairs) }) : ""}</p>
         ${linkRow("link", t("ln.title"), t("ln.entry"), "network/links")}
+      </div>
+      ${networkCard()}
+      <div class="glass card">
+        ${row({ ic: "globe", tone: setting("netwatch.enabled") && st.running ? "ok" : "", title: t("na.title"), sub: t("na.sub"), key: "netwatch.enabled", line: st.running ? "" : t("na.stopped") })}
+        <div id="net-apps">${netApps()}</div>
       </div>
       <div class="glass card">
         <div class="section-head"><div><h2>${t("net.fw")}</h2><p class="faint small" style="margin-top:2px">${fw.enabled ? (fw.tamperEvents ? t("net.fw.on", { n: tn("unit.tamper", fw.tamperEvents) }) : t("net.fw.quiet")) : t("net.fw.off")}</p></div>
@@ -2037,6 +2532,7 @@ const PAGES = {
         ${row({ ic: "server", tone: svc.running ? "ok" : svc.installed ? "warn" : "", title: t("set.service"), sub: svcLine,
           line: svc.hardened ? t("set.service.hardened.sub") : "", control: svc.hardened ? html`<span class="pill ok">${icon("lock")}${t("set.service.hardened")}</span>` : "" })}
       </div>
+      ${lockCard(st)}
       ${updatesCard()}
       <div class="glass card">${row({ ic: S.theme === "light" ? "sun" : S.theme === "dark" ? "moon" : "monitor", title: t("set.appearance"), sub: t("set.appearance.sub"),
         control: html`<div class="seg" role="radiogroup">${[["system", "monitor"], ["light", "sun"], ["dark", "moon"]].map(([k, ic]) => html`<button class="${S.theme === k ? "on" : ""}" role="radio" aria-checked="${S.theme === k ? "true" : "false"}" data-act="theme" data-theme="${k}">${icon(ic)}<span>${t("set." + k)}</span></button>`)}</div>` })}</div>
@@ -2048,10 +2544,92 @@ const PAGES = {
   },
 };
 
+const LINK_TONE = { safe: "ok", suspicious: "warn", dangerous: "bad" };
+function reasonLines(list) {
+  return list.map(x => html`<div class="small ${x.level === "info" ? "faint" : "muted"}">${x.text}</div>`);
+}
+function linkResult(l) {
+  const tone = LINK_TONE[l.verdict];
+  return html`<div class="item multi">
+    <div class="badge-ic ${tone}">${icon(l.verdict === "safe" ? "check" : "alert")}</div>
+    <div class="body"><div class="title mono">${l.host}</div>
+      ${l.imitates ? html`<div class="sub">${t("ln.not", { domain: l.domain, real: l.imitates.domain })}</div>` : ""}
+      ${l.link !== l.host ? html`<div class="sub mono" title="${l.link}">${shortPath(l.link, 90)}</div>` : ""}
+      <div class="line">${reasonLines(l.reasons)}</div></div>
+    <span class="pill ${tone}">${t("ln.v." + l.verdict)}</span></div>`;
+}
+function linkAdvice() {
+  return html`<div class="callout warn">${icon("alert")}<div><b>${t("ln.do")}</b><br>${t("ln.do.open")}<br>${t("ln.do.otp")}<br>${t("ln.do.bank")}<br>${t("ln.do.report")}<br><button class="btn ghost" data-act="uri" data-uri="https://cybercrime.gov.in/">${icon("link")}${t("ln.do.site")}</button></div></div>`;
+}
+function qrResult(c) {
+  if (c.links) return c.links.links.map(l => linkResult(l));
+  const p = c.payment;
+  const tone = c.verdict === "safe" ? "" : LINK_TONE[c.verdict];
+  const label = c.verdict === "safe" ? t(p ? "qr.v.pay" : "qr.v.info") : t("ln.v." + c.verdict);
+  return html`<div class="item multi">
+    <div class="badge-ic ${tone}">${icon(tone ? "alert" : "info")}</div>
+    <div class="body"><div class="title">${c.title}</div>
+      ${p ? html`<div class="sub">${t("qr.payee", { name: p.payee || t("qr.noname") })}</div>
+        ${p.id ? html`<div class="sub">${t("qr.id", { id: p.id })}</div>` : ""}
+        <div class="sub">${p.amount ? t("qr.amount", { amount: p.amount }) : t("qr.amount.none")}</div>
+        ${p.repeating ? html`<div class="sub">${t("qr.repeating")}</div>` : ""}
+        ${p.note ? html`<div class="sub">${t("qr.note", { note: p.note })}</div>` : ""}` : html`<div class="sub mono">${shortPath(c.text, 200)}</div>`}
+      <div class="line">${reasonLines(c.reasons)}</div></div>
+    <span class="pill ${tone}">${label}</span></div>`;
+}
+function qrCard() {
+  const r = S.qrReport;
+  const codes = (r && r.codes) || [];
+  return html`<div class="glass card stack">
+      <div><h2>${t("qr.title")}</h2><p class="faint small" style="margin-top:2px">${t("qr.sub")}</p></div>
+      <div class="actions"><button class="btn" data-act="qr-pick">${icon("folder")}${t("qr.pick")}</button><span class="faint small">${t("qr.paste")}</span></div>
+    </div>
+    ${r && !codes.length ? html`<div class="glass">${empty(t("qr.none"), r.message)}</div>` : ""}
+    ${codes.length ? html`<div class="glass rows list">${codes.flatMap(qrResult)}</div>` : ""}
+    ${codes.some(c => c.payment) ? html`<div class="callout warn">${icon("alert")}<div><b>${t("qr.pay")}</b><br>${t("qr.pay.sub")}</div></div>` : ""}
+    ${codes.some(c => c.links && c.verdict !== "safe") ? linkAdvice() : ""}`;
+}
+function apkCard() {
+  const r = S.apkReport;
+  const a = r && r.app;
+  const level = !r ? "" : r.threat ? "malware" : a ? a.risk : "";
+  const tone = { malware: "bad", risky: "bad", some: "warn" }[level] || "";
+  return html`<div class="glass card stack">
+      <div><h2>${t("apk.title")}</h2><p class="faint small" style="margin-top:2px">${t("apk.sub")}</p></div>
+      <div class="actions"><button class="btn" data-act="apk-pick">${icon("folder")}${t("apk.pick")}</button></div>
+    </div>
+    ${r ? html`<div class="glass rows list"><div class="item multi">
+      <div class="badge-ic ${a || r.threat ? tone : "warn"}">${icon(a && !tone ? "apps" : "alert")}</div>
+      <div class="body"><div class="title">${a ? a.name || t("apk.noname") : t("apk.unread")}</div>
+        <div class="sub">${a && a.package ? `${a.package} · ` : ""}${baseName(r.file)}</div>
+        ${a && a.signer ? html`<div class="sub">${a.signer}</div>` : ""}
+        ${r.threat ? html`<div class="line">${t("apk.malware", { threat: r.threat })}</div>` : ""}
+        ${!a ? html`<div class="line">${r.error}. ${t("apk.unread.sub")}</div>` : ""}
+        ${a && a.reasons.length ? html`<div class="line"><b>${t("apk.why")}</b>${a.reasons.map(x => html`<div class="small muted">${x}</div>`)}</div>` : ""}
+        ${a && a.can.length ? html`<div class="line"><b>${t("apk.can")}</b>${a.can.map(x => html`<div class="small muted">${x}</div>`)}</div>` : ""}
+        ${a && a.notes.length ? html`<div class="line">${a.notes.map(x => html`<div class="small faint">${x}</div>`)}</div>` : ""}</div>
+      ${level ? html`<span class="pill ${tone}">${t("apk.r." + level)}</span>` : ""}</div></div>
+    <div class="callout warn">${icon("alert")}<div>${(a && a.advice) || t("apk.advice")}</div></div>` : ""}`;
+}
+function showQr(r) {
+  if (!r) return;
+  S.qrReport = r;
+  if (here("network", "links")) render();
+}
+async function pasteQr(file) {
+  if (file.size > 20 * 1024 * 1024) { toast(t("qr.big"), false, true); return; }
+  const url = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+  return call("links.qrPaste", { image: url.slice(url.indexOf(",") + 1) });
+}
+
 const SUBPAGES = {
   "network/links"() {
     const r = S.linkReport;
-    const tone = { safe: "ok", suspicious: "warn", dangerous: "bad" };
     const warned = r && r.links.some(l => l.verdict !== "safe");
     const guard = setting("clipboard.enabled");
     return html`
@@ -2061,15 +2639,11 @@ const SUBPAGES = {
         <div class="actions"><button class="btn primary" data-act="link-check">${t("ln.check")}</button><span class="faint small">${t("ln.enter")}</span></div>
       </div>
       ${r && !r.links.length ? html`<div class="glass">${empty(t("ln.none"), t("ln.none.sub"))}</div>` : ""}
-      ${r && r.links.length ? html`<div class="glass rows list">${r.links.map(l => html`<div class="item multi">
-        <div class="badge-ic ${tone[l.verdict]}">${icon(l.verdict === "safe" ? "check" : "alert")}</div>
-        <div class="body"><div class="title mono">${l.host}</div>
-          ${l.imitates ? html`<div class="sub">${t("ln.not", { domain: l.domain, real: l.imitates.domain })}</div>` : ""}
-          ${l.link !== l.host ? html`<div class="sub mono" title="${l.link}">${shortPath(l.link, 90)}</div>` : ""}
-          <div class="line">${l.reasons.map(x => html`<div class="small ${x.level === "info" ? "faint" : "muted"}">${x.text}</div>`)}</div></div>
-        <span class="pill ${tone[l.verdict]}">${t("ln.v." + l.verdict)}</span></div>`)}</div>` : ""}
-      ${warned ? html`<div class="callout warn">${icon("alert")}<div><b>${t("ln.do")}</b><br>${t("ln.do.open")}<br>${t("ln.do.otp")}<br>${t("ln.do.bank")}<br>${t("ln.do.report")}<br><button class="btn ghost" data-act="uri" data-uri="https://cybercrime.gov.in/">${icon("link")}${t("ln.do.site")}</button></div></div>` : ""}
+      ${r && r.links.length ? html`<div class="glass rows list">${r.links.map(l => linkResult(l))}</div>` : ""}
+      ${warned ? linkAdvice() : ""}
       ${r && r.links.length ? html`<p class="faint small">${[r.blocklist.note, r.limits].filter(Boolean).join(" ")}</p>` : ""}
+      ${qrCard()}
+      ${apkCard()}
       <div class="glass card">${row({ ic: "clip", tone: guard && setting("links.check_clipboard") ? "ok" : "", title: t("ln.clip"), sub: t("ln.clip.sub"), key: "links.check_clipboard", line: guard ? "" : t("ln.clip.off") })}</div>`;
   },
 
@@ -2320,6 +2894,12 @@ async function checkupAction(b, verb) {
   await runCheckup();
 }
 
+function lockDone(r) {
+  if (!r) return;
+  S.status = Object.assign({}, S.status, { lock: r });
+  render();
+}
+
 async function refreshStatus() { S.status = Object.assign({}, S.status, await call("status")); render(); }
 
 const ACTIONS = {
@@ -2406,6 +2986,18 @@ const ACTIONS = {
   "pv-allow": async (b) => { const r = await act(b, () => call("privacy.allow", { app: b.dataset.app }), t("pv.allow.done")); if (r !== undefined) load("privacy"); },
   "rg-allow": async (b) => { const r = await act(b, () => call("runguard.allow", { path: b.dataset.path }), t("rg.allow.done")); if (r !== undefined) load("developer"); },
   "bh-allow": async (b) => { const r = await act(b, () => call("behavior.allow", { rule: b.dataset.rule, image: b.dataset.image }), t("bh.allow.done")); if (r !== undefined) load("protection"); },
+  "panic-on": () => panicAsk(),
+  "panic-off": (b) => panicOff(b),
+  "net-all": () => { S.netAll = !S.netAll; paintNet(); },
+  "net-block": async (b) => {
+    const { path, name } = b.dataset;
+    const ok = await dialog({ title: t("na.ask", { name }), body: t("na.ask.body"), confirm: t("na.block"), danger: true, admin: true });
+    if (!ok) return;
+    await act(b, () => call("net.block", { path }), t("na.done", { name }));
+    loadNet();
+  },
+  "net-unblock": async (b) => { const { path, name } = b.dataset; await act(b, () => call("net.unblock", { path }), t("na.undone", { name })); loadNet(); },
+  "net-allow": async (b) => { const { path, name } = b.dataset; await act(b, () => call("net.allow", { path }), t("na.allowed", { name })); loadNet(); },
   "rm-disconnect": (b) => act(b, () => call("remote.disconnect", { tool: b.dataset.tool }), (r) => r === "closed" ? t("pv.remote.closed", { tool: b.dataset.name }) : null),
   "rm-forget": async (b) => { const r = await act(b, () => call("remote.forget", { tool: b.dataset.tool }), t("pv.remote.forget.done")); if (r !== undefined) load("privacy"); },
   "pv-forget": async (b) => { const r = await act(b, () => call("privacy.forget", { app: b.dataset.app }), t("pv.forget.done")); if (r !== undefined) load("privacy"); },
@@ -2459,6 +3051,9 @@ const ACTIONS = {
     S.dns = await call("dns.overview"); await refreshStatus();
   },
   "dns-reset": async (b) => { await act(b, () => call("dns.reset"), t("net.dns.is_auto")); S.dns = await call("dns.overview"); await refreshStatus(); },
+  "net-check": async (b) => { await act(b, loadNetwork); render(); },
+  "net-accept": async (b) => { await act(b, () => call("network.accept"), t("net.wifi.accepted")); await loadNetwork(); render(); },
+  "kb-mine": async (b) => { await act(b, () => call("keyboard.trust", { id: b.dataset.id }), t("pr.kb.mine.done")); S.keyboards = await call("keyboard.status").catch(() => S.keyboards); render(); },
   "dns-test": async (b) => { const r = await act(b, () => call("dns.test")); if (r) { S.dnsTest = r; render(); } },
   "dns-guard": async (b) => {
     const on = b.dataset.on === "1";
@@ -2567,6 +3162,39 @@ const ACTIONS = {
     S.status = Object.assign({}, S.status, await call("status").catch(() => ({})));
     render();
   },
+  "lock-set": async (b) => {
+    const v = await askHidden({ title: t("lock.set.title"), body: t("lock.set.body"), fields: [t("lock.new"), t("lock.again")], confirm: t("common.turn_on"), admin: !!S.status?.hardened,
+      problem: (x) => x[0] === x[1] ? "" : t("lock.differ") });
+    if (v) lockDone(await act(b, () => call("lock.set", {}, { secret: v[0] }), t("lock.done.on")));
+  },
+  "lock-change": async (b) => {
+    const v = await askHidden({ title: t("lock.change.title"), body: t("lock.set.body"), fields: [t("lock.current"), t("lock.new"), t("lock.again")], confirm: t("lock.change"), admin: !!S.status?.hardened,
+      problem: (x) => x[1] === x[2] ? "" : t("lock.differ") });
+    if (v) lockDone(await act(b, () => call("lock.change", {}, { pin: v[0], secret: v[1] }), t("lock.done.changed")));
+  },
+  "lock-off": async (b) => lockDone(await act(b, () => call("lock.off"), t("lock.done.off"))),
+  "lock-reset": async (b) => {
+    const ok = await dialog({ title: t("lock.remove.title"), body: t("lock.remove.body"), confirm: t("lock.remove"), danger: true, admin: true });
+    if (ok) lockDone(await act(b, () => call("lock.reset"), t("lock.removed")));
+  },
+  "leak-agree": async (b) => {
+    const r = await act(b, () => call("pwned.agree", { on: b.dataset.on === "1" }));
+    if (r === undefined) return;
+    S.pwned = r;
+    S.leak = null;
+    if (here("privacy")) { render(); $("#leakpw")?.focus(); }
+  },
+  "leak-check": async (b) => {
+    const box = $("#leakpw");
+    const secret = box ? box.value : "";
+    if (!secret) { box?.focus(); return; }
+    box.value = "";
+    const r = await act(b, () => call("pwned.check", {}, { secret }));
+    if (!here("privacy")) return;
+    S.leak = r || null;
+    render();
+    $("#leakpw")?.focus();
+  },
   "db-key-edit": () => { S.keyEdit = true; render(); setTimeout(() => $("#authkey")?.focus(), 30); },
   "db-key-save": async (b) => {
     const key = ($("#authkey")?.value || "").trim();
@@ -2607,6 +3235,13 @@ const ACTIONS = {
     S.linkReport = r;
     if (here("network", "links")) { render(); $("#linktext")?.focus(); }
   },
+  "qr-pick": async (b) => showQr(await act(b, () => call("links.qr"))),
+  "apk-pick": async (b) => {
+    const r = await act(b, () => call("links.apk"));
+    if (!r) return;
+    S.apkReport = r;
+    if (here("network", "links")) render();
+  },
   "dev-scan": async (b) => {
     const p = b.dataset.path;
     S.dev[p] = { busy: true }; render();
@@ -2635,6 +3270,7 @@ document.addEventListener("click", (e) => {
 document.addEventListener("change", (e) => { if (e.target.id === "doh") S.doh = e.target.checked; });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && e.target.id === "authkey") { e.preventDefault(); $('[data-act="db-key-save"]')?.click(); return; }
+  if (e.key === "Enter" && e.target.id === "leakpw") { e.preventDefault(); $('[data-act="leak-check"]')?.click(); return; }
   if (e.key === "Enter" && !e.shiftKey && e.target.id === "linktext") { e.preventDefault(); $('[data-act="link-check"]')?.click(); return; }
   if ((e.key === "Enter" || e.key === " ") && e.target.matches("[data-setting],[data-act].provider,[data-act=expand],[data-go][tabindex]")) { e.preventDefault(); e.target.click(); }
   if (e.key === "Escape" && !$("#modal").hidden) $('[data-dlg="no"]')?.click();
@@ -2647,8 +3283,16 @@ document.addEventListener("mousedown", (e) => {
   if (e.detail === 2) win("maximize"); else if (e.detail === 1) win("drag");
 });
 document.addEventListener("contextmenu", (e) => { if (!e.target.closest("input, textarea")) e.preventDefault(); });
+document.addEventListener("paste", (e) => {
+  if (!here("network", "links")) return;
+  const item = [...((e.clipboardData && e.clipboardData.items) || [])].find(i => i.kind === "file" && /^image\/(png|jpeg)$/.test(i.type));
+  const file = item && item.getAsFile();
+  if (!file) return;
+  e.preventDefault();
+  act($('[data-act="qr-pick"]'), () => pasteQr(file)).then(showQr);
+});
 document.addEventListener("input", (e) => { if (e.target.id === "linktext") S.linkText = e.target.value; });
-document.addEventListener("visibilitychange", () => document.body.classList.toggle("hidden", document.hidden));
+document.addEventListener("visibilitychange", () => { document.body.classList.toggle("hidden", document.hidden); watchNet(); });
 
 applyStatic();
 setTheme(S.theme, false);

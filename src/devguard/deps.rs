@@ -146,12 +146,16 @@ fn npm_lock_v1(deps: &Value, out: &mut Vec<Dep>) {
     }
 }
 
+fn version_mark(spec: &str) -> Option<usize> {
+    spec.char_indices().skip(1).find(|(_, c)| *c == '@').map(|(i, _)| i)
+}
+
 fn npm_spec_name(spec: &str) -> Option<&str> {
     let spec = spec.trim().trim_matches('"');
     if spec.is_empty() {
         return None;
     }
-    let end = spec[1..].find('@').map(|i| i + 1).unwrap_or(spec.len());
+    let end = version_mark(spec).unwrap_or(spec.len());
     Some(&spec[..end])
 }
 
@@ -198,7 +202,7 @@ fn pnpm_lock(text: &str) -> Vec<Dep> {
         if key.len() < 2 {
             continue;
         }
-        if let Some(at) = key[1..].find('@').map(|i| i + 1) {
+        if let Some(at) = version_mark(key) {
             out.push(Dep::new(Ecosystem::Npm, &key[..at], Some(key[at + 1..].to_string())));
         } else if let Some(slash) = key.rfind('/') {
             out.push(Dep::new(Ecosystem::Npm, &key[..slash], Some(key[slash + 1..].to_string())));

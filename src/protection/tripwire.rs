@@ -1,6 +1,9 @@
 mod attrib;
 mod decoy;
 mod detect;
+#[cfg(all(test, windows))]
+pub(crate) mod labkit;
+mod signs;
 
 use crate::alerts;
 use crate::config::{Config, Home};
@@ -16,6 +19,7 @@ use log::{debug, error, info, warn};
 use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
+use signs::{Damage, Look, Scene, Sign, Signs, Soft};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
@@ -41,6 +45,8 @@ const THREAT: &str = "Ransomware.Tripwire";
 const FULL_DECOY_CHECK: Duration = Duration::from_secs(6 * 3600);
 const IDLE_REARM: Duration = Duration::from_secs(600);
 const STAMP_SETTLE: Duration = Duration::from_secs(2);
+const NOTICE_GAP: Duration = Duration::from_secs(600);
+const LASTING_CHECK: usize = 32;
 
 type DecoyStamp = (u64, Option<SystemTime>, Option<SystemTime>, u32);
 
@@ -437,6 +443,7 @@ enum Exit {
 enum Trigger {
     Decoy(Vec<PathBuf>),
     Burst(usize),
+    Soft(Soft),
 }
 
 #[derive(Debug, Default)]
@@ -485,6 +492,8 @@ struct Monitor {
     responses: u32,
     verified: HashMap<PathBuf, DecoyStamp>,
     last_full_check: Option<Instant>,
+    signs: Signs,
+    last_notice: Option<Instant>,
 }
 
 impl Monitor {
@@ -501,6 +510,7 @@ impl Monitor {
         let mut mon = Self {
             home: home.clone(),
             burst: Burst::new(Duration::from_secs(t.burst_window_secs.max(1)), t.burst_files),
+            signs: Signs::new(Duration::from_secs(t.burst_window_secs.max(1)), t.burst_files),
             exclude: cfg.exclude.iter().map(|e| e.to_lowercase()).collect(),
             cfg: t,
             watch,
@@ -529,6 +539,7 @@ impl Monitor {
             responses: 0,
             verified: HashMap::new(),
             last_full_check: None,
+            last_notice: None,
         };
         mon.reload_state(true);
         mon
@@ -654,7 +665,12 @@ impl Monitor {
                     }
                 }
                 EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {}
-                EventKind::Remove(_) => self.vanished.push(path.clone(), now),
+                EventKind::Remove(_) => {
+                    if !is_decoy && !self.ignored(&path) {
+                        self.signs.gone(&path, now);
+                    }
+                    self.vanished.push(path.clone(), now);
+                }
                 EventKind::Create(_) if !is_decoy && !self.ignored(&path) => {
                     self.pending.entry(path.clone()).or_insert((Change::Created, now)).1 = now;
                 }
@@ -713,6 +729,9 @@ impl Monitor {
             self.vanished.prune(MEMORY, now);
             self.incident.prune(MEMORY, now);
             self.renames.retain(|r| now.duration_since(r.2) < MEMORY * 2);
+            if let Some(trigger) = self.verdict(false, now) {
+                self.respond(trigger);
+            }
             return;
         }
         let ready: Vec<(PathBuf, Change)> = self
@@ -724,32 +743,121 @@ impl Monitor {
         let mut fired = false;
         for (path, change) in ready {
             self.pending.remove(&path);
-            if !self.classify(&path, &change) {
-                continue;
-            }
-            self.incident.push(path.clone(), now);
-            if self.burst.record(path, now) {
-                fired = true;
-            }
+            fired |= self.absorb(path, &change, now);
         }
-        if fired {
-            let n = self.burst.count();
-            self.respond(Trigger::Burst(n));
+        if let Some(archive) = self.signs.unseen_archive() {
+            let scene = self.scene(&archive);
+            self.signs.set_scene(scene);
+        }
+        if let Some(trigger) = self.verdict(fired, now) {
+            self.respond(trigger);
         }
     }
 
-    fn classify(&self, path: &Path, change: &Change) -> bool {
-        let Ok(meta) = fs::metadata(path) else { return false };
+    fn absorb(&mut self, path: PathBuf, change: &Change, now: Instant) -> bool {
+        if matches!(change, Change::Created) {
+            self.signs.born(&path, now);
+        }
+        match self.inspect(&path, change) {
+            Sign::Clean => false,
+            Sign::Damage(kind) => {
+                self.signs.last = Some(kind);
+                self.incident.push(path.clone(), now);
+                self.burst.record(path, now)
+            }
+            Sign::Relabel { from, to } => {
+                self.signs.relabel(path, from, to, now);
+                false
+            }
+            Sign::Archive => {
+                self.signs.archive(path, now);
+                false
+            }
+        }
+    }
+
+    fn verdict(&mut self, fired: bool, now: Instant) -> Option<Trigger> {
+        if fired {
+            let hit: Vec<&PathBuf> = self.burst.paths().rev().take(LASTING_CHECK).collect();
+            let left = hit.iter().filter(|p| self.still_there(p)).count();
+            if left * 2 >= hit.len() {
+                return Some(Trigger::Burst(self.burst.count()));
+            }
+            let files = self.burst.paths().cloned().collect();
+            return Some(Trigger::Soft(Soft::Gone { files }));
+        }
+        self.signs.soft(now).map(Trigger::Soft)
+    }
+
+    fn still_there(&self, path: &Path) -> bool {
+        let mut at = path;
+        for _ in 0..4 {
+            if fs::symlink_metadata(at).is_ok() {
+                return true;
+            }
+            match self.renames.iter().rev().find(|(from, _, _)| from == at) {
+                Some((_, to, _)) => at = to,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn scene(&self, archive: &Path) -> Scene {
+        let procs = attrib::snapshot(true, &self.skip_open);
+        let now_filetime = attrib::now_filetime();
+        let base = self.baseline().unwrap_or_else(|| signs::quiet_base(&procs, now_filetime));
+        Scene { procs, base, holders: attrib::rm_holders(&[archive.to_path_buf()]), now_filetime }
+    }
+
+    fn notice(&mut self, soft: Soft) {
+        let waiting = self.last_notice.is_some_and(|t| t.elapsed() < NOTICE_GAP);
+        if waiting || self.response.is_some() || !self.cooled() {
+            return;
+        }
+        let mut parts = vec![format!("{}.", soft.describe(self.cfg.burst_window_secs))];
+        if let Soft::Packed { scene, files, .. } = &soft {
+            let found = signs::packer(scene, &self.policy, self.cfg.min_confidence, files.len(), &attrib::is_signed);
+            let Some(s) = found else {
+                debug!("files were archived and deleted, but not by a program that looks doubtful");
+                return;
+            };
+            let path = s.proc.path.as_deref().map(|p| p.display().to_string()).unwrap_or_default();
+            parts.push(format!(
+                "The archive was most likely made by {} at {path}, an unsigned program. Some ransomware locks files this way.",
+                s.proc.name
+            ));
+        }
+        self.last_notice = Some(Instant::now());
+        parts.push("Dwarpal did not stop anything, because people do this too.".into());
+        parts.push("If it was not you, disconnect from the internet and run a full scan.".into());
+        let names: Vec<String> = soft.files().iter().take(5).map(|p| p.display().to_string()).collect();
+        let more = soft.files().len().saturating_sub(5);
+        let tail = if more > 0 { format!(" (+{more} more)") } else { String::new() };
+        parts.push(format!("Files: {}{tail}.", names.join(", ")));
+        let detail = parts.join(" ");
+        warn!("{detail}");
+        alerts::record_kind(&self.home, "ransomware", "warning", "Many files changed at once", &detail, None);
+    }
+
+    fn inspect(&self, path: &Path, change: &Change) -> Sign {
+        let Ok(meta) = fs::metadata(path) else { return Sign::Clean };
         if !meta.is_file() || meta.len() < detect::MIN_SAMPLE as u64 || decoy::is_cloud_placeholder(path) {
-            return false;
+            return Sign::Clean;
         }
         let old = meta.created().ok().and_then(|c| c.elapsed().ok()).is_some_and(|age| age > OLD_FILE);
+        let replaced = match change {
+            Change::Modified => None,
+            _ => self.vanished.find(|v| detect::replaces(path, v)),
+        };
         let ev = Evidence {
             existed_before: !matches!(change, Change::Created) && old,
-            replaces_vanished: !matches!(change, Change::Modified) && self.vanished.any(|v| detect::replaces(path, v)),
+            replaces_vanished: replaced.is_some(),
         };
-        let Some(data) = sample(path) else { return false };
-        detect::suspicious(path, &data, change, ev, self.cfg.entropy_threshold)
+        let Some(head) = sample(path) else { return Sign::Clean };
+        let threshold = self.cfg.entropy_threshold;
+        let look = Look { path, head: &head, len: meta.len(), change, ev, replaced, threshold };
+        signs::judge(&look, &|| signs::read_body(path, meta.len()))
     }
 
     fn sample_io(&mut self) {
@@ -836,6 +944,7 @@ impl Monitor {
         let mut out: Vec<PathBuf> = match trigger {
             Trigger::Decoy(paths) => paths.clone(),
             Trigger::Burst(_) => Vec::new(),
+            Trigger::Soft(soft) => return soft.files().to_vec(),
         };
         for p in self.incident.paths() {
             if !out.contains(&p) {
@@ -851,6 +960,10 @@ impl Monitor {
     }
 
     fn respond(&mut self, trigger: Trigger) {
+        let trigger = match trigger {
+            Trigger::Soft(soft) => return self.notice(soft),
+            other => other,
+        };
         let _boost = crate::platform::perf::Boost::urgent();
         if self.last_attempt.is_some_and(|t| t.elapsed() < RETRY_ATTRIBUTION) && !self.cooled() {
             self.restore_due = true;
@@ -860,6 +973,10 @@ impl Monitor {
         let touched = self.touched(&trigger);
         let reason = match &trigger {
             Trigger::Decoy(p) => format!("{} decoy file(s) were changed", p.len()),
+            Trigger::Soft(soft) => soft.describe(self.cfg.burst_window_secs),
+            Trigger::Burst(n) if self.signs.last == Some(Damage::Wiped) => {
+                format!("{n} files were overwritten with empty data within {} seconds", self.cfg.burst_window_secs)
+            }
             Trigger::Burst(n) => {
                 format!("{n} files were encrypted or renamed within {} seconds", self.cfg.burst_window_secs)
             }

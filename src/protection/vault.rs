@@ -129,8 +129,9 @@ impl Vault {
         m.roots.retain(|r| !r.starts_with(&root));
         m.roots.push(root.clone());
 
-        let decoys: HashSet<PathBuf> =
+        let mut decoys: HashSet<PathBuf> =
             crate::protection::tripwire::TripwireState::load(&self.home).decoys.into_iter().map(|d| d.path).collect();
+        decoys.extend(crate::protection::stealer::traps::paths(&self.home));
         let mut rep = ProtectReport::default();
         for entry in WalkDir::new(&root).follow_links(false) {
             let entry = match entry {
@@ -175,6 +176,7 @@ impl Vault {
     }
 
     pub fn unprotect(&self, root: &Path) -> Result<usize> {
+        crate::protection::lock::require(&self.home)?;
         let root = normalize(root);
         let mut m = self.load()?;
         if !m.roots.contains(&root) {

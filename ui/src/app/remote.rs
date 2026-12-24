@@ -176,8 +176,12 @@ fn dialog_for(p: &Prompt) -> Dialog {
     Dialog { icon, head: head.to_string(), body: p.detail.clone(), footer, buttons }
 }
 
-fn ask(p: &Prompt) -> Choice {
-    let d = dialog_for(p);
+fn ask(p: &Prompt, locked: bool) -> Choice {
+    let mut d = dialog_for(p);
+    if locked && d.footer.take().is_some() {
+        d.buttons.retain(|(id, _)| *id != ID_TRUST);
+        d.footer = Some(t("remote.trust.locked").to_string());
+    }
     match show(&d) {
         Some(ID_DISCONNECT) => Choice::Disconnect,
         Some(ID_TRUST) => Choice::Trust,
@@ -218,7 +222,7 @@ fn prompt(home: &Home, p: Prompt) {
     }
     let home = home.clone();
     let spawned = thread::Builder::new().name("dwarpal-remote-prompt".into()).spawn(move || {
-        match ask(&p) {
+        match ask(&p, dwarpal::protection::lock::applies(&home)) {
             Choice::Disconnect => {
                 if remote::disconnect(&p.tool) == Disconnect::Manual {
                     manual_help(&p.name);
@@ -263,6 +267,7 @@ pub fn handle(shared: &Arc<Shared>, cmd: &str, args: &Value) -> Result<Value> {
             Ok(v)
         }
         "remote.trust" => {
+            super::lock::confirm(shared)?;
             let cfg = home.load_config()?.remote;
             let hours = args["hours"].as_u64().unwrap_or(cfg.trust_hours);
             Ok(serde_json::to_value(remote::trust(home, tool_arg(args)?, hours)?)?)

@@ -99,6 +99,24 @@ pub fn enter_thread_background() -> bool {
     false
 }
 
+#[cfg(windows)]
+pub fn leave_thread_background() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END, THREAD_PRIORITY_NORMAL,
+    };
+    let how = match THREAD_BACKGROUND.with(|b| b.replace(THREAD_NORMAL)) {
+        THREAD_MODE => THREAD_MODE_BACKGROUND_END,
+        THREAD_LOWERED => THREAD_PRIORITY_NORMAL,
+        _ => return,
+    };
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), how);
+    }
+}
+
+#[cfg(unix)]
+pub fn leave_thread_background() {}
+
 pub fn thread_in_background() -> bool {
     THREAD_BACKGROUND.with(Cell::get) != THREAD_NORMAL
 }
@@ -299,6 +317,22 @@ mod tests {
             }
             assert!(thread_in_background());
             assert_eq!(current(), before);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_thread_can_leave_the_background_again() {
+        std::thread::spawn(|| {
+            leave_thread_background();
+            assert!(!thread_in_background());
+            assert!(enter_thread_background());
+            leave_thread_background();
+            assert!(!thread_in_background());
+            assert!(enter_thread_background());
+            assert!(thread_in_background());
         })
         .join()
         .unwrap();

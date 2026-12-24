@@ -25,10 +25,7 @@ mod imp {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
     use windows_sys::Win32::System::SystemInformation::GetTickCount64;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetSystemTimes, SetThreadPriority,
-        THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
-    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 
     const DRIVE_FIXED: u32 = 3;
 
@@ -119,8 +116,11 @@ mod imp {
     }
 
     pub fn background_thread(on: bool) {
-        let mode = if on { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END };
-        unsafe { SetThreadPriority(GetCurrentThread(), mode) };
+        if on {
+            crate::platform::perf::enter_thread_background();
+        } else {
+            crate::platform::perf::leave_thread_background();
+        }
     }
 
     pub fn file_is_cloud_only(meta: &std::fs::Metadata) -> bool {

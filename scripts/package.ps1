@@ -14,6 +14,36 @@ function Invoke-Cargo {
     }
 }
 
+function Build-ScriptScanner {
+    param([string]$Release)
+    $output = Join-Path $root "target\amsi"
+    $flags = $env:RUSTFLAGS
+    try {
+        $env:RUSTFLAGS = ("$flags -C target-feature=+crt-static").Trim()
+        foreach ($build in @(@("x86_64-pc-windows-msvc", "dwarpal-amsi.dll"), @("i686-pc-windows-msvc", "dwarpal-amsi32.dll"))) {
+            Invoke-Cargo @("build", "--release", "-p", "dwarpal-amsi", "--target", $build[0], "--target-dir", $output)
+            $built = Join-Path $output "$($build[0])\release\dwarpal_amsi.dll"
+            Copy-Item -Force -LiteralPath $built (Join-Path $Release $build[1])
+        }
+    }
+    finally {
+        if ($null -eq $flags) {
+            Remove-Item Env:\RUSTFLAGS -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:RUSTFLAGS = $flags
+        }
+    }
+}
+
+function Assert-RustTarget {
+    param([string]$Name)
+    $sysroot = (& rustc --print sysroot).Trim()
+    if (-not (Test-Path -LiteralPath (Join-Path $sysroot "lib\rustlib\$Name\lib") -PathType Container)) {
+        throw "The Rust target $Name is not installed. Run: rustup target add $Name"
+    }
+}
+
 function Get-CrateVersion {
     param([string]$Manifest)
     $text = Get-Content -Raw $Manifest
@@ -169,6 +199,69 @@ function Invoke-Sign {
     }
 }
 
+function Get-UpdateKeys {
+    param([string]$Root)
+    $file = Join-Path $Root "update-keys.txt"
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+        throw "$file is missing. It may be empty, but the app can't be built without it."
+    }
+    $keys = @(Get-Content -LiteralPath $file | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    foreach ($key in $keys) {
+        if ($key -notmatch '^[0-9A-Fa-f]{64}$') {
+            throw "update-keys.txt has a line that is not a public key of 64 hex characters: $key"
+        }
+    }
+    if ($keys.Count -gt 2) {
+        throw "update-keys.txt lists $($keys.Count) keys. At most 2 are allowed: the current one and the next one."
+    }
+    return $keys
+}
+
+function Get-UpdateKeyFile {
+    param([string[]]$PublicKeys)
+    $path = Get-EnvValue "DWARPAL_UPDATE_KEY"
+    if (-not $path) {
+        return $null
+    }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "DWARPAL_UPDATE_KEY points to $path, which does not exist. Is the USB drive with the key plugged in?"
+    }
+    $match = [regex]::Match((Get-Content -Raw -LiteralPath $path), '(?m)^public ([0-9a-f]{64})\r?$')
+    if (-not $match.Success) {
+        throw "$path is not a Dwarpal update key file"
+    }
+    $public = $match.Groups[1].Value
+    if ($PublicKeys -notcontains $public) {
+        throw "The public key of $path is not in update-keys.txt, so the app would refuse this update. Add this line to update-keys.txt: $public"
+    }
+    return (Resolve-Path -LiteralPath $path).ProviderPath
+}
+
+function Invoke-UpdateSign {
+    param([string]$Tool, [string]$KeyFile, [string]$KeyList, [string]$File)
+    $signature = "$File.sig"
+    & $Tool sign $File --key $KeyFile
+    if ($LASTEXITCODE -ne 0) {
+        throw "The update signature could not be made (exit code $LASTEXITCODE)"
+    }
+    & $Tool verify $File --keys $KeyList
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item -Force -LiteralPath $signature -ErrorAction SilentlyContinue
+        throw "The update signature does not match update-keys.txt, so it was deleted"
+    }
+    return
+}
+
+function Assert-NoTestText {
+    param([string]$File)
+    $text = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($File))
+    foreach ($mark in @((@("DWARPAL", "SELFTEST", "MALWARE", "SIGNATURE") -join "-"), (@("DWARPAL", "PROBE:") -join "-"))) {
+        if ($text.Contains($mark)) {
+            throw "$File contains the test text $mark. Dwarpal would block its own program, or a test part was left in the release."
+        }
+    }
+}
+
 function Write-Sums {
     param([string]$Dist, [string[]]$Files)
     $lines = foreach ($f in $Files) {
@@ -184,10 +277,10 @@ function Write-Sums {
 Push-Location $root
 try {
     $version = Get-CrateVersion (Join-Path $root "installer\Cargo.toml")
-    foreach ($manifest in @("Cargo.toml", "ui\Cargo.toml")) {
+    foreach ($manifest in @("Cargo.toml", "ui\Cargo.toml", "amsi\Cargo.toml")) {
         $other = Get-CrateVersion (Join-Path $root $manifest)
         if ($other -ne $version) {
-            throw "$manifest has version $other but installer\Cargo.toml has $version. Give all three crates the same version before packaging."
+            throw "$manifest has version $other but installer\Cargo.toml has $version. Give all four crates the same version before packaging."
         }
     }
 
@@ -200,6 +293,15 @@ try {
         }
     }
     $repo = Get-EnvValue "DWARPAL_UPDATE_REPO"
+    foreach ($name in @("x86_64-pc-windows-msvc", "i686-pc-windows-msvc")) {
+        Assert-RustTarget $name
+    }
+    $keyList = Join-Path $root "update-keys.txt"
+    $updateKeys = @(Get-UpdateKeys -Root $root)
+    if ($repo -and $updateKeys.Count -eq 0) {
+        throw "DWARPAL_UPDATE_REPO is set but update-keys.txt has no public key, so the app could not tell a real update from a fake one. Create an update key first (see 'Create the update key' in docs\RELEASING.md), or clear DWARPAL_UPDATE_REPO to build without updates."
+    }
+    $updateKeyFile = Get-UpdateKeyFile -PublicKeys $updateKeys
 
     if ($WhatIfPreference) {
         $found = Find-SignTool
@@ -211,7 +313,13 @@ try {
             Write-Host ("  command:       signtool {0} <file>" -f ($plan.Display -join " "))
         }
         Write-Host ("  update source: {0}" -f $(if ($repo) { "https://github.com/$repo/releases" } else { "none (DWARPAL_UPDATE_REPO is not set)" }))
+        Write-Host ("  update keys:   {0}" -f $(if ($updateKeys.Count) { "$($updateKeys.Count) in update-keys.txt" } else { "none in update-keys.txt" }))
+        Write-Host ("  update sign:   {0}" -f $(if ($updateKeyFile) { "yes, with $updateKeyFile (asks for its passphrase)" } else { "no (DWARPAL_UPDATE_KEY is not set)" }))
         Write-Host ("  output:        {0}" -f (Join-Path $root "dist\DwarpalSetup-$version.exe"))
+        if ($updateKeyFile) {
+            Write-Host ("                 {0}" -f (Join-Path $root "dist\DwarpalSetup-$version.exe.sig"))
+        }
+        Write-Host ("                 {0}" -f (Join-Path $root "dist\SHA256SUMS.txt"))
         return
     }
 
@@ -228,15 +336,26 @@ try {
         Write-Warning "DWARPAL_UPDATE_REPO is not set, so this build's app will not check for updates."
     }
 
+    if ($updateKeyFile) {
+        Write-Host "The installer will be signed with the update key $updateKeyFile"
+        Invoke-Cargo @("build", "--release", "-p", "dwarpal-updatesign")
+    }
+    elseif ($updateKeys.Count) {
+        Write-Warning "DWARPAL_UPDATE_KEY is not set, so the installer will not get an update signature. Installed copies refuse an update without one."
+    }
+
     Write-Host "Building Dwarpal $version (engine and desktop app)..."
     Invoke-Cargo @("build", "--release", "-p", "dwarpal", "-p", "dwarpal-ui")
 
     $release = Join-Path $root "target\release"
-    $payload = @("dwarpal.exe", "dwarpal-ui.exe") | ForEach-Object { Join-Path $release $_ }
+    Write-Host "Building the script scanner (64-bit and 32-bit)..."
+    Build-ScriptScanner -Release $release
+    $payload = @("dwarpal.exe", "dwarpal-ui.exe", "dwarpal-amsi.dll", "dwarpal-amsi32.dll") | ForEach-Object { Join-Path $release $_ }
     foreach ($file in $payload) {
         if (-not (Test-Path -LiteralPath $file)) {
             throw "Expected $file after the build"
         }
+        Assert-NoTestText $file
     }
     if ($signTool) {
         foreach ($file in $payload) {
@@ -256,12 +375,20 @@ try {
     $dist = Join-Path $root "dist"
     New-Item -ItemType Directory -Force -Path $dist | Out-Null
     $target = Join-Path $dist "DwarpalSetup-$version.exe"
+    $signature = "$target.sig"
+    if (Test-Path -LiteralPath $signature) {
+        Remove-Item -Force -LiteralPath $signature
+    }
     Copy-Item -Force (Join-Path $release "dwarpal-setup.exe") $target
     if ($signTool) {
         Invoke-Sign -SignTool $signTool -Plan $plan -File $target
     }
 
     $sums = Write-Sums -Dist $dist -Files @($target)
+    if ($updateKeyFile) {
+        Write-Host "Making the update signature..."
+        Invoke-UpdateSign -Tool (Join-Path $release "dwarpal-updatesign.exe") -KeyFile $updateKeyFile -KeyList $keyList -File $target
+    }
 
     $size = (Get-Item $target).Length
     Write-Host ""
@@ -269,7 +396,20 @@ try {
     Write-Host ("Size: {0:N1} MB ({1:N0} bytes)" -f ($size / 1MB), $size)
     Write-Host ("Checksums: {0}" -f $sums)
     Write-Host ("Signed: {0}" -f $(if ($signTool) { "yes ($($plan.Mode))" } else { "NO" }))
-    Write-Host "Upload both files to the GitHub release for v$version."
+    Write-Host ("Update signature: {0}" -f $(if ($updateKeyFile) { $signature } else { "NO" }))
+    if ($updateKeyFile) {
+        Write-Host "Upload these three files to the GitHub release for v${version}:"
+        foreach ($file in @($target, $signature, $sums)) {
+            Write-Host "  $file"
+        }
+    }
+    elseif ($updateKeys.Count) {
+        Write-Warning "Don't publish yet. Make the update signature first, then upload the installer, the .sig file and SHA256SUMS.txt:"
+        Write-Host "  cargo run --release -p dwarpal-updatesign -- sign `"$target`" --key <key file>"
+    }
+    else {
+        Write-Host "Upload both files to the GitHub release for v$version."
+    }
 }
 finally {
     Pop-Location

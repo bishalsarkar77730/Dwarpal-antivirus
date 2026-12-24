@@ -1,5 +1,7 @@
 use super::lists::KnownBad;
 use super::{ExtFinding, Extension, ExtensionsConfig, Family, Level, Source};
+use crate::detection::sandbox::{self, Check, Member};
+use crate::detection::unpack::{Format, Plan};
 use crate::detection::{Scanner, Verdict};
 use crate::devguard::rules::CodeRules;
 use rayon::prelude::*;
@@ -9,6 +11,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use walkdir::WalkDir;
@@ -199,10 +202,10 @@ impl Engine {
                 }
             }
         }
-        let code = if scan_code { self.code(ext) } else { CodeResult::default() };
+        let (code, complete) = if scan_code { self.code(ext) } else { (CodeResult::default(), true) };
         let (programs, native) = if ext.family == Family::Editor { bundled_binaries(&ext.path) } else { (vec![], 0) };
         let c = Cached { fp: fp.clone().unwrap_or_default(), at: now, code, programs, native };
-        if fp.is_some() {
+        if fp.is_some() && complete {
             if let Ok(mut m) = self.fresh.lock() {
                 m.insert(key, c.clone());
             }
@@ -278,12 +281,17 @@ impl Engine {
         Some(ExtFinding::new(ext, level, score, known_bad, reasons))
     }
 
-    fn code(&self, ext: &Extension) -> CodeResult {
+    fn code(&self, ext: &Extension) -> (CodeResult, bool) {
         if self.rules.is_none() && self.scanner.is_none() && self.loader.is_none() {
-            return CodeResult::default();
+            return (CodeResult::default(), true);
         }
+        let mut complete = true;
         let blobs: Vec<(String, Vec<u8>)> = match ext.family {
-            Family::Firefox if ext.path.is_file() => xpi_scripts(&ext.path),
+            Family::Firefox if ext.path.is_file() => {
+                let (scripts, whole) = self.xpi_scripts(&ext.path);
+                complete = whole;
+                scripts
+            }
             _ => {
                 let files = script_files(&ext.path, ext.family == Family::Editor, entry_points(ext));
                 files.par_iter().filter_map(|(rel, p)| read_edges(p).map(|d| (rel.clone(), d))).collect()
@@ -293,6 +301,7 @@ impl Engine {
         let mut malware = None;
         let mut best: BTreeMap<String, (u32, String)> = BTreeMap::new();
         for h in hits {
+            complete &= h.complete;
             if malware.is_none() {
                 malware = h.malware.map(|t| format!("{t} in {}", h.file));
             }
@@ -309,13 +318,36 @@ impl Engine {
             score += s;
             reasons.push(format!("{desc} in {file}"));
         }
-        CodeResult { score: score.min(CODE_CAP), reasons, malware }
+        (CodeResult { score: score.min(CODE_CAP), reasons, malware }, complete)
+    }
+
+    fn xpi_scripts(&self, path: &Path) -> (Vec<(String, Vec<u8>)>, bool) {
+        let plan = Plan {
+            format: Format::Zip,
+            partial: true,
+            member_max: FULL_READ_BYTES,
+            total_max: MAX_TOTAL_BYTES,
+            files_max: MAX_FILES,
+            exts: SCRIPT_EXT.iter().map(|e| e.to_string()).collect(),
+        };
+        let mut out = Vec::new();
+        let mut keep = |m: Member<'_>| {
+            out.push((m.name.to_string(), m.data.to_vec()));
+            ControlFlow::Continue(())
+        };
+        let done = match self.scanner() {
+            Some(s) => s.content().walk(path, &plan, false, &mut keep),
+            None => sandbox::walk_here(path, &plan, &mut keep),
+        };
+        (out, done.is_ok_and(|w| !w.failed))
     }
 
     fn scan_blob(&self, family: Family, rel: &str, data: &[u8]) -> FileHits {
-        let mut out = FileHits { file: rel.to_string(), hits: vec![], malware: None };
+        let mut out = FileHits { file: rel.to_string(), hits: vec![], malware: None, complete: true };
         if let Some(scanner) = self.scanner() {
-            match scanner.scan_bytes(Path::new(rel), data) {
+            let checked = scanner.scan_bytes_checked(Path::new(rel), data, &Check::Skipped);
+            out.complete = checked.unchecked.is_none();
+            match checked.verdict {
                 Verdict::Malicious { threat } => out.malware = Some(threat),
                 Verdict::Suspicious { score, reasons } => {
                     out.hits.push((format!("suspicious content ({})", reasons.join(", ")), score.min(40)))
@@ -365,6 +397,7 @@ struct FileHits {
     file: String,
     hits: Vec<(String, u32)>,
     malware: Option<String>,
+    complete: bool,
 }
 
 fn contains_ci(data: &[u8], needle: &[u8]) -> bool {
@@ -611,30 +644,6 @@ fn script_files(root: &Path, skip_deps: bool, entries: Vec<PathBuf>) -> Vec<(Str
         }
         total += meta.len().min(FULL_READ_BYTES);
         out.push((rel_name(root, e.path()), e.into_path()));
-    }
-    out
-}
-
-fn xpi_scripts(path: &Path) -> Vec<(String, Vec<u8>)> {
-    let Ok(file) = fs::File::open(path) else { return vec![] };
-    let Ok(mut zip) = zip::ZipArchive::new(file) else { return vec![] };
-    let mut out = Vec::new();
-    let mut total = 0;
-    for i in 0..zip.len() {
-        if out.len() >= MAX_FILES || total >= MAX_TOTAL_BYTES {
-            break;
-        }
-        let Ok(mut f) = zip.by_index(i) else { continue };
-        let name = f.name().to_string();
-        let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-        if !f.is_file() || !SCRIPT_EXT.contains(&ext.as_str()) {
-            continue;
-        }
-        let mut data = Vec::with_capacity(f.size().min(FULL_READ_BYTES) as usize);
-        if (&mut f).take(FULL_READ_BYTES).read_to_end(&mut data).is_ok() {
-            total += data.len() as u64;
-            out.push((name, data));
-        }
     }
     out
 }

@@ -1,5 +1,54 @@
 # Changelog
 
+## [0.6.0] - 2026-12-24
+
+### Added
+- **Panic button** on the Overview page: one click cuts the PC off the internet and home network, makes a restore point and lists what started in the last 30 minutes. The internet comes back with one click or by itself after 60 minutes. New command: `dwarpal panic`.
+- **Internet use by app**: see which programs are online, who signed them and where they connect, and block any of them. You are warned once when a new, unsigned program from Downloads, the desktop or a temporary folder goes online. New command: `dwarpal net`.
+- **Trap passwords**: a few hidden fake logins, a fake password list and a fake wallet sit where password stealers look. An unknown program that opens one is stopped. New command: `dwarpal traps`.
+- **Fake keyboard alert**: tells you when an unknown keyboard is connected and warns if commands start right after, which is how attack USB sticks work. Nothing you type is recorded. New command: `dwarpal keyboard`.
+- **Wi-Fi and router check**: shows how well your Wi-Fi is protected and warns when the DNS servers change to ones Dwarpal doesn't know. New command: `dwarpal network`.
+- **Settings lock**: an optional PIN or password asked before protection is turned off or weakened. Off by default. New command: `dwarpal lock`.
+- **Weekly summary** on the Activity page, with one quiet notification a week. New command: `dwarpal weekly`.
+- **Leaked password check** on the Privacy page: see whether a password has turned up in a known data leak. Only the first 5 characters of its fingerprint are sent, and only after you agree. New command: `dwarpal password`.
+- **APK check**: Android apps (.apk, .apks, .xapk) are checked for scam signs before you send them to a phone: reading SMS and OTPs, controlling the screen, or a fake bank name. It only warns. New command: `dwarpal apk`.
+- **Office macro check**: warns about documents whose macros start by themselves and run or download programs, and about remote templates, data links that start programs, old Excel 4 macros and programs hidden inside. Ordinary macros are left alone.
+- **QR code check** on the link page: choose or paste a picture of a QR code to see where it leads. Payment codes show who gets paid and how much. New command: `dwarpal link qr`.
+
+### Changed
+- **Stronger ransomware detection**: files encrypted behind an intact header, stored as text or overwritten with zeros now count. Mass renames, wiping, and packing files into an archive and then deleting them give a warning without stopping anything, because people do those too.
+
+### Fixed
+- Dwarpal's own program file no longer looks suspicious when it is scanned outside its install folder.
+
+## [0.5.0] - 2026-12-24
+
+### Added
+- **Script scanning**: PowerShell, Windows Script Host, Office macros and other programs that use Windows' script interface (AMSI) now hand Dwarpal the real text of a script just before it runs, even if it was encoded or never saved to disk. Bad scripts are blocked. If Dwarpal doesn't answer in time, the script runs as normal. New command: `dwarpal scripts`.
+- **Scan sandbox**: YARA rules and archive unpacking run in a separate locked-down process that can't open your files, use the network or start programs. If it crashes, it is restarted and you are told if a file could not be fully checked. Turn it off with `detection.sandbox`.
+- **Signed updates**: the app installs an update only if it carries the owner's offline signature. An update with a missing or wrong signature is refused.
+- **About 45 new behaviour rules**: renamed Windows tools, programs hidden behind double endings, look-alike system names, scripts started from download folders, copies of the password database, databases closed by unknown programs, and startup tasks that point into app data folders.
+- **Detection lab** and **fuzz test** for developers. See `docs/TESTING.md`.
+
+### Changed
+- Compressed game saves in My Games and Saved Games no longer count as signs of ransomware. A renamed save still does.
+- An unsigned program in Program Files, such as 7-Zip, that reads saved keys gives a warning. It used to be stopped.
+- A Windows installation USB drive is no longer treated as infected when its `setup.exe` is signed by Microsoft.
+
+### Fixed
+- Malware found inside a damaged archive was sometimes dropped because the archive could not be read to the end.
+- Files made to stall the scanner no longer do so: zip files with thousands of fake endings, very long lines, repeated variables, and code files with one non-English letter.
+- Several crashes and memory spikes on broken input: secrets in non-English text, package lists, permission text, uninstall entries and damaged databases.
+
+## [0.4.8] - 2026-12-24
+
+### Added
+- **Add lists** and `dwarpal db import` read the RAW zip files from MantaRay Forensics, which hold almost all VirusShare lists in one download. Keep the zips and any newer single lists in one folder and choose that folder. Nothing needs to be unzipped.
+- A **Get the zip files** button opens MantaRay's download page.
+
+### Changed
+- The progress bar also moves while one large list file is being read.
+
 ## [0.4.7] - 2026-12-24
 
 ### Added

@@ -14,3 +14,11 @@ pub mod protection;
 pub mod runtime;
 pub mod util;
 pub mod web;
+pub mod weekly;
+
+#[cfg(all(test, windows))]
+extern crate self as dwarpal;
+
+#[cfg(all(test, windows))]
+#[path = "../tests/lab/mod.rs"]
+mod lab;

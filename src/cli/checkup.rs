@@ -87,6 +87,12 @@ impl Subcommand for CheckupCmd {
     }
 }
 
+impl CheckupCmd {
+    pub fn weakens(&self) -> bool {
+        matches!(self.action, Some(Action::Ignore { .. } | Action::Undo { dry_run: false, .. }))
+    }
+}
+
 pub fn run(home: &Home, cmd: CheckupCmd) -> Result<i32> {
     match cmd.action {
         None => {

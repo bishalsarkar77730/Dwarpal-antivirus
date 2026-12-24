@@ -1,13 +1,19 @@
 use crate::config::{Config, Home};
 use crate::detection::feeds;
 use crate::detection::hashdb::HashDb;
+use crate::detection::inspect::apk::{self, App};
+use crate::detection::inspect::app::{self, AppReport, Risk};
+use crate::detection::inspect::office::{self, Document};
+use crate::detection::inspect::{extension, FileChecksConfig, Source};
 use crate::detection::md5list::{self, Md5List};
+use crate::detection::sandbox::{Check, Content, Unread};
 use crate::detection::signatures::{SignatureDb, SignatureFile};
-use crate::detection::yara::YaraRules;
 use crate::util::{sha256_bytes, sha256_file};
+use crate::web::links::LinkCheckConfig;
 use anyhow::Result;
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use walkdir::WalkDir;
@@ -36,6 +42,33 @@ impl Verdict {
             _ => None,
         }
     }
+
+    fn only(&self, prefixes: &[&str]) -> bool {
+        let from = |r: &String| prefixes.iter().any(|p| r.starts_with(p));
+        matches!(self, Self::Suspicious { reasons, .. } if !reasons.is_empty() && reasons.iter().all(from))
+    }
+
+    pub fn file_check_only(&self) -> bool {
+        self.only(&[app::PREFIX, office::PREFIX])
+    }
+
+    pub fn app_only(&self) -> bool {
+        self.only(&[app::PREFIX])
+    }
+}
+
+type Extra = (u32, Vec<String>);
+
+#[derive(Debug, Clone)]
+pub struct Checked {
+    pub verdict: Verdict,
+    pub unchecked: Option<String>,
+}
+
+impl Checked {
+    fn full(verdict: Verdict) -> Self {
+        Self { verdict, unchecked: None }
+    }
 }
 
 #[derive(Debug)]
@@ -49,8 +82,10 @@ pub struct Scanner {
     feed_hashes: Option<Arc<HashDb>>,
     advisory: Option<Arc<HashDb>>,
     virusshare: Option<Arc<Md5List>>,
-    yara: Option<Arc<YaraRules>>,
+    content: Arc<Content>,
     db_version: u64,
+    checks: FileChecksConfig,
+    links: LinkCheckConfig,
 }
 
 const EXECUTABLE_EXT: &[&str] =
@@ -73,8 +108,10 @@ impl Scanner {
             feed_hashes: loaded.hashes,
             advisory: loaded.advisory,
             virusshare: loaded.virusshare,
-            yara: loaded.yara,
+            content: loaded.content,
             db_version: loaded.version,
+            checks: cfg.file_checks.clone(),
+            links: cfg.links.clone(),
         })
     }
 
@@ -83,7 +120,11 @@ impl Scanner {
     }
 
     pub fn feed_counts(&self) -> (usize, usize) {
-        (self.feed_hashes.as_ref().map_or(0, |h| h.len()), self.yara.as_ref().map_or(0, |y| y.count()))
+        (self.feed_hashes.as_ref().map_or(0, |h| h.len()), self.content.rule_count())
+    }
+
+    pub fn content(&self) -> &Arc<Content> {
+        &self.content
     }
 
     fn hash_threat(&self, sha: &str) -> Option<String> {
@@ -121,45 +162,129 @@ impl Scanner {
     }
 
     pub fn scan_file(&self, path: &Path) -> Result<Verdict> {
+        self.scan_file_checked(path).map(|c| c.verdict)
+    }
+
+    pub fn scan_file_checked(&self, path: &Path) -> Result<Checked> {
         let meta = fs::metadata(path)?;
         if !meta.is_file() {
-            return Ok(Verdict::Clean);
+            return Ok(Checked::full(Verdict::Clean));
         }
+        crate::weekly::count_file();
         if meta.len() > self.max_bytes {
             let (sha, md5) =
                 if self.virusshare.is_some() { md5list::sha256_and_md5(path)? } else { (sha256_file(path)?, [0; 16]) };
             if self.trusted.contains(&sha) {
-                return Ok(Verdict::Clean);
+                return Ok(Checked::full(Verdict::Clean));
             }
             if let Some(threat) = self.hash_threat(&sha) {
-                return Ok(Verdict::Malicious { threat });
+                return Ok(Checked::full(Verdict::Malicious { threat }));
             }
-            return Ok(self.listed(&sha, meta.len(), || md5).filter(|_| !is_signed(path)).unwrap_or(Verdict::Clean));
+            let listed = self.listed(&sha, meta.len(), || md5).filter(|_| !is_signed(path));
+            if listed.is_none() && self.checks.android && is_app(path) {
+                let mut unchecked = None;
+                let (score, reasons) = self.app_warning(path, &mut File::open(path)?, &sha, &mut unchecked);
+                let verdict = if score > 0 { Verdict::Suspicious { score, reasons } } else { Verdict::Clean };
+                return Ok(Checked { verdict, unchecked });
+            }
+            return Ok(Checked::full(listed.unwrap_or(Verdict::Clean)));
         }
         let data = fs::read(path)?;
-        let verdict = self.scan_bytes(path, &data);
-        if matches!(verdict, Verdict::Suspicious { .. }) && data.starts_with(b"MZ") && is_signed(path) {
-            return Ok(Verdict::Clean);
+        let mut checked = self.examine(path, &data, &Check::Skipped, true);
+        if matches!(checked.verdict, Verdict::Suspicious { .. }) && data.starts_with(b"MZ") && is_signed(path) {
+            checked.verdict = Verdict::Clean;
         }
-        Ok(verdict)
+        Ok(checked)
     }
 
     pub fn scan_bytes(&self, path: &Path, data: &[u8]) -> Verdict {
+        self.scan_bytes_checked(path, data, &Check::Skipped).verdict
+    }
+
+    pub fn scan_bytes_checked(&self, path: &Path, data: &[u8], earlier: &Check) -> Checked {
+        self.examine(path, data, earlier, false)
+    }
+
+    pub fn app_report(&self, source: &mut dyn Source, sha: &str) -> Result<AppReport, Unread> {
+        let facts: App = self.content.inspect(source, sha)?;
+        Ok(app::judge(&facts, &self.links))
+    }
+
+    pub fn checks_app(&self, path: &Path) -> bool {
+        self.checks.android && is_app(path)
+    }
+
+    pub fn member_warning(&self, name: &str, data: &[u8]) -> Option<Verdict> {
+        let mut unchecked = None;
+        let (score, reasons) = self.file_checks(Path::new(name), data, "", &mut unchecked);
+        (score >= self.threshold).then_some(Verdict::Suspicious { score, reasons })
+    }
+
+    fn app_warning(&self, path: &Path, source: &mut dyn Source, sha: &str, unchecked: &mut Option<String>) -> Extra {
+        match self.app_report(source, sha) {
+            Ok(r) if r.risk == Risk::Risky => (app::SCORE.max(self.threshold), vec![r.alert()]),
+            Ok(_) => (0, vec![]),
+            Err(e) => {
+                self.content.report(&path.display().to_string(), &format!("{e}. {}", app::DAMAGED));
+                unchecked.get_or_insert(e.why);
+                (0, vec![])
+            }
+        }
+    }
+
+    fn file_checks(&self, path: &Path, data: &[u8], sha: &str, unchecked: &mut Option<String>) -> Extra {
+        if self.checks_app(path) {
+            return self.app_warning(path, &mut Cursor::new(data), sha, unchecked);
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if !self.checks.office || !office::is_candidate(&name, data) {
+            return (0, vec![]);
+        }
+        match self.content.inspect::<Document>(&mut Cursor::new(data), sha) {
+            Ok(facts) => office::judge(&facts, &name),
+            Err(e) => {
+                if e.crashed {
+                    self.content.report(&path.display().to_string(), &e.why);
+                } else {
+                    log::debug!("{} could not be read as a document: {e}", path.display());
+                }
+                unchecked.get_or_insert(e.why);
+                (0, vec![])
+            }
+        }
+    }
+
+    fn examine(&self, path: &Path, data: &[u8], earlier: &Check, whole: bool) -> Checked {
         let sha = sha256_bytes(data);
         if self.trusted.contains(&sha) {
-            return Verdict::Clean;
+            return Checked::full(Verdict::Clean);
         }
         if let Some(threat) = self.hash_threat(&sha) {
-            return Verdict::Malicious { threat };
+            return Checked::full(Verdict::Malicious { threat });
         }
         if let Some(t) = self.db.find_pattern(data) {
-            return Verdict::Malicious { threat: t.to_string() };
+            return Checked::full(Verdict::Malicious { threat: t.to_string() });
         }
-        if let Some(threat) = self.yara.as_ref().and_then(|y| y.scan_file_data(path, data)) {
-            return Verdict::Malicious { threat };
-        }
-        let mut score = 0;
-        let mut reasons = Vec::new();
+        let check = match earlier {
+            Check::Skipped => self.content.scan(path, &sha, data),
+            done => done.clone(),
+        };
+        let mut unchecked = match check {
+            Check::Found(threat) => return Checked::full(Verdict::Malicious { threat }),
+            Check::Incomplete(why) => {
+                if *earlier == Check::Skipped {
+                    self.content.report(&path.display().to_string(), &why);
+                }
+                Some(why)
+            }
+            Check::Skipped | Check::Clear => None,
+        };
+        let extra = if whole { self.file_checks(path, data, &sha, &mut unchecked) } else { (0, vec![]) };
+        Checked { verdict: self.without_rules(path, data, &sha, extra), unchecked }
+    }
+
+    fn without_rules(&self, path: &Path, data: &[u8], sha: &str, extra: Extra) -> Verdict {
+        let (mut score, mut reasons) = extra;
         for (name, s) in self.db.heuristic_hits(data) {
             score += s;
             reasons.push(format!("{name} (+{s})"));
@@ -171,7 +296,7 @@ impl Scanner {
         if score >= self.threshold {
             Verdict::Suspicious { score, reasons }
         } else {
-            self.listed(&sha, data.len() as u64, || md5list::md5_bytes(data)).unwrap_or(Verdict::Clean)
+            self.listed(sha, data.len() as u64, || md5list::md5_bytes(data)).unwrap_or(Verdict::Clean)
         }
     }
 
@@ -188,6 +313,10 @@ impl Scanner {
             .map(|e| e.into_path())
             .collect()
     }
+}
+
+fn is_app(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| apk::EXTENSIONS.contains(&extension(&n.to_string_lossy()).as_str()))
 }
 
 fn is_signed(path: &Path) -> bool {

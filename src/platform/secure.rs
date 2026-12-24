@@ -89,16 +89,18 @@ fn section<'a>(sddl: &'a str, tag: &str) -> Option<&'a str> {
             let tail = &sddl[start..];
             let mut depth = 0;
             let mut end = tail.len();
+            let mut previous = 0;
             for (i, ch) in tail.char_indices() {
                 match ch {
                     '(' => depth += 1,
                     ')' => depth -= 1,
                     ':' if depth == 0 && i >= 1 => {
-                        end = i - 1;
+                        end = previous;
                         break;
                     }
                     _ => {}
                 }
+                previous = i;
             }
             return Some(&tail[..end]);
         }

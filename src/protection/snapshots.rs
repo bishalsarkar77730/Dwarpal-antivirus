@@ -418,7 +418,8 @@ pub fn prune(home: &Home) -> Result<plan::Prune> {
     let cfg = home.load_config()?;
     let mut state = SnapshotState::load(home);
     let mut inv = sys::query()?;
-    let hold = last_incident(home).is_some_and(|t| now_unix().saturating_sub(t) < plan::INCIDENT_HOLD_SECS);
+    let hold = last_incident(home).is_some_and(|t| now_unix().saturating_sub(t) < plan::INCIDENT_HOLD_SECS)
+        || crate::firewall::panic::is_active(home);
     let mut p = plan::prune_plan(
         &state.ours,
         &inv.snapshots,

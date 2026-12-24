@@ -130,10 +130,12 @@ fn file_stem_lower(p: &Path) -> String {
     p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
+pub const MAX_EXPANDED: usize = 64 * 1024;
+
 pub fn expand_env(s: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(start) = rest.find('%') {
+    while let Some(start) = rest.find('%').filter(|_| out.len() < MAX_EXPANDED) {
         out.push_str(&rest[..start]);
         let after = &rest[start + 1..];
         match after.find('%') {
@@ -195,6 +197,8 @@ fn has_program_ext(p: &str) -> bool {
         .is_some_and(|e| PROGRAM_EXT.contains(&e.as_str()))
 }
 
+const MAX_CUTS: usize = 128;
+
 fn first_program(s: &str, exists: &dyn Fn(&Path) -> bool) -> (String, String) {
     if let Some(rest) = s.strip_prefix('"') {
         return match rest.find('"') {
@@ -203,7 +207,11 @@ fn first_program(s: &str, exists: &dyn Fn(&Path) -> bool) -> (String, String) {
         };
     }
     let mut cuts: Vec<usize> = s.match_indices(' ').map(|(i, _)| i).collect();
-    cuts.push(s.len());
+    if cuts.len() > MAX_CUTS {
+        cuts.truncate(MAX_CUTS);
+    } else {
+        cuts.push(s.len());
+    }
     let first_token = &s[..cuts[0]];
     if !first_token.contains(['\\', '/', ':']) {
         return (first_token.to_string(), s[cuts[0]..].to_string());

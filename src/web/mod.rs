@@ -1,4 +1,5 @@
 pub mod links;
+pub mod pwned;
 
 use crate::alerts;
 use crate::config::Home;

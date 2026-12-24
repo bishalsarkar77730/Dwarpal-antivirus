@@ -9,6 +9,7 @@ use std::time::Duration;
 
 pub const DISABLED: &[&str] = &[];
 
+const MAX_AUTHOR: usize = 200;
 const WEB_PAGE_RULES: &str = "ELCEEF_HTML_Smuggling_";
 const SCRIPT_SOURCE_EXT: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "map", "json"];
 
@@ -93,21 +94,34 @@ impl YaraRules {
     }
 
     pub fn scan_file_data(&self, path: &Path, data: &[u8]) -> Option<String> {
+        self.examine(path, data).0
+    }
+
+    pub fn examine(&self, path: &Path, data: &[u8]) -> (Option<String>, bool) {
         let source = is_script_source(path);
-        self.scan_except(data, &|rule| source && rule.starts_with(WEB_PAGE_RULES))
+        self.examine_except(data, &|rule| source && rule.starts_with(WEB_PAGE_RULES))
     }
 
     fn scan_except(&self, data: &[u8], skip: &dyn Fn(&str) -> bool) -> Option<String> {
+        self.examine_except(data, skip).0
+    }
+
+    fn examine_except(&self, data: &[u8], skip: &dyn Fn(&str) -> bool) -> (Option<String>, bool) {
         if data.len() as u64 > self.max_bytes || data.is_empty() {
-            return None;
+            return (None, false);
         }
-        let result = match self.scanner.scan_mem(data) {
-            Ok(r) => r,
+        let safe = crate::detection::petame::tame(data);
+        let changed = matches!(safe, std::borrow::Cow::Owned(_));
+        match self.scanner.scan_mem(&safe) {
+            Ok(r) => (self.first_threat(r, skip), changed),
             Err((e, partial)) => {
                 log::debug!("YARA scan stopped early: {e:?}");
-                partial
+                (self.first_threat(partial, skip), true)
             }
-        };
+        }
+    }
+
+    fn first_threat(&self, result: boreal::scanner::ScanResult<'_>, skip: &dyn Fn(&str) -> bool) -> Option<String> {
         let rule = result.rules.into_iter().find(|r| r.matched && !skip(r.name))?;
         let author = rule.metadatas.iter().find_map(|m| {
             if self.scanner.get_string_symbol(m.name) != "author" {
@@ -117,6 +131,9 @@ impl YaraRules {
                 MetadataValue::Bytes(b) => Some(String::from_utf8_lossy(self.scanner.get_bytes_symbol(b)).into_owned()),
                 _ => None,
             }
+        });
+        let author = author.map(|a| {
+            a.trim().chars().take(MAX_AUTHOR).map(|c| if c.is_control() { ' ' } else { c }).collect::<String>()
         });
         Some(match author.filter(|a| !a.trim().is_empty()) {
             Some(a) => format!("YARA.{} (rule by {})", rule.name, a.trim()),

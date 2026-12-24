@@ -1,8 +1,9 @@
+use crate::util::next_line;
 use anyhow::{bail, Context, Result};
 use md5::{Digest, Md5};
 use sha2::Sha256;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"DWMD5L01";
@@ -13,6 +14,7 @@ const REC: usize = 8;
 const PARTS: usize = 16;
 const PER_PART: usize = BUCKETS / PARTS;
 const PART_REC: usize = 10;
+const MAX_LINE: usize = 4096;
 
 pub const BYTES_PER_HASH: u64 = REC as u64;
 pub const WORK_BYTES_PER_HASH: u64 = (REC + PART_REC) as u64;
@@ -151,8 +153,7 @@ impl Builder {
         let mut reader = BufReader::with_capacity(256 * 1024, reader);
         let mut line = Vec::new();
         loop {
-            line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 {
+            if !next_line(&mut reader, &mut line, MAX_LINE)? {
                 break;
             }
             let Some(md5) = std::str::from_utf8(&line).ok().and_then(parse_md5) else { continue };

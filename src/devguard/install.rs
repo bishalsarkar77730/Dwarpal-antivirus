@@ -338,9 +338,12 @@ fn pip(guard: &DevGuard, home: &Home, cwd: &Path, args: &[String], opts: Options
     let mut report = guard.audit(&resolved, &[]);
     for f in &files {
         match archive::scan_archive(guard, f) {
-            Ok((members, found)) => {
-                report.files_scanned += members;
-                report.findings.extend(found);
+            Ok(s) => {
+                report.files_scanned += s.members;
+                report.findings.extend(s.findings);
+                if let Some(why) = s.problem {
+                    report.notes.push(format!("could not inspect all of {}: {why}", f.display()));
+                }
             }
             Err(e) => report.notes.push(format!("could not inspect {}: {e:#}", f.display())),
         }
@@ -437,9 +440,12 @@ fn scan_with_archives(guard: &DevGuard, files: &[PathBuf]) -> Report {
     let mut report = guard.scan_files(files);
     for f in files.iter().filter(|f| archive::is_archive(f)) {
         match archive::scan_archive(guard, f) {
-            Ok((members, found)) => {
-                report.files_scanned += members;
-                report.findings.extend(found);
+            Ok(s) => {
+                report.files_scanned += s.members;
+                report.findings.extend(s.findings);
+                if let Some(why) = s.problem {
+                    report.notes.push(format!("could not inspect all of {}: {why}", f.display()));
+                }
             }
             Err(e) => report.notes.push(format!("could not inspect {}: {e:#}", f.display())),
         }

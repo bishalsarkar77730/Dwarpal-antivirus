@@ -1,5 +1,5 @@
 mod browser;
-mod programs;
+pub mod programs;
 mod reg;
 mod remove;
 mod rules;

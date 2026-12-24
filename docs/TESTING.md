@@ -117,6 +117,74 @@ Then:
 
 Only if you are experienced with malware labs. In the same isolated, offline VM, after a fresh revert, enable a self-healing folder and the ransomware tripwire, put some dummy documents in Documents and Desktop, and run one ransomware sample. Record whether it was stopped, how many files changed before that, and whether every file was restored. Revert immediately afterwards. Never do this with the network connected.
 
+## Part 3: the detection lab
+
+This is a developer test that needs no malware. It feeds made-up events to Dwarpal's real detection code: program starts, file changes in a temporary folder, reads of saved passwords, new startup entries, clipboard swaps, links, packages, USB folders, remote access, browser add-ons and script text. Nothing from an attack case is started. No program is stopped, no file is quarantined and no setting is changed. The code is compiled only for tests, so it is not in `dwarpal.exe`.
+
+Save the first result before you change any rule, then compare against it:
+
+```powershell
+$env:DWARPAL_LAB_OUT = "D:\lab-results"
+$env:DWARPAL_LAB_SAVE_BASELINE = "1"
+cargo test --lib lab:: -- --nocapture
+Remove-Item Env:DWARPAL_LAB_SAVE_BASELINE
+cargo test --lib lab:: -- --nocapture
+```
+
+The results folder gets `detection-lab.md` and `detection-lab.json`. The baseline is `tests/lab/baseline.json`. The test fails if there is no baseline, if an attack case gets a weaker result, or if a normal case gets a louder one.
+
+| Kind of case | Results |
+|---|---|
+| Attack | stopped, warned only, logged only, missed |
+| Normal | fine, warned, wrongly stopped |
+
+"Stopped" means Dwarpal would stop, remove or undo it with the default settings. The lab does not check that stopping works on a live PC. A log entry for normal activity counts as fine.
+
+About a third of the attack scenarios are held out. All versions of one scenario stay together. The report shows only totals for them, so rules are not written to fit them. Set `DWARPAL_LAB_SHOW_HELD_OUT` to `1` to see them after tuning is finished, and don't look for them in the baseline file before that. Always report the two groups separately.
+
+What this does **not** tell you:
+
+- It is not a detection rate for real malware. The same people wrote the cases and the product, and some parts of Dwarpal were known when the cases were written.
+- It does not test timing, a busy PC, missed Windows events or malware that attacks Dwarpal.
+- It does not test the malware database, Microsoft Defender, Run guard, the launch check, Web Shield, the firewall or the unwanted program scan.
+- Signatures are made up for most programs, so a wrong signature check would not show here.
+- Few warnings here does not mean few warnings on real PCs. Use Part 1 for that.
+
+## Part 4: the fuzz test
+
+Malware can also attack the scanner with files that are broken on purpose. `tests/fuzz.rs` changes small valid samples at random (archives, hash lists, rule files, programs, lock files, scripts, command lines, shortcuts, DNS messages, links, Office files, Android apps, QR code pictures) and gives them to the real readers. It fails if a reader crashes or takes longer than 8 seconds.
+
+`cargo test` runs it for a few seconds. Run it longer before a release:
+
+```powershell
+$env:DWARPAL_FUZZ_MS = "60000"
+$env:DWARPAL_FUZZ_SEED = "123456"
+$env:DWARPAL_FUZZ_SAVE = "D:\fuzz-failures"
+cargo test --release --test fuzz -- --nocapture
+```
+
+`DWARPAL_FUZZ_MS` is the time for each kind of file. Use a new `DWARPAL_FUZZ_SEED` each time, because the same number repeats the same inputs. A failure prints the number that repeats it, and the input is saved in the `DWARPAL_FUZZ_SAVE` folder. A clean run doesn't prove there are no bugs.
+
+## Part 5: script scanning on an installed PC
+
+```powershell
+dwarpal scripts status
+dwarpal scripts check
+```
+
+`check` starts 64-bit and 32-bit PowerShell with a harmless marker and tells you if Windows really blocked it.
+
+## Part 6: the 0.6.0 guards on an installed PC
+
+These parts need administrator rights or real hardware, so automatic tests can't cover them.
+
+1. **Panic button.** Save your work, then run `dwarpal panic on --minutes 5` in an administrator terminal. Websites must stop loading. Run `dwarpal panic off` and check that they load again. Repeat once without `off` and check that the internet returns by itself after 5 minutes.
+2. **Block a program.** Block a browser you don't need under Web & Network, check that it can't open a site, then unblock it.
+3. **Trap passwords.** `dwarpal traps status` must list the trap files as in place.
+4. **Fake keyboard alert.** Plug in a second keyboard. One calm notice must appear.
+5. **Settings lock.** Set a PIN, turn a shield off and check that the PIN is asked for. Remove the lock again.
+6. **Games.** Play a match and compare the frame rate with protection paused and running.
+
 ## Publishing the numbers
 
 Publish the detection rate per family, the date of the database, how many samples were "fresh", and the false-positive count from Part 1, along with this procedure. Honest, reproducible numbers are worth more than a high one.

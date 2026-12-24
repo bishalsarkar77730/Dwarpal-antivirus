@@ -1,6 +1,12 @@
+pub mod apps;
+#[cfg(windows)]
+mod keep;
+pub mod panic;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub use self::keep::sync_apps;
 #[cfg(windows)]
 pub use self::windows::{apply, observe, remove_all, sentinel};
 
@@ -25,6 +31,7 @@ pub struct FirewallConfig {
     pub block_outbound_programs: Vec<String>,
     pub hardened_block_programs: Vec<String>,
     pub lockdown_allow_programs: Vec<String>,
+    pub blocked_apps: Vec<String>,
 }
 
 fn both_arches(exes: &[&str]) -> Vec<String> {
@@ -65,6 +72,7 @@ impl Default for FirewallConfig {
                 r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe".into(),
                 r"%ProgramFiles%\Mozilla Firefox\firefox.exe".into(),
             ],
+            blocked_apps: vec![],
         }
     }
 }
@@ -89,9 +97,20 @@ pub struct RuleSpec {
     pub protocol: Option<&'static str>,
     pub ports: Option<String>,
     pub program: Option<String>,
+    pub remote: Option<String>,
 }
 
 impl RuleSpec {
+    fn undo_command(&self) -> &'static str {
+        if panic::owns(&self.name) {
+            "dwarpal panic off"
+        } else if self.name.starts_with(apps::APP_PREFIX) {
+            "dwarpal net unblock"
+        } else {
+            "dwarpal firewall disable"
+        }
+    }
+
     pub fn netsh_add(&self) -> Vec<String> {
         let mut a: Vec<String> = ["advfirewall", "firewall", "add", "rule"].map(String::from).to_vec();
         a.push(format!("name={}", self.name));
@@ -108,7 +127,10 @@ impl RuleSpec {
         if let Some(p) = &self.program {
             a.push(format!("program={p}"));
         }
-        a.push("description=Managed by Dwarpal (dwarpal firewall disable removes it)".into());
+        if let Some(r) = &self.remote {
+            a.push(format!("remoteip={r}"));
+        }
+        a.push(format!("description=Managed by Dwarpal ({} removes it)", self.undo_command()));
         a
     }
 }
@@ -166,6 +188,7 @@ fn program_rules(layer: u8, action: Action, programs: &[String], extra: Option<&
                 protocol: None,
                 ports: None,
                 program: Some(path),
+                remote: None,
             }
         })
         .collect()
@@ -183,6 +206,7 @@ pub fn plan(cfg: &FirewallConfig, layer: u8, self_exe: Option<&Path>) -> Plan {
                 protocol: Some(proto),
                 ports: Some(ports.join(",")),
                 program: None,
+                remote: None,
             });
         }
     }
@@ -193,6 +217,7 @@ pub fn plan(cfg: &FirewallConfig, layer: u8, self_exe: Option<&Path>) -> Plan {
     if layer >= 2 {
         rules.extend(program_rules(2, Action::Allow, &cfg.lockdown_allow_programs, self_exe));
     }
+    rules.extend(apps::rules(&cfg.blocked_apps));
     Plan { layer, rules, inbound_always: layer >= 1, outbound_block: layer >= 2 }
 }
 
@@ -247,7 +272,7 @@ pub fn drift(plan: &Plan, obs: &Observed) -> Vec<Problem> {
         }
     }
     let wanted: HashSet<&str> = plan.rules.iter().map(|r| r.name.as_str()).collect();
-    for name in obs.rules.keys().filter(|n| !wanted.contains(n.as_str())) {
+    for name in obs.rules.keys().filter(|n| !wanted.contains(n.as_str()) && !panic::owns(n)) {
         out.push(Problem { desc: format!("stale rule {name}"), tamper: false });
     }
     out
@@ -314,6 +339,16 @@ mod tests {
         let d = drift(&p, &obs);
         assert_eq!(d.iter().filter(|x| x.tamper).count(), 2);
         assert_eq!(d.iter().filter(|x| !x.tamper).count(), 1);
+    }
+
+    #[test]
+    fn panic_rules_are_neither_stale_nor_tampering() {
+        for layer in 0..=2 {
+            let p = plan(&FirewallConfig::default(), layer, None);
+            let mut obs = healthy(&p);
+            obs.rules.extend(panic::rules().into_iter().map(|r| (r.name, true)));
+            assert!(drift(&p, &obs).is_empty(), "layer {layer}");
+        }
     }
 
     #[test]

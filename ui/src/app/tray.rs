@@ -25,11 +25,13 @@ const ID_OPEN: usize = 1;
 const ID_SCAN: usize = 2;
 const ID_TOGGLE: usize = 3;
 const ID_EXIT: usize = 4;
+const ID_PANIC: usize = 5;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 
 static PROXY: OnceLock<Mutex<EventLoopProxy<AppEvent>>> = OnceLock::new();
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(true);
+static OFFLINE: AtomicBool = AtomicBool::new(false);
 static CLICK_ROUTE: Mutex<String> = Mutex::new(String::new());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +56,10 @@ fn send(event: AppEvent) {
             let _ = p.send_event(event);
         }
     }
+}
+
+pub fn set_offline(on: bool) {
+    OFFLINE.store(on, Ordering::SeqCst);
 }
 
 fn fill(dst: &mut [u16], s: &str) {
@@ -100,10 +106,11 @@ fn show_menu(hwnd: HWND) {
         if menu.is_null() {
             return;
         }
-        let items: [(usize, &str); 3] = [
+        let items: [(usize, &str); 4] = [
             (ID_OPEN, t("tray.open")),
             (ID_SCAN, t("tray.quick_scan")),
             (ID_TOGGLE, if RUNNING.load(Ordering::SeqCst) { t("tray.pause") } else { t("tray.resume") }),
+            (ID_PANIC, if OFFLINE.load(Ordering::SeqCst) { t("tray.online") } else { t("tray.panic") }),
         ];
         for (id, label) in items {
             let text = wide(label);
@@ -130,6 +137,7 @@ fn show_menu(hwnd: HWND) {
         match cmd as usize {
             ID_OPEN => send(AppEvent::Open(None)),
             ID_SCAN => send(AppEvent::Open(Some("scan/quick".into()))),
+            ID_PANIC => send(AppEvent::Open(Some("overview/panic".into()))),
             ID_TOGGLE => send(AppEvent::QuickToggle),
             ID_EXIT => send(AppEvent::Exit),
             _ => {}

@@ -1,4 +1,5 @@
 use super::cmdline::{self, hide, Parsed};
+use super::techniques;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
@@ -58,6 +59,21 @@ pub enum Check {
     Masquerade,
     WrongParent,
     UnsignedSystemName,
+    BackupWipe,
+    RenamedTool,
+    SlicedText,
+    FetchThenRun,
+    PackedLoader,
+    DroppedPath,
+    LoosePath,
+    ScriptInDropDir,
+    WrongPlace,
+    Lookalike,
+    DoubleEnding,
+    NoArguments,
+    UnsignedDrop,
+    CredentialTool,
+    HiveCopy,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +186,17 @@ static AMSI_MARKERS: LazyLock<Vec<String>> = LazyLock::new(|| {
         hide!("am·si.dll"),
     ]
 });
+static AMSI_TAMPER: LazyLock<Vec<String>> = LazyLock::new(|| {
+    vec![
+        hide!(".set·val·ue("),
+        hide!("get·fie·ld("),
+        hide!("vir·tual·pro·tect"),
+        hide!("mar·shal]::co·py"),
+        hide!("mar·shal]::wri·te"),
+        hide!("get·proc·add·ress"),
+        hide!("wri·te·int·32("),
+    ]
+});
 static DOWNLOAD_TEXT: LazyLock<Vec<String>> = LazyLock::new(|| {
     vec![
         hide!("download·string"),
@@ -182,12 +209,19 @@ static DOWNLOAD_TEXT: LazyLock<Vec<String>> = LazyLock::new(|| {
         hide!("msxml2.xml·http"),
         hide!("winhttp.winhttp·request"),
         hide!("net.http.http·client"),
+        hide!("net.webre·quest"),
     ]
 });
 static DOWNLOAD_WORDS: LazyLock<Vec<String>> =
     LazyLock::new(|| vec![hide!("iw·r"), hide!("ir·m"), hide!("wg·et"), hide!("cu·rl")]);
 static EXEC_TEXT: LazyLock<Vec<String>> = LazyLock::new(|| {
-    vec![hide!("invoke-ex·pression"), hide!("scriptblock]::cre·ate"), hide!("start-pro·cess"), hide!("invoke-it·em")]
+    vec![
+        hide!("invoke-ex·pression"),
+        hide!("scriptblock]::cre·ate"),
+        hide!("start-pro·cess"),
+        hide!("invoke-it·em"),
+        hide!("assem·bly]::lo·ad"),
+    ]
 });
 static EXEC_WORDS: LazyLock<Vec<String>> = LazyLock::new(|| vec![hide!("i·ex"), hide!("sa·ps")]);
 static DEFENDER_CMDLETS: LazyLock<Vec<String>> =
@@ -221,7 +255,7 @@ fn joined(parts: &[&[&str]]) -> Vec<String> {
     parts.iter().flat_map(|p| p.iter()).map(|s| s.to_string()).collect()
 }
 
-fn rule(id: &str, severity: Severity, action: Action, title: &str, explain: &str) -> Rule {
+pub(super) fn rule(id: &str, severity: Severity, action: Action, title: &str, explain: &str) -> Rule {
     Rule {
         id: id.into(),
         title: title.into(),
@@ -238,7 +272,7 @@ pub fn builtin() -> Vec<Rule> {
     use Severity::*;
     let ransom = hide!("Ransom·ware does this right before it en·crypts your files, so you can't get them back. Normal programs almost never do it.");
     let ransom = ransom.as_str();
-    vec![
+    let mut out = vec![
         Rule {
             programs: vec![hide!("vss·admin")],
             via_shell: true,
@@ -302,6 +336,7 @@ pub fn builtin() -> Vec<Rule> {
             via_shell: true,
             all: vec![hide!("de·lete")],
             any: vec![hide!("cata·log"), hide!("systemstate·backup"), hide!("back·up")],
+            check: Some(Check::BackupWipe),
             ..rule("ransom.backup-wipe", Critical, Kill, &hide!("Tried to de·lete Windows back·ups"), ransom)
         },
         Rule {
@@ -604,7 +639,9 @@ pub fn builtin() -> Vec<Rule> {
                 "Every real Windows system process is signed by Microsoft. An unsigned one may have been replaced by malware.",
             )
         },
-    ]
+    ];
+    out.extend(techniques::rules());
+    out
 }
 
 pub fn system_root_of(raw: &str) -> String {
@@ -677,6 +714,10 @@ pub fn storage_tiny(words: &[String]) -> bool {
     words.iter().filter_map(|w| w.strip_prefix("/maxsize=")).filter_map(maxsize_bytes).any(|bytes| bytes < LIMIT)
 }
 
+fn keeps_versions(words: &[String]) -> bool {
+    words.iter().filter_map(|w| w.strip_prefix("/keepversions:")).any(|n| n.parse::<u32>().is_ok_and(|n| n > 0))
+}
+
 fn contains_any(dense: &str, needles: &[String]) -> bool {
     needles.iter().any(|n| dense.contains(n.as_str()))
 }
@@ -695,13 +736,25 @@ pub fn amsi(dense: &str) -> bool {
     contains_any(dense, &AMSI_MARKERS)
 }
 
-pub fn defender_tamper(dense: &str) -> bool {
-    DEFENDER_CMDLETS
-        .iter()
-        .any(|c| dense.match_indices(c.as_str()).any(|(i, _)| contains_any(&dense[i + c.len()..], &DEFENDER_SWITCHES)))
+pub fn script_scan_bypass(dense: &str) -> bool {
+    amsi(dense) && contains_any(dense, &AMSI_TAMPER)
 }
 
-fn snapshot_wipe(words: &[String], dense: &str) -> bool {
+pub fn defender_tamper(dense: &str) -> bool {
+    DEFENDER_CMDLETS.iter().any(|c| dense.find(c.as_str()).is_some_and(|i| weakens(&dense[i + c.len()..])))
+}
+
+fn weakens(rest: &str) -> bool {
+    let off = &DEFENDER_SWITCHES[1];
+    rest.contains(DEFENDER_SWITCHES[0].as_str())
+        || rest.match_indices(off.as_str()).any(|(i, _)| {
+            let value = rest[i + off.len()..].trim_start_matches(|c: char| c.is_ascii_alphabetic());
+            let value = value.trim_start_matches(':');
+            !(value.starts_with("$false") || value.starts_with('0'))
+        })
+}
+
+pub fn snapshot_wipe(words: &[String], dense: &str) -> bool {
     (cmdline::has_word(words, &hide!("vss·admin")) && cmdline::has_phrase(words, &hide!("de·lete sha·dows")))
         || (dense.contains(hide!("win32_shadow·copy").as_str()) && contains_any(dense, &SHADOW_REMOVERS))
 }
@@ -820,7 +873,7 @@ impl Engine {
             Check::EncodedMalicious => ctx.decoded_dense().is_some_and(|(words, dense)| {
                 cradle(&words, &dense) || amsi(&dense) || defender_tamper(&dense) || snapshot_wipe(&words, &dense)
             }),
-            Check::Cradle => cradle(&ctx.words, &ctx.dense),
+            Check::Cradle => cradle(&ctx.words, &ctx.dense) && !techniques::known_installer(&ctx.words, &ctx.dense),
             Check::CradleHidden => cradle(&ctx.words, &ctx.dense) && cmdline::hidden_window(&ctx.parsed.words),
             Check::Amsi => amsi(&ctx.dense),
             Check::DefenderTamper => defender_tamper(&ctx.dense),
@@ -837,6 +890,8 @@ impl Engine {
                 genuine_system_path(&ctx.name, &p.image, &env.system_root()) == Some(true)
                     && env.signer(&p.image).is_none()
             }
+            Check::BackupWipe => !keeps_versions(&ctx.words),
+            other => techniques::check(other, ctx, env),
         }
     }
 

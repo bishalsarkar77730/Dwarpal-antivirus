@@ -1,6 +1,6 @@
 pub mod detect;
 #[cfg(windows)]
-mod probe;
+pub(crate) mod probe;
 pub mod sites;
 pub mod tools;
 
@@ -234,6 +234,7 @@ pub fn allow_entry(trust: &mut TrustFile, tool: &str, hours: u64, now: u64) -> R
 }
 
 pub fn trust(home: &Home, tool: &str, hours: u64) -> Result<Allow> {
+    crate::protection::lock::require(home)?;
     let mut file = load_trust(home);
     let entry = allow_entry(&mut file, tool, hours, unix_now())?;
     write_json_atomic(&trust_path(home), &file)?;

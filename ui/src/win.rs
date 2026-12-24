@@ -1,8 +1,9 @@
 use anyhow::{bail, Context, Result};
 use std::ffi::c_void;
+use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, HWND};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -192,15 +193,35 @@ pub fn quote(arg: &str) -> String {
     format!("\"{}\"", arg.replace('"', "\\\""))
 }
 
+pub fn run_hidden_with_input(exe: &Path, args: &[String], input: &[u8]) -> Result<(i32, String)> {
+    let running = || format!("running {}", exe.display());
+    let mut child = Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(running)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input);
+    }
+    Ok(outcome(child.wait_with_output().with_context(running)?))
+}
+
 pub fn run_hidden(exe: &Path, args: &[String]) -> Result<(i32, String)> {
     let out = Command::new(exe)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .with_context(|| format!("running {}", exe.display()))?;
+    Ok(outcome(out))
+}
+
+fn outcome(out: Output) -> (i32, String) {
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
-    Ok((out.status.code().unwrap_or(-1), text))
+    (out.status.code().unwrap_or(-1), text)
 }
 
 pub fn run_elevated(exe: &Path, args: &[String], owner: isize) -> Result<(i32, String)> {
@@ -264,7 +285,12 @@ pub fn reveal(path: &Path) {
 pub fn allowed_uri(uri: &str) -> bool {
     let lower = uri.trim().to_ascii_lowercase();
     let schemes = ["ms-settings:", "windowsdefender:"];
-    let sites = ["https://auth.abuse.ch/", "https://cybercrime.gov.in/", "https://virusshare.com/hashes"];
+    let sites = [
+        "https://auth.abuse.ch/",
+        "https://cybercrime.gov.in/",
+        "https://virusshare.com/hashes",
+        "https://sourceforge.net/projects/mantarayforensics/",
+    ];
     !lower.contains(['"', ' ', '\n', '\r'])
         && (schemes.iter().any(|s| lower.starts_with(s)) || sites.iter().any(|s| lower.starts_with(s)))
 }

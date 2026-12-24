@@ -471,7 +471,13 @@ fn serve_tcp(tcp: TcpListener, hits: Arc<AtomicUsize>, stop: Arc<AtomicBool>) {
 
 impl FakeUpstream {
     fn start(truncate_udp: bool) -> FakeUpstream {
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (udp, tcp) = (0..50)
+            .find_map(|_| {
+                let udp = UdpSocket::bind("127.0.0.1:0").ok()?;
+                let tcp = TcpListener::bind(udp.local_addr().ok()?).ok()?;
+                Some((udp, tcp))
+            })
+            .expect("no free port");
         let addr = udp.local_addr().unwrap();
         udp.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
@@ -494,7 +500,6 @@ impl FakeUpstream {
             }
         }));
         if truncate_udp {
-            let tcp = TcpListener::bind(addr).unwrap();
             tcp.set_nonblocking(true).unwrap();
             let (h, s) = (hits.clone(), stop.clone());
             threads.push(thread::spawn(move || serve_tcp(tcp, h, s)));
@@ -515,17 +520,20 @@ impl FakeUpstream {
 }
 
 fn start_guard(upstream: SocketAddr, mode: BlockMode) -> Server {
-    let cfg = ServerConfig {
-        listen: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-        port: 0,
-        upstream: Upstream { label: "fake".into(), servers: vec![upstream], doh: None },
-        block_mode: mode,
-        block_ttl: 60,
-        max_ttl: 86_400,
-        cache_size: 1000,
-        workers: 2,
+    let start = || {
+        let cfg = ServerConfig {
+            listen: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            port: 0,
+            upstream: Upstream { label: "fake".into(), servers: vec![upstream], doh: None },
+            block_mode: mode,
+            block_ttl: 60,
+            max_ttl: 86_400,
+            cache_size: 1000,
+            workers: 2,
+        };
+        Server::start(cfg, test_policy())
     };
-    Server::start(cfg, test_policy()).unwrap()
+    (0..20).find_map(|_| start().ok()).unwrap_or_else(|| start().unwrap())
 }
 
 fn ask(server: SocketAddr, name: &str, qtype: u16) -> Vec<u8> {

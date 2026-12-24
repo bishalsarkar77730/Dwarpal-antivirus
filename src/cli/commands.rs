@@ -1,7 +1,7 @@
 use super::args::{Cli, Command, DevCmd, ProtectCmd, QuarantineCmd, SigCmd, WatchCmd};
 use super::{
-    apps, behavior, checkup, clipboard, db, dev, dns, extensions, harden, idlescan, link, persistence, privacy, pup,
-    remote, secrets, snapshots, stealer, system, tripwire, usb, web,
+    apk, apps, behavior, checkup, clipboard, db, dev, dns, extensions, harden, idlescan, link, persistence, privacy,
+    pup, remote, secrets, snapshots, stealer, system, tripwire, usb, web,
 };
 use anyhow::{bail, Result};
 use dwarpal::alerts;
@@ -33,6 +33,11 @@ pub fn run(cli: Cli) -> Result<i32> {
         other => other,
     };
     let home = Home::resolve_with(cli.home, cli.secure_root)?;
+    super::lock::receive_pin(cli.pin_stdin, cli.pin_token.as_deref())?;
+    super::lock::review(&home, &command)?;
+    if cli.lock_check {
+        return Ok(EXIT_OK);
+    }
     match command {
         Command::Engine { supervised } => {
             logging::init(&home, "engine", !supervised);
@@ -60,6 +65,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                 Command::Sig(cmd) => sig(&home, cmd),
                 Command::Dev(cmd) => dev::run(&home, cmd),
                 Command::Firewall(cmd) => system::firewall(&home, cmd),
+                Command::Net(cmd) => super::net::run(&home, cmd),
+                Command::Panic(cmd) => super::panic::run(&home, cmd),
                 Command::Dns(cmd) => dns::dns(&home, cmd),
                 Command::Web(cmd) => web::web(&home, cmd),
                 Command::Autostart(cmd) => system::autostart(&home, cmd),
@@ -67,22 +74,30 @@ pub fn run(cli: Cli) -> Result<i32> {
                 Command::Tripwire(cmd) => tripwire::run(&home, cmd),
                 Command::Persistence(cmd) => persistence::run(&home, cmd),
                 Command::Usb(cmd) => usb::run(&home, cmd),
+                Command::Keyboard(cmd) => super::keyboard::run(&home, cmd),
+                Command::Network(cmd) => super::network::run(&home, cmd),
                 Command::Secrets(cmd) => secrets::run(&home, cmd),
                 Command::Service(cmd) => super::service::run(&home, cmd),
                 Command::IdleScan(cmd) => idlescan::run(&home, cmd),
+                Command::Lock(cmd) => super::lock::run(&home, cmd),
+                Command::Password(cmd) => super::password::run(cmd),
+                Command::Weekly { json } => super::weekly::run(&home, json),
                 Command::Pup(cmd) => pup::run(&home, cmd),
                 Command::Remote(cmd) => remote::run(&home, cmd),
                 Command::Link(cmd) => link::run(&home, cmd),
+                Command::Apk(cmd) => apk::run(&home, cmd),
                 Command::Harden(cmd) => harden::run(&home, cmd),
                 Command::Snapshots(cmd) => snapshots::run(&home, cmd),
                 Command::Apps(cmd) => apps::run(&home, cmd),
                 Command::Behavior(cmd) => behavior::run(&home, cmd),
+                Command::Scripts(cmd) => super::scripts::run(&home, cmd),
                 Command::RunGuard(cmd) => super::runguard::run(&home, cmd),
                 Command::Extensions(cmd) => extensions::run(&home, cmd),
                 Command::Clipboard(cmd) => clipboard::run(&home, cmd),
                 Command::Privacy(cmd) => privacy::run(&home, cmd),
                 Command::Checkup(cmd) => checkup::run(&home, cmd),
                 Command::Stealer(cmd) => stealer::run(&home, cmd),
+                Command::Traps(cmd) => super::traps::run(&home, cmd),
                 Command::Alerts { limit, clear } => show_alerts(&home, limit, clear),
                 Command::Install => install(&home),
                 Command::Stop => stop(&home),
@@ -128,6 +143,7 @@ fn scan_at_restart(home: &Home, yes: bool) -> Result<i32> {
 fn scan(home: &Home, paths: &[PathBuf], quarantine: bool) -> Result<i32> {
     let cfg = home.load_config()?;
     let scanner = Scanner::new(home, &cfg)?;
+    scanner.content().warm();
     let started = Instant::now();
 
     let mut files = Vec::new();
@@ -142,15 +158,19 @@ fn scan(home: &Home, paths: &[PathBuf], quarantine: bool) -> Result<i32> {
     let results: Vec<_> = files
         .into_par_iter()
         .map(|f| {
-            let verdict = scanner.scan_file(&f);
+            let verdict = scanner.scan_file_checked(&f);
             (f, verdict)
         })
         .collect();
 
     let vault = Quarantine::new(home);
-    let (mut threats, mut suspicious, mut unreadable) = (0, 0, 0);
+    let (mut threats, mut suspicious, mut unreadable, mut unchecked) = (0, 0, 0, 0);
     for (path, result) in &results {
-        match result {
+        if let Some(why) = result.as_ref().ok().and_then(|c| c.unchecked.as_ref()) {
+            unchecked += 1;
+            println!("[UNCHECKED]   {}  ->  {why}", path.display());
+        }
+        match result.as_ref().map(|c| &c.verdict) {
             Ok(Verdict::Malicious { threat }) => {
                 threats += 1;
                 println!("[MALICIOUS]   {}  ->  {threat}", path.display());
@@ -174,6 +194,9 @@ fn scan(home: &Home, paths: &[PathBuf], quarantine: bool) -> Result<i32> {
         results.len(),
         started.elapsed().as_secs_f64()
     );
+    if unchecked > 0 {
+        println!("{unchecked} files could not be fully checked. Open them only if you trust where they came from.");
+    }
     if threats > 0 && !quarantine {
         println!("Re-run with --quarantine to isolate the malicious files.");
     }
@@ -499,6 +522,7 @@ fn status(home: &Home) -> Result<i32> {
     }
     println!("Binary      : {integrity}");
     println!("Signatures  : {h} hashes, {p} patterns, {x} heuristics");
+    println!("Scan sandbox: {}", dwarpal::detection::sandbox::status(home, cfg.detection.sandbox).line());
     println!("Protected   : {} folders, {} files", m.roots.len(), m.files.len());
     println!(
         "Watching    : {}",

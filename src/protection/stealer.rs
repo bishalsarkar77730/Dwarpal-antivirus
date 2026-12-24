@@ -4,6 +4,7 @@ pub mod policy;
 pub mod sacl;
 pub mod sign;
 pub mod targets;
+pub mod traps;
 pub mod watch;
 
 use crate::alerts;
@@ -115,6 +116,8 @@ pub struct Runtime {
     pub warned: u64,
     pub blocked: u64,
     pub dropped: u64,
+    pub traps_armed: usize,
+    pub traps_error: String,
 }
 
 impl Runtime {
@@ -331,8 +334,17 @@ impl Engine {
         Self::new(&cfg.stealer, rules(&cfg.stealer), resolve_targets(cfg), policy)
     }
 
+    pub fn with_traps(mut self, files: &[traps::TrapFile]) -> Self {
+        traps::watch(files, &mut self.rules, &mut self.targets);
+        self
+    }
+
     pub fn targets(&self) -> &[Target] {
         &self.targets
+    }
+
+    fn split_targets(&self) -> (Vec<Target>, Vec<Target>) {
+        self.targets.iter().cloned().partition(|t| t.category != Category::Trap)
     }
 
     pub fn location(&self, image: &str) -> Location {
@@ -357,7 +369,11 @@ impl Engine {
         }
         let (name, category) = (target.name.clone(), target.category);
         let seen = self.tracker.record(ev.pid, &ev.process, &name, category, now_ms);
-        let mut action = decide(&class, category, &seen, self.cfg.burst_targets);
+        let mut action = if category == Category::Trap {
+            traps::decide(&class, &ev.process, self.location(&ev.process), &seen)
+        } else {
+            decide(&class, category, &seen, self.cfg.burst_targets)
+        };
         if let Action::Warn { burst } = action {
             let key = format!("{image_key}|{name}|{burst}");
             if self.warned.get(&key).is_some_and(|t| now_ms.saturating_sub(*t) < DAY_MS) {
@@ -412,6 +428,11 @@ pub fn advice(categories: &[Category]) -> Vec<&'static str> {
     if categories.contains(&Category::Custom) {
         out.push("Change any passwords or keys stored in the protected files that were read.");
     }
+    if categories.contains(&Category::Trap) {
+        out.push(
+            "The trap file held nothing real, but the program may have read your real passwords too. Change the important ones, starting with email and banking.",
+        );
+    }
     out.push("Run a full scan with Dwarpal to look for anything else the program left behind.");
     out
 }
@@ -459,6 +480,11 @@ pub fn respond(
 ) -> Response {
     let name = file_name(&ev.process).to_string();
     let touched = if verdict.touched.is_empty() { verdict.target.clone() } else { verdict.touched.join(", ") };
+    let trap = if verdict.category == Category::Trap {
+        " This is a trap file that Dwarpal hid on this PC. It holds nothing real, and normal programs have no reason to open it."
+    } else {
+        ""
+    };
     match verdict.action {
         Action::Block => {
             let mut killed = cfg.kill && kill_verified(ev.pid, &ev.process);
@@ -488,7 +514,7 @@ pub fn respond(
             };
             let steps = advice(&verdict.categories).iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n");
             let detail = format!(
-                "{name} (process {}, {}, {}) read {touched}. It {}. {done}\n\nWhat to do now:\n{steps}",
+                "{name} (process {}, {}, {}) read {touched}.{trap} The program {}. {done}\n\nWhat to do now:\n{steps}",
                 ev.pid,
                 ev.process,
                 sig.describe(),
@@ -507,14 +533,15 @@ pub fn respond(
         }
         Action::Warn { burst } => {
             let what = if burst { touched.clone() } else { verdict.target.clone() };
+            let what = if trap.is_empty() { format!("your {what}") } else { format!("a trap file: {what}") };
             let detail = format!(
-                "{name} ({}, {}) read your {what}. It {}. If you don't recognize it, run a scan and check Activity. If you trust it, add its folder to stealer.trusted_paths.",
+                "{name} ({}, {}) read {what}.{trap} The program {}. If you don't recognize it, run a scan and check Activity. If you trust it, add its folder to stealer.trusted_paths.",
                 ev.process,
                 sig.describe(),
                 describe_class(&verdict.class),
             );
             warn!("stealer protection: {name} pid {} read {what}", ev.pid);
-            alerts::record_kind(home, ALERT_KIND, "warning", &format!("{name} read your {what}"), &detail, None);
+            alerts::record_kind(home, ALERT_KIND, "warning", &format!("{name} read {what}"), &detail, None);
             Response { killed: false, quarantine_id: None }
         }
         Action::Ignore => Response { killed: false, quarantine_id: None },
@@ -542,7 +569,36 @@ fn idle(home: &Home, secs: u64) -> bool {
 }
 
 fn fingerprint(cfg: &Config) -> String {
-    serde_json::to_string(&(&cfg.stealer, &cfg.service, &cfg.trusted)).unwrap_or_default()
+    serde_json::to_string(&(&cfg.stealer, &cfg.service, &cfg.trusted, &cfg.traps)).unwrap_or_default()
+}
+
+fn engine_with_traps(home: &Home, cfg: &Config, rt: &mut Runtime) -> Engine {
+    let (files, problem) = traps::refresh(home, cfg);
+    if let Some(why) = &problem {
+        warn!("trap files: {why}");
+    }
+    rt.traps_error = problem.unwrap_or_default();
+    Engine::from_config(cfg).with_traps(&files)
+}
+
+fn arm_traps(home: &Home, list: &[Target], rt: &mut Runtime) {
+    rt.traps_armed = 0;
+    if list.is_empty() {
+        return;
+    }
+    match arm_with(home, list) {
+        Ok(s) => {
+            rt.traps_armed = s.added + s.already;
+            for (path, why) in &s.failed {
+                warn!("the trap file {} is not being watched: {why}", path.display());
+                rt.traps_error = format!("a trap file is not being watched: {why}");
+            }
+        }
+        Err(e) => {
+            warn!("the trap files are not being watched: {e:#}");
+            rt.traps_error = format!("{e:#}");
+        }
+    }
 }
 
 pub fn guard(home: Home) {
@@ -565,6 +621,9 @@ pub fn guard(home: Home) {
         };
         if !cfg.stealer.enabled {
             if !disarmed && platform::is_elevated() {
+                if let Err(e) = traps::remove(&home) {
+                    warn!("{e:#}");
+                }
                 match disarm(&home, &cfg) {
                     Ok(r) if r.restored > 0 || r.audit_restored => {
                         info!("stealer protection turned off: restored {} file(s)", r.restored)
@@ -608,8 +667,10 @@ pub fn guard(home: Home) {
 
 fn run(home: &Home, cfg: &Config, rt: &mut Runtime) -> Result<bool> {
     let mut cfg = cfg.clone();
-    let mut engine = Engine::from_config(&cfg);
-    let summary = arm_with(home, engine.targets())?;
+    let mut engine = engine_with_traps(home, &cfg, rt);
+    let (real, trap) = engine.split_targets();
+    let summary = arm_with(home, &real)?;
+    arm_traps(home, &trap, rt);
     info!(
         "stealer protection armed: auditing {}, {} target(s), {} newly protected",
         summary.audit, summary.targets, summary.added
@@ -683,8 +744,10 @@ fn run(home: &Home, cfg: &Config, rt: &mut Runtime) -> Result<bool> {
         }
         if last_arm.elapsed() >= Duration::from_secs(cfg.stealer.rearm_minutes.max(1) * 60) {
             last_arm = Instant::now();
-            engine = Engine::from_config(&cfg);
-            match arm_with(home, engine.targets()) {
+            engine = engine_with_traps(home, &cfg, rt);
+            let (real, trap) = engine.split_targets();
+            arm_traps(home, &trap, rt);
+            match arm_with(home, &real) {
                 Ok(s) => {
                     if s.added > 0 {
                         info!("stealer protection: re-protected {} file(s)", s.added);

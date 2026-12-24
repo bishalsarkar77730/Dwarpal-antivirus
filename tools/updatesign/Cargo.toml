@@ -1,0 +1,30 @@
+[package]
+name = "dwarpal-updatesign"
+version = "0.1.0"
+edition = "2021"
+description = "Creates the offline update key and signs Dwarpal installers"
+license = "MIT"
+publish = false
+
+[lib]
+name = "dwarpal_updatesign"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dwarpal-updatesign"
+path = "src/main.rs"
+
+[dependencies]
+dwarpal-update-verify = { path = "../../update-verify" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+rpassword = "7.5.5"
+zeroize = "1.9.2"
+getrandom = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

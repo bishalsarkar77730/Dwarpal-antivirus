@@ -4,7 +4,7 @@ use anyhow::Result;
 use rayon::prelude::*;
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -654,7 +654,8 @@ impl Detector {
     pub fn scan_text(&self, path: &str, text: &str) -> Vec<SecretFinding> {
         let kind = FileKind::of(path);
         let starts = line_starts(text);
-        let mut taken: Vec<(usize, usize)> = Vec::new();
+        let mut taken: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut allowed: HashMap<usize, bool> = HashMap::new();
         let mut out = Vec::new();
         for rule in builtin().iter().chain(&self.custom) {
             if kind.relaxed && !rule.specific {
@@ -665,16 +666,16 @@ impl Detector {
             }
             for caps in rule.re.captures_iter(text) {
                 let Some(m) = caps.get(rule.group) else { continue };
-                if m.as_str().is_empty() || taken.iter().any(|&(s, e)| m.start() < e && s < m.end()) {
+                if m.as_str().is_empty() || taken.range(..m.end()).next_back().is_some_and(|(_, e)| m.start() < *e) {
                     continue;
                 }
                 let idx = starts.partition_point(|&s| s <= m.start()) - 1;
                 let line_end = starts.get(idx + 1).copied().unwrap_or(text.len());
-                if text[starts[idx]..line_end].contains(INLINE_ALLOW) {
+                if *allowed.entry(idx).or_insert_with(|| text[starts[idx]..line_end].contains(INLINE_ALLOW)) {
                     continue;
                 }
                 let Some((secret, shown)) = validate(rule, &caps, text, m.end(), kind) else { continue };
-                taken.push((m.start(), m.end()));
+                taken.insert(m.start(), m.end());
                 out.push(SecretFinding {
                     path: path.to_string(),
                     line: idx + 1,
@@ -944,7 +945,7 @@ impl Allowlist {
             let lower = line.to_ascii_lowercase();
             if let Some(fp) = lower.strip_prefix("fingerprint:").or_else(|| lower.strip_prefix("fp:")) {
                 let fp = fp.trim();
-                self.fingerprints.insert(fp[..fp.len().min(16)].to_string());
+                self.fingerprints.insert(fp.chars().take(16).collect());
             } else {
                 self.paths.push(line.to_string());
             }
@@ -989,28 +990,44 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
     wild(pat.as_bytes(), p.as_bytes()) || wild(format!("{pat}/**").as_bytes(), p.as_bytes())
 }
 
+const MAX_PATTERN: usize = 1024;
+const MAX_PATH: usize = 4096;
+
 fn wild(p: &[u8], s: &[u8]) -> bool {
-    match p.first() {
-        None => s.is_empty(),
-        Some(b'*') if p.get(1) == Some(&b'*') => {
-            let rest = p[2..].strip_prefix(b"/").unwrap_or(&p[2..]);
-            (0..=s.len()).any(|i| wild(rest, &s[i..]) || (i > 0 && s[i - 1] == b'/' && wild(&p[2..], &s[i..])))
-        }
-        Some(b'*') => {
-            let mut i = 0;
-            loop {
-                if wild(&p[1..], &s[i..]) {
-                    return true;
+    if p.len() > MAX_PATTERN || s.len() > MAX_PATH {
+        return false;
+    }
+    let width = s.len() + 1;
+    let mut rows = vec![vec![false; width]; 3];
+    rows[0][s.len()] = true;
+    for at in (0..p.len()).rev() {
+        let mut row = vec![false; width];
+        let (next, after, later) = (&rows[0], &rows[1], &rows[2]);
+        match p[at] {
+            b'*' if p.get(at + 1) == Some(&b'*') => {
+                let slash = p.get(at + 2) == Some(&b'/');
+                let mut any = false;
+                for i in (0..width).rev() {
+                    let here = if slash { later[i] } else { after[i] };
+                    any |= here || (i > 0 && s[i - 1] == b'/' && after[i]);
+                    row[i] = any || (i == 0 && here);
                 }
-                if i >= s.len() || s[i] == b'/' {
-                    return false;
+            }
+            b'*' => {
+                for i in (0..width).rev() {
+                    row[i] = next[i] || (i < s.len() && s[i] != b'/' && row[i + 1]);
                 }
-                i += 1;
+            }
+            c => {
+                for i in 0..s.len() {
+                    row[i] = next[i + 1] && if c == b'?' { s[i] != b'/' } else { s[i] == c };
+                }
             }
         }
-        Some(b'?') => !s.is_empty() && s[0] != b'/' && wild(&p[1..], &s[1..]),
-        Some(&c) => s.first() == Some(&c) && wild(&p[1..], &s[1..]),
+        rows.rotate_right(1);
+        rows[0] = row;
     }
+    rows[0][0]
 }
 
 fn skip_file(name: &str) -> bool {

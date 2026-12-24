@@ -5,6 +5,7 @@ pub mod rules;
 pub mod runguard;
 pub mod safety;
 pub mod source;
+mod techniques;
 
 use crate::alerts;
 use crate::config::{Config, Home};
@@ -754,6 +755,7 @@ impl Monitor {
         if !self.pid_in_scope(p.pid, p.created) {
             return;
         }
+        crate::protection::keyboard::launch::note(&p);
         self.runguard.observe(&p, &self.rails, &mut self.env);
         self.launch_check(&p);
         let hits = self.engine.evaluate(&p, &mut self.env);

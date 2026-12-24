@@ -1,4 +1,5 @@
-use super::{drift, plan, FirewallState, Observed, Plan, ProfileState, LAYER_NAMES, RULE_PREFIX};
+use super::keep::AppKeeper;
+use super::{drift, panic, plan, FirewallState, Observed, Plan, ProfileState, LAYER_NAMES, RULE_PREFIX};
 use crate::alerts;
 use crate::config::Home;
 use crate::platform::is_elevated;
@@ -11,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const POLICY: &str = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy";
-const GPO: &str = r"SOFTWARE\Policies\Microsoft\WindowsFirewall";
+pub(super) const GPO: &str = r"SOFTWARE\Policies\Microsoft\WindowsFirewall";
 const GPO_PARENT: &str = r"SOFTWARE\Policies\Microsoft";
 const PROFILES: [(&str, &str, &str); 3] = [
     ("Domain", "DomainProfile", "DomainProfile"),
@@ -76,7 +77,7 @@ pub fn observe() -> Observed {
     obs
 }
 
-fn run_quiet(exe: &str, args: &[String]) -> Result<()> {
+pub(super) fn run_quiet(exe: &str, args: &[String]) -> Result<()> {
     let out = Command::new(exe)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
@@ -89,11 +90,11 @@ fn run_quiet(exe: &str, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn netsh(args: &[&str]) -> Result<()> {
+pub(super) fn netsh(args: &[&str]) -> Result<()> {
     run_quiet("netsh", &args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
 }
 
-fn delete_rule(name: &str) {
+pub(super) fn delete_rule(name: &str) {
     let _ = netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={name}")]);
 }
 
@@ -134,7 +135,7 @@ pub fn apply(plan: &Plan, obs: &Observed, full: bool) -> Result<Vec<String>> {
         done.push(format!("restored rule {}", rule.name));
     }
     let wanted: Vec<&str> = plan.rules.iter().map(|r| r.name.as_str()).collect();
-    for name in obs.rules.keys().filter(|n| !wanted.contains(&n.as_str())) {
+    for name in obs.rules.keys().filter(|n| !wanted.contains(&n.as_str()) && !panic::owns(n)) {
         delete_rule(name);
         done.push(format!("removed stale rule {name}"));
     }
@@ -169,18 +170,26 @@ pub fn sentinel(home: Home) {
     let mut warned_unelevated = false;
     let mut known_allow: Option<std::collections::HashSet<String>> = None;
     let mut wake = true;
+    let mut keeper = panic::Keeper::default();
+    let mut apps = AppKeeper::default();
 
     loop {
         if home.stop_flag().exists() {
             return;
         }
+        keeper.tend(&home, elevated);
         let cfg = home.load_config().map(|c| c.firewall).unwrap_or_default();
         if !cfg.enabled {
             last_ok = false;
             applied_layer = None;
+            apps.tend(&home, &cfg.blocked_apps, elevated, wake);
             watch.arm();
-            watch.wait(Duration::from_secs(3));
+            wake = watch.wait(Duration::from_secs(3));
             continue;
+        }
+        if apps.changed(&cfg.blocked_apps) {
+            last_ok = false;
+            wake = true;
         }
         let mut state = FirewallState::load(&home);
         let now = chrono::Utc::now().timestamp();
@@ -227,6 +236,10 @@ pub fn sentinel(home: Home) {
         }
 
         let tampered: Vec<&str> = problems.iter().filter(|p| p.tamper).map(|p| p.desc.as_str()).collect();
+        if last_ok && !tampered.is_empty() && apps.outdated(&home, &cfg) {
+            wake = true;
+            continue;
+        }
         if last_ok && !tampered.is_empty() {
             let desc = tampered.join("; ");
             error!("FIREWALL TAMPERING DETECTED: {desc}");

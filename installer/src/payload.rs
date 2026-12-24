@@ -4,9 +4,11 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-pub const FILES: [(&str, &[u8]); 2] = [
+pub const FILES: [(&str, &[u8]); 4] = [
     ("dwarpal.exe", include_bytes!(concat!(env!("OUT_DIR"), "/dwarpal.exe.gz"))),
     ("dwarpal-ui.exe", include_bytes!(concat!(env!("OUT_DIR"), "/dwarpal-ui.exe.gz"))),
+    ("dwarpal-amsi.dll", include_bytes!(concat!(env!("OUT_DIR"), "/dwarpal-amsi.dll.gz"))),
+    ("dwarpal-amsi32.dll", include_bytes!(concat!(env!("OUT_DIR"), "/dwarpal-amsi32.dll.gz"))),
 ];
 
 pub fn present() -> bool {

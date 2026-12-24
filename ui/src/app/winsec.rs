@@ -65,6 +65,9 @@ fn run(shared: &Shared, verb: &str, ids: &[String]) -> Result<Value> {
 
 fn exclude(shared: &Shared, args: &Value) -> Result<Value> {
     let add = args["on"].as_bool().unwrap_or(true);
+    if add {
+        super::lock::need_pin(shared)?;
+    }
     let path = match args["path"].as_str() {
         Some(p) if !p.trim().is_empty() => p.to_string(),
         _ if add => match rfd::FileDialog::new().set_title(t("ws.pick")).pick_folder() {

@@ -58,14 +58,9 @@ impl RunGuardConfig {
     }
 }
 
-#[cfg(windows)]
 pub fn background_thread() {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+    crate::platform::perf::enter_thread_background();
 }
-
-#[cfg(not(windows))]
-pub fn background_thread() {}
 
 pub fn feed(path: &Path, finding: Option<&Finding>) {
     index::feed(path, finding);
@@ -830,6 +825,7 @@ pub fn check_path(home: &Home, cfg: &Config, path: &Path) -> Result<CheckReport>
 }
 
 pub fn allow(home: &Home, path: &Path) -> Result<String> {
+    crate::protection::lock::require(home)?;
     let target = normalize(path);
     let mut list = Allow::load(home);
     let shown = target.display().to_string();
