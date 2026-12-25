@@ -403,7 +403,7 @@ pub fn load(home: &Home, cfg: &DetectionConfig) -> Loaded {
     let slot = guard.get_or_insert_with(CacheSlot::default);
     if slot.key.as_ref() == Some(&key) {
         let hashes = slot.hashes.upgrade();
-        let content = slot.content.upgrade().filter(&rules_ok);
+        let content = slot.content.upgrade().filter(rules_ok);
         let hashes_ok = !cfg.hashes || hashes.is_some() || !manifest.files.contains_key(HASHES_FILE);
         let advisory = slot.advisory.upgrade();
         let virusshare = slot.virusshare.upgrade();

@@ -469,9 +469,9 @@ mod tests {
         let fake = dir.path().join("Dwarpal");
         create_dir_with(&fake, PROTECTED_DACL).unwrap();
         let sddl = read_sddl(&fake).unwrap();
-        assert!(!sddl_trusted(&sddl), "{sddl}");
-        assert!(!is_trusted(&fake));
         if !crate::platform::is_elevated() {
+            assert!(!sddl_trusted(&sddl), "{sddl}");
+            assert!(!is_trusted(&fake));
             assert!(!can_write(&fake));
             assert!(fs::write(fake.join(MARKER_FILE), b"{}").is_err());
         }

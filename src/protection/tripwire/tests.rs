@@ -234,7 +234,7 @@ fn never_overwrites_a_user_file_with_a_decoy_name() {
 fn skips_onedrive_and_missing_folders() {
     let lab = Lab::new("skip");
     let cfg = TripwireConfig::default();
-    let od = vec![lab.root.clone()];
+    let od = vec![normalize(&lab.root)];
     assert!(folder_problem(&lab.docs, &cfg, &od).unwrap().contains("OneDrive"));
     assert!(folder_problem(&lab.docs, &cfg, &[]).is_none());
     let allowed = TripwireConfig { decoys_in_onedrive: true, ..TripwireConfig::default() };

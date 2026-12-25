@@ -71,7 +71,7 @@ fn config_apply_writes_the_protected_settings() {
     assert_eq!(show["hardened"], true);
     assert_eq!(show["writable"], true);
     assert_eq!(show["config"]["max_protect_bytes"], 12_345);
-    assert_eq!(Path::new(show["secure_root"].as_str().unwrap()), lab.secure.as_path());
+    assert_eq!(Path::new(show["secure_root"].as_str().unwrap()), dwarpal::util::normalize(&lab.secure));
 }
 
 #[test]

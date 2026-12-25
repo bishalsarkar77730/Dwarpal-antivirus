@@ -1414,7 +1414,7 @@ mod tests {
         let r = check_path(&home, &cfg, &clean.join("src")).unwrap();
         assert_eq!(r.verdict, "clean", "{:?}", r.findings);
         assert!(r.checked.first);
-        assert!(project::key(&r.root) == project::key(&clean));
+        assert_eq!(project::key(&r.root), project::key(&normalize(&clean)));
         let again = check_path(&home, &cfg, &clean).unwrap();
         assert!(!again.checked.first);
         assert_eq!(again.checked.scanned, 0, "nothing changed, nothing is scanned");
