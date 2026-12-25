@@ -4,15 +4,32 @@ A self-healing antivirus for Windows, written in Rust. It stops malware, watches
 
 Dwarpal collects nothing. There is no account, no server and no telemetry; everything it knows lives in a folder on your PC.
 
+![The Overview page, with protection on and every shield listed](docs/images/overview.png)
+
+<details>
+<summary>The Activity page in the light theme</summary>
+
+![The Activity page, listing blocked threats and repaired files](docs/images/activity.png)
+
+</details>
+
+The screenshots use sample data.
+
 ## Install
 
-Build the installer once:
+1. Download `DwarpalSetup-<version>.exe` from the [latest release](https://github.com/bishalsarkar77730/Dwarpal-antivirus/releases/latest). You need 64-bit Windows 10 or 11.
+2. Run it, confirm the Windows permission prompt, and pick what to switch on.
 
-```powershell
-.\scripts\package.ps1
-```
+> [!IMPORTANT]
+> **The installer isn't code-signed yet, so Windows will probably warn you.** SmartScreen may show "Windows protected your PC", and the permission prompt says "Unknown publisher". Download it only from this repository's Releases page and compare its checksum with `SHA256SUMS.txt` from the same release:
+>
+> ```powershell
+> Get-FileHash .\DwarpalSetup-<version>.exe
+> ```
+>
+> If it matches and you trust this project, choose **More info > Run anyway**. If it doesn't match, delete the file. The checksum shows that the download is complete and unchanged; it doesn't prove who made it. If you'd rather not trust a download, [build it yourself](#build-it-yourself).
 
-This produces `dist\DwarpalSetup-<version>.exe`. Run it, confirm the Windows permission prompt, and pick what to switch on. The defaults are the secure choice:
+The defaults are the secure choice:
 
 | Setting | Default |
 |---|---|
@@ -29,7 +46,20 @@ The installer copies `dwarpal.exe`, `dwarpal-ui.exe` and `uninstall.exe` to `%Pr
 
 To uninstall, use Settings > Apps > Dwarpal. The uninstaller stops protection and undoes everything setup did: the Windows service, firewall rules, blocked programs, an active panic button, Web Shield entries in the hosts file, the DNS lock and DNS guard, git hooks, ransomware decoy files, trap password files, stealer-protection auditing, the startup entry, the protected data folder and a vault you moved to another drive. You choose whether to keep the detection database. Windows protections you switched on stay on, because they are Windows' own; `dwarpal harden undo --all` puts them back first if you want.
 
+### Build it yourself
+
+With the [Rust toolchain](https://rustup.rs) and the Visual Studio Build Tools installed:
+
+```powershell
+rustup target add i686-pc-windows-msvc
+.\scripts\package.ps1
+```
+
+This produces `dist\DwarpalSetup-<version>.exe`. [CONTRIBUTING.md](CONTRIBUTING.md) has the full setup.
+
 ### Updates
+
+**Version 0.6.2 was built without an update source, so it doesn't look for new versions.** Watch this repository's releases and run the newer installer over the old one; it keeps every setting. The rest of this section describes builds that have an update source.
 
 The app checks GitHub Releases once a day (switch it off under Protection > Updates). It only asks whether a newer version exists. An update is installed only if it carries a valid signature from the Dwarpal update key, which is kept offline and never on GitHub, its SHA-256 matches the published `SHA256SUMS.txt` and, for builds with a code-signing certificate, it is signed by the same publisher; it installs in place with one Windows permission prompt and keeps every setting. The detection database updates itself separately. See [docs/RELEASING.md](docs/RELEASING.md) for publishing a release and signing it.
 
@@ -345,7 +375,7 @@ cargo fmt --all --check
 
 `tests/fuzz.rs` feeds broken and hostile input to the file readers and fails on a crash or a long stall. `cargo test --lib lab::` measures the behaviour rules against made-up attacks and normal activity. Both are described in [docs/TESTING.md](docs/TESTING.md).
 
-The built-in `Dwarpal.SelfTest` signature matches a harmless marker (the words DWARPAL, SELFTEST, MALWARE and SIGNATURE joined by hyphens), and the EICAR test string is detected too. Test samples are assembled at runtime, so the repository never trips a scanner.
+The built-in `Dwarpal.SelfTest` signature matches a harmless marker (the words DWARPAL, SELFTEST, MALWARE and SIGNATURE joined by hyphens), and the EICAR test string is detected too. Test samples are assembled at runtime, so virus scanners have no reason to flag them. Dwarpal's own clone check still flags some of its source files; [CONTRIBUTING.md](CONTRIBUTING.md#set-up) says what to do.
 
 ## Limitations
 
@@ -355,6 +385,7 @@ The built-in `Dwarpal.SelfTest` signature matches a harmless marker (the words D
 - **The firewall is a policy manager**, not a packet filter. Escalation makes tampering noisy and costly, not impossible.
 - **Web Shield works by domain.** It does not inspect pages, and blocklists always trail brand-new phishing sites by hours.
 - **DevGuard is a strong filter, not a proof.** Git hooks run after git updates the working tree; use `dwarpal dev pull` to check incoming commits first.
+- **The run guard only checks folders it recognises as a project**, such as one with `.git` or `package.json`. A loose script, or a Python folder with only `requirements.txt`, is not checked before it runs.
 - **The vault and restore points are not backups.** Put the vault on a second drive and keep a real offline backup too.
 - **The behaviour monitor sees a process a moment after it starts.** It uses Windows event tracing, not a driver, so a fast program can run for a few milliseconds before it is paused.
 - **Script scanning sees only programs that ask Windows to check their scripts.** Python, Node.js and cmd.exe don't, and malware that already runs in the same program can switch the check off for itself.
@@ -369,6 +400,12 @@ The built-in `Dwarpal.SelfTest` signature matches a harmless marker (the words D
 - **The Android app check reads what an app asks for, not what it does.** It can't tell whether an app is genuine, and it shows the signer's name without verifying the signature.
 - **The Office check can miss macros.** Macros hidden in RTF files, password-protected files or compiled-only code are not read, and files larger than the scan size limit are skipped.
 
+## Contributing
+
+Help is welcome, especially from security people. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test and send a change, and issues labelled [good first issue](https://github.com/bishalsarkar77730/Dwarpal-antivirus/labels/good%20first%20issue) are small places to start.
+
+Found a security hole? Report it privately as described in [SECURITY.md](SECURITY.md), not in a public issue.
+
 ## License
 
-MIT
+[MIT](LICENSE)
