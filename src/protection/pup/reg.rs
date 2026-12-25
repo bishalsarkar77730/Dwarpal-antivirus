@@ -261,8 +261,10 @@ mod imp {
     }
 }
 
+#[cfg(all(test, windows))]
+pub use imp::get_string;
 #[cfg(test)]
-pub use imp::{delete_if_empty, delete_tree, get_string, set_string};
+pub use imp::{delete_if_empty, delete_tree, set_string};
 pub use imp::{delete_value, exists, get_dword, string_values, subkeys};
 
 const MAX_EXPANDED: usize = 64 * 1024;

@@ -1,5 +1,7 @@
 use crate::config::Home;
-use anyhow::{bail, Context, Result};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::{bail, Result};
 use std::path::Path;
 
 pub const TASK_NAME: &str = "Dwarpal";

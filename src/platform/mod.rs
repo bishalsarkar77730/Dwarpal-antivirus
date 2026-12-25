@@ -6,6 +6,7 @@ pub mod perf;
 pub mod safepath;
 pub mod secure;
 pub mod service;
+#[cfg(windows)]
 pub mod winreg;
 pub mod winsec;
 
@@ -151,6 +152,7 @@ pub fn stop_processes_running(image: &Path) -> Vec<u32> {
     killed
 }
 
+#[cfg_attr(not(windows), allow(unused_mut))]
 pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]

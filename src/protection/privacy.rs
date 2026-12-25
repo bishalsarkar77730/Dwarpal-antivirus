@@ -2,11 +2,14 @@
 mod reg;
 pub mod sign;
 
+#[cfg(windows)]
 use crate::alerts;
 use crate::config::Home;
 use crate::util::{read_json, write_json_atomic};
 use anyhow::Result;
-use log::{debug, info, warn};
+use log::warn;
+#[cfg(windows)]
+use log::{debug, info};
 use serde::{Deserialize, Serialize};
 use sign::Signer;
 use std::collections::HashMap;

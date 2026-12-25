@@ -1,3 +1,4 @@
+#![cfg_attr(not(windows), allow(dead_code, clippy::drop_non_drop, clippy::needless_bool))]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_debug_implementations, rust_2018_idioms)]
 

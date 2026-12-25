@@ -2,7 +2,9 @@ use dwarpal::config::{Config, Home};
 use dwarpal::detection::inspect::picture::Codes;
 use dwarpal::detection::inspect::{arsc, axml, cert, facts_json, ole, vba, Kind};
 use dwarpal::detection::unpack::{self, Format, Plan};
-use dwarpal::detection::{bazaar, hashdb, md5list, yara, yarapack};
+#[cfg(windows)]
+use dwarpal::detection::yara;
+use dwarpal::detection::{bazaar, hashdb, md5list, yarapack};
 use dwarpal::devguard::{deps, rules as dev_rules, secrets};
 use dwarpal::dns::resolver::packet;
 use dwarpal::platform::secure;
