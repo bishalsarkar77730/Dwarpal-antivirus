@@ -14,12 +14,32 @@ function Invoke-Cargo {
     }
 }
 
+function Get-BuildFlags {
+    $flags = @()
+    if ($env:CARGO_ENCODED_RUSTFLAGS) {
+        $flags += $env:CARGO_ENCODED_RUSTFLAGS.Split([char]0x1f)
+    }
+    elseif ($env:RUSTFLAGS) {
+        $flags += @($env:RUSTFLAGS -split '\s+' | Where-Object { $_ })
+    }
+    $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+    $toolchain = (& rustc --print sysroot).Trim()
+    foreach ($pair in @(@($env:USERPROFILE, "/home"), @($toolchain, "/rust"), @($cargo, "/cargo"), @($root, "/dwarpal"))) {
+        $flags += "--remap-path-prefix=$($pair[0].TrimEnd('\'))=$($pair[1])"
+    }
+    return $flags
+}
+
+function Set-BuildFlags {
+    param([string[]]$Flags)
+    $env:CARGO_ENCODED_RUSTFLAGS = $Flags -join [string][char]0x1f
+}
+
 function Build-ScriptScanner {
-    param([string]$Release)
+    param([string]$Release, [string[]]$Flags)
     $output = Join-Path $root "target\amsi"
-    $flags = $env:RUSTFLAGS
     try {
-        $env:RUSTFLAGS = ("$flags -C target-feature=+crt-static").Trim()
+        Set-BuildFlags ($Flags + @("-C", "target-feature=+crt-static"))
         foreach ($build in @(@("x86_64-pc-windows-msvc", "dwarpal-amsi.dll"), @("i686-pc-windows-msvc", "dwarpal-amsi32.dll"))) {
             Invoke-Cargo @("build", "--release", "-p", "dwarpal-amsi", "--target", $build[0], "--target-dir", $output)
             $built = Join-Path $output "$($build[0])\release\dwarpal_amsi.dll"
@@ -27,12 +47,7 @@ function Build-ScriptScanner {
         }
     }
     finally {
-        if ($null -eq $flags) {
-            Remove-Item Env:\RUSTFLAGS -ErrorAction SilentlyContinue
-        }
-        else {
-            $env:RUSTFLAGS = $flags
-        }
+        Set-BuildFlags $Flags
     }
 }
 
@@ -262,6 +277,21 @@ function Assert-NoTestText {
     }
 }
 
+function Assert-NoUserFolder {
+    param([string]$File)
+    $latin = [System.Text.Encoding]::GetEncoding(28591)
+    $text = $latin.GetString([System.IO.File]::ReadAllBytes($File))
+    $folder = $env:USERPROFILE.TrimEnd('\')
+    foreach ($form in @($folder, $folder.Replace('\', '/'), $folder.Replace('\', '\\'))) {
+        foreach ($encoding in @([System.Text.Encoding]::UTF8, [System.Text.Encoding]::Unicode)) {
+            $at = $text.IndexOf($latin.GetString($encoding.GetBytes($form)), [System.StringComparison]::OrdinalIgnoreCase)
+            if ($at -ge 0) {
+                throw "$File contains the user folder $form (at byte $at). The release would show who built it."
+            }
+        }
+    }
+}
+
 function Write-Sums {
     param([string]$Dist, [string[]]$Files)
     $lines = foreach ($f in $Files) {
@@ -274,6 +304,7 @@ function Write-Sums {
     return $path
 }
 
+$savedFlags = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location $root
 try {
     $version = Get-CrateVersion (Join-Path $root "installer\Cargo.toml")
@@ -336,6 +367,9 @@ try {
         Write-Warning "DWARPAL_UPDATE_REPO is not set, so this build's app will not check for updates."
     }
 
+    $flags = @(Get-BuildFlags)
+    Set-BuildFlags $flags
+
     if ($updateKeyFile) {
         Write-Host "The installer will be signed with the update key $updateKeyFile"
         Invoke-Cargo @("build", "--release", "-p", "dwarpal-updatesign")
@@ -349,13 +383,14 @@ try {
 
     $release = Join-Path $root "target\release"
     Write-Host "Building the script scanner (64-bit and 32-bit)..."
-    Build-ScriptScanner -Release $release
+    Build-ScriptScanner -Release $release -Flags $flags
     $payload = @("dwarpal.exe", "dwarpal-ui.exe", "dwarpal-amsi.dll", "dwarpal-amsi32.dll") | ForEach-Object { Join-Path $release $_ }
     foreach ($file in $payload) {
         if (-not (Test-Path -LiteralPath $file)) {
             throw "Expected $file after the build"
         }
         Assert-NoTestText $file
+        Assert-NoUserFolder $file
     }
     if ($signTool) {
         foreach ($file in $payload) {
@@ -379,7 +414,9 @@ try {
     if (Test-Path -LiteralPath $signature) {
         Remove-Item -Force -LiteralPath $signature
     }
-    Copy-Item -Force (Join-Path $release "dwarpal-setup.exe") $target
+    $setup = Join-Path $release "dwarpal-setup.exe"
+    Assert-NoUserFolder $setup
+    Copy-Item -Force $setup $target
     if ($signTool) {
         Invoke-Sign -SignTool $signTool -Plan $plan -File $target
     }
@@ -413,4 +450,10 @@ try {
 }
 finally {
     Pop-Location
+    if ($null -eq $savedFlags) {
+        Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:CARGO_ENCODED_RUSTFLAGS = $savedFlags
+    }
 }
