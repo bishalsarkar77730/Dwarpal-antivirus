@@ -59,7 +59,7 @@ This produces `dist\DwarpalSetup-<version>.exe`. [CONTRIBUTING.md](CONTRIBUTING.
 
 ### Updates
 
-**Version 0.6.2 was built without an update source, so it doesn't look for new versions.** Watch this repository's releases and run the newer installer over the old one; it keeps every setting. The rest of this section describes builds that have an update source.
+**The versions released so far were built without an update source, so they don't look for new versions.** Watch this repository's releases and run the newer installer over the old one; it keeps every setting. The rest of this section describes builds that have an update source.
 
 The app checks GitHub Releases once a day (switch it off under Protection > Updates). It only asks whether a newer version exists. An update is installed only if it carries a valid signature from the Dwarpal update key, which is kept offline and never on GitHub, its SHA-256 matches the published `SHA256SUMS.txt` and, for builds with a code-signing certificate, it is signed by the same publisher; it installs in place with one Windows permission prompt and keeps every setting. The detection database updates itself separately. See [docs/RELEASING.md](docs/RELEASING.md) for publishing a release and signing it.
 
@@ -385,7 +385,7 @@ The built-in `Dwarpal.SelfTest` signature matches a harmless marker (the words D
 - **The firewall is a policy manager**, not a packet filter. Escalation makes tampering noisy and costly, not impossible.
 - **Web Shield works by domain.** It does not inspect pages, and blocklists always trail brand-new phishing sites by hours.
 - **DevGuard is a strong filter, not a proof.** Git hooks run after git updates the working tree; use `dwarpal dev pull` to check incoming commits first.
-- **The run guard only checks folders it recognises as a project**, such as one with `.git` or `package.json`. A loose script, or a Python folder with only `requirements.txt`, is not checked before it runs.
+- **The run guard only checks folders it recognises as a project**, such as one with `.git`, `package.json` or `requirements.txt`. A loose script is not checked before it runs.
 - **The vault and restore points are not backups.** Put the vault on a second drive and keep a real offline backup too.
 - **The behaviour monitor sees a process a moment after it starts.** It uses Windows event tracing, not a driver, so a fast program can run for a few milliseconds before it is paused.
 - **Script scanning sees only programs that ask Windows to check their scripts.** Python, Node.js and cmd.exe don't, and malware that already runs in the same program can switch the check off for itself.

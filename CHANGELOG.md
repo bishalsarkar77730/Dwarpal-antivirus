@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.6.3] - 2026-12-26
+
+### Added
+- The code checks now find decoded text that is passed to a program through `ProcessStartInfo.Arguments` in C#, F# and VB.
+- Run guard also recognises Python folders that only have a `requirements.txt`, a `Pipfile` or a `manage.py`.
+
+### Changed
+- Release programs no longer contain the user folder of the PC that built them. Packaging stops if one is found.
+
+### Fixed
+- Code that only names the folders of saved passwords, crypto wallets and keys now gives a warning and is no longer quarantined. Security tools have to name them, and cloning Dwarpal's own code put six of its files in quarantine. Code that also uses the network, starts programs or hides what it does is still blocked.
+- `dwarpal runguard status` no longer lists projects whose folder was deleted. Projects on an unplugged drive stay in the list.
+
 ## [0.6.2] - 2026-12-24
 
 ### Added
