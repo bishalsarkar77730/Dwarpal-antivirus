@@ -167,6 +167,7 @@ const NET_SINKS: &[Sink] = &[
     sink(r"\bProcessStartInfo\b", Place::Anywhere, Policy::Command, Act::Command),
     sink(r"\|>\s*(?:\w+\.){0,4}Process\.Start\b", Place::Anywhere, Policy::Receiver, Act::Command),
     sink_if(r"\bFileName\s*=", Place::Anywhere, Policy::Assign, Act::Command, "ProcessStartInfo"),
+    sink_if(r"\bArguments\s*=", Place::Anywhere, Policy::Assign, Act::Command, "ProcessStartInfo"),
     sink(r"\bCSharpScript\.\w+", Place::Anywhere, Policy::First, Act::Code),
     sink(r"\bAddScript\b", Place::Anywhere, Policy::First, Act::Code),
 ];
@@ -2331,6 +2332,26 @@ mod tests {
                 "class A { void a() {\n var name = Encoding.UTF8.GetString(<N6>(X));\n attachment.FileName = name;\n } }",
                 "class A { void a() {\n var t = JsonSerializer.Deserialize<Token>(<N6>(X));\n <PS>(t.Url);\n } }",
                 "class A {\n int x = 1;<SP>int y = 2;\n}",
+            ],
+        );
+    }
+
+    #[test]
+    fn dotnet_decoded_arguments_are_run() {
+        bad(
+            "a.cs",
+            &[
+                "class A { void a() {\n var c = Encoding.UTF8.GetString(<N6>(X));\n var info = new ProcessStartInfo(\"tool.exe\");\n info.Arguments = c;\n } }",
+                "class A { void a() {\n var c = Encoding.UTF8.GetString(<N6>(X));\n var info = new ProcessStartInfo { FileName = \"tool.exe\", Arguments = c };\n } }",
+                "class A { void a() {\n ProcessStartInfo info = Make();\n info.Arguments = \"/c \" + Encoding.UTF8.GetString(<N6>(X));\n } }",
+            ],
+        );
+        good(
+            "a.cs",
+            &[
+                "class A { void a() {\n var c = Encoding.UTF8.GetString(<N6>(X));\n Log(c);\n var info = new ProcessStartInfo(\"git\");\n info.Arguments = \"status\";\n } }",
+                "class A { void a() {\n var c = Encoding.UTF8.GetString(<N6>(X));\n request.Arguments = c;\n } }",
+                "class A { bool a(ProcessStartInfo info) {\n var c = Encoding.UTF8.GetString(<N6>(X));\n return info.Arguments == c;\n } }",
             ],
         );
     }
