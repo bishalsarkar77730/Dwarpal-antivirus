@@ -61,7 +61,7 @@ This produces `dist\DwarpalSetup-<version>.exe`. [CONTRIBUTING.md](CONTRIBUTING.
 
 **The versions released so far were built without an update source, so they don't look for new versions.** Watch this repository's releases and run the newer installer over the old one; it keeps every setting. The rest of this section describes builds that have an update source.
 
-The app checks GitHub Releases once a day (switch it off under Protection > Updates). It only asks whether a newer version exists. An update is installed only if it carries a valid signature from the Dwarpal update key, which is kept offline and never on GitHub, its SHA-256 matches the published `SHA256SUMS.txt` and, for builds with a code-signing certificate, it is signed by the same publisher; it installs in place with one Windows permission prompt and keeps every setting. The detection database updates itself separately. See [docs/RELEASING.md](docs/RELEASING.md) for publishing a release and signing it.
+The app checks GitHub Releases once a day (switch it off under Protection > Updates). It only asks whether a newer version exists. An update is installed only if it carries a valid signature from the Dwarpal update key, which is kept offline and never on GitHub, its SHA-256 matches the published `SHA256SUMS.txt` and, for builds with a code-signing certificate, it is signed by the same publisher; it installs in place with one Windows permission prompt and keeps every setting. The detection database updates itself separately, and new rules and file fingerprints are first tested on normal Windows programs on your PC: ones that flag them are left out, and if many do, the old data stays. See [docs/RELEASING.md](docs/RELEASING.md) for publishing a release and signing it.
 
 ## The app
 
@@ -83,7 +83,7 @@ The tray icon turns red when something needs a look. The window opens only once 
 2. The file is moved to quarantine, scrambled so it can't run.
 3. A Windows notification tells you what was found and where it came from (for example "downloaded from example-site.com"). While you're in a full-screen game, notifications wait until you're done.
 4. The tray icon turns red until you've looked at it in **Activity**.
-5. If it was a false alarm, restore it from **Quarantine** and tick "Trust this file" so Dwarpal leaves that exact file alone.
+5. If it was a false alarm, restore it from **Quarantine** and tick "Trust this file" so Dwarpal leaves that exact file alone. **Report false alarm** writes a short report you can post on GitHub, so it gets fixed for everyone. Nothing is sent by itself.
 
 Damaged protected files are restored automatically, and DNS, hosts-file and firewall tampering is undone the moment it happens.
 
@@ -99,7 +99,7 @@ Damaged protected files are restored automatically, and DNS, hosts-file and fire
 | **Microsoft Defender second opinion** | New programs, scripts and archives are also checked locally with the Defender engine built into Windows (`MpCmdRun.exe`). Nothing is uploaded. |
 | **Real-time protection** | Watches Downloads, browser download folders (Chrome, Edge, Brave, Opera, Vivaldi, Firefox) and any folder you add. Files are scanned once they stop changing; half-finished downloads are skipped. Archives (zip, wheel, tar.gz, crate) are opened and each member is checked. |
 | **Web Shield** | Blocks around 18,000 known malware and phishing sites for every browser and app through the hosts file, using public blocklists downloaded to your PC. Files downloaded from a listed site are stopped. If malware redirects banking, Microsoft, Google, GitHub, npm or antivirus sites through the hosts file, Dwarpal removes the redirect. |
-| **Quarantine** | Scrambled storage with metadata. Restores are hash-checked. |
+| **Quarantine** | Scrambled storage with metadata. Restores are hash-checked. A false alarm report can be written for each file, without the file or your name in it; you decide whether to post it. |
 | **File self-healing** | Protected folders are snapshotted into a content-addressed vault. Any file that is modified, encrypted, replaced or deleted is restored. The vault can live on a spare drive you choose, locked so ordinary programs can only read it. |
 | **Behaviour monitor** | Watches every new program. Ransomware preparing an attack (wiping restore copies, disabling boot repair, deleting backups) is stopped at once; documents, PDFs and browsers starting script tools, encoded PowerShell with download cradles, abused Windows tools (certutil, mshta, regsvr32, rundll32, bitsadmin) and fake system processes are stopped or reported. New unsigned programs from Downloads, Temp or a USB drive are paused, scanned and only then allowed to run. Games and anti-cheat are never touched. Needs the Windows service. |
 | **Restore points** | The service takes a daily Windows shadow copy of your drives, keeps the newest seven and restores single files or folders from them. After a ransomware incident, files the vault doesn't hold are offered from the last copy taken before the attack. Turns on System Protection if it's off. |
@@ -107,7 +107,7 @@ Damaged protected files are restored automatically, and DNS, hosts-file and fire
 | **Stealer protection** | Browser passwords and cookies, crypto wallets, Telegram and Discord sessions, SSH keys and cloud and package-manager credentials are audited with Windows object-access auditing. An unknown or unsigned program reading them is stopped and you're told exactly what to change. Needs the Windows service. |
 | **Trap passwords** | A few hidden fake logins, a fake password list and a fake wallet are kept where password stealers look. They are made up on your PC and hold nothing real. An unknown program that opens one is stopped; backup, sync, search, antivirus, editors and Git are left alone. A trap is never put in a folder that already exists, and moves out if you start using its folder. Works together with stealer protection. |
 | **Startup programs** | Run keys, Startup folders, scheduled tasks, services, Winlogon and debugger hijacks are watched. A malicious new entry is removed and its program quarantined; unknown ones are reported with their signer. |
-| **USB protection** | New pen drives and USB disks are scanned at low priority. The shortcut virus, autorun.inf launchers and disguised programs are removed, and the folders the worm hid are made visible again. |
+| **USB protection** | New pen drives and USB disks are scanned at low priority. The shortcut virus, autorun.inf launchers and disguised programs are removed, and the folders the worm hid are made visible again. Windows installation drives are left alone, and a program signed by its maker only gives a warning. |
 | **Fake keyboard alert** | Some USB sticks pretend to be a keyboard and type commands. When an unknown keyboard is connected you get one calm notice; a keyboard with a storage drive inside, a programmable board, or a command window opening seconds after it was plugged in gives a warning. Nothing you type is recorded and no device is switched off. |
 | **Wi-Fi and router check** | When the network changes, it checks how the Wi-Fi is protected (none, WEP, WPA, WPA2, WPA3) and compares the router and its DNS servers with last time. A DNS server Dwarpal doesn't know gives a warning; a new router only a note. Nothing is scanned or sent, and network names are only stored as a hash. |
 | **Camera and microphone** | A warning when an unknown or unsigned app starts using the camera or microphone. |
@@ -129,6 +129,7 @@ Damaged protected files are restored automatically, and DNS, hosts-file and fire
 | **Panic button** | One click cuts the PC off the internet and home network, makes a restore point and lists what started in the last 30 minutes. The internet comes back with one click, after a time limit (60 minutes by default), when protection stops, or through a Windows timer if Dwarpal is gone. |
 | **Self-healing firewall** | Manages Windows Firewall in layers, repairs tampering instantly and escalates to a stricter layer when attacked. |
 | **DNS guard** | A small resolver on your PC that blocks malware, phishing and look-alike scam domains for every app, with the real DNS kept as a fallback so the internet never breaks. Off by default. |
+| **Crash log** | If a part of Dwarpal crashes, the reason is kept in the data folder on your PC. **Settings > Report a problem** turns it into a report you can check and post yourself. |
 | **Protection watchdog** | The tray warns and restarts protection if it stops unexpectedly, and raises an alert if Defender's real-time or tamper protection is turned off. |
 | **Settings lock** | An optional PIN or password asked before protection is turned off or weakened: pausing it, switching shields off, adding exclusions or trusted files, restoring from quarantine. Turning protection on never asks. Wrong tries make you wait longer, even after a restart. Off by default. |
 | **Weekly summary** | One quiet notification a week and a summary on the Activity page: files checked, threats, blocked sites and scripts, the last full scan and what needs attention. Built only from records on your PC. |
@@ -159,7 +160,7 @@ dwarpal init
 dwarpal scan <PATH>... [--quarantine] | --at-restart [--yes]
 dwarpal protect add|remove|list|rebaseline
 dwarpal heal
-dwarpal quarantine list | restore <ID> [--force] [--trust] | delete <ID>
+dwarpal quarantine list | restore <ID> [--force] [--trust] | report <ID> | delete <ID>
 dwarpal watch add|remove|list
 dwarpal sig info | add-hash <FILE> | add-pattern <TEXT> --name <NAME>
 dwarpal dev scan [PATH] [--quarantine] [--offline] [--json]
@@ -204,6 +205,7 @@ dwarpal service install | uninstall | status
 dwarpal lock status [--json] | set | change | off | reset
 dwarpal password check [--agree]
 dwarpal weekly [--json]
+dwarpal report
 dwarpal config show | apply <FILE>
 dwarpal autostart enable|disable|status
 dwarpal alerts [-n N] [--clear]

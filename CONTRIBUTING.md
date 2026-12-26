@@ -6,7 +6,7 @@ Thanks for helping. Dwarpal is a free, open-source antivirus for Windows, and it
 
 ## Ways to help
 
-- **Report a false alarm.** Open an issue with the name of the rule, the file name, where the file comes from and its SHA-256. Don't attach the file.
+- **Report a false alarm.** Click **Report false alarm** next to the file in Quarantine, check the text and post it as an issue, with where the file comes from. Don't attach the file.
 - **Report something Dwarpal missed.** Describe what it does and give its SHA-256. Never upload malware to this repository, in an issue, a pull request or a test.
 - **Pick an issue.** Ones labelled [good first issue](https://github.com/bishalsarkar77730/Dwarpal-antivirus/labels/good%20first%20issue) are small and say which files to look at. Leave a comment so two people don't do the same work.
 - **Review the design.** The scan sandbox, the Windows service, the update signature and the run guard are the parts where a second pair of eyes helps most.

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.6.4] - 2026-12-26
+
+### Added
+- **Report false alarm** in Quarantine: writes a short report with the detection name and the file's fingerprint, without the file, its name or yours. Nothing is sent. You can copy it and post it on GitHub yourself. In a terminal: `dwarpal quarantine report <ID>`.
+- **Report a problem** in Settings, and `dwarpal report`: the same for crashes and other problems.
+- **Crash log**: when a part of Dwarpal crashes, the reason is written to `logs\crashes.jsonl` in the data folder. It stays on your PC.
+- **New detection data is tested before it is used**: new YARA rules and file fingerprints are first checked against normal Windows programs, browsers and developer tools on your PC. The few that flag one are left out. If many do, the update is refused and the old data stays.
+
+### Fixed
+- USB drives with the Windows installer are no longer treated as infected when their `autorun.inf` has a part for each processor type.
+- A USB drive whose `autorun.inf` starts a program with a valid signature from its maker now gives a warning, and nothing on it is removed. Unsigned programs, hidden ones and ones that load another file from the drive are still removed.
+- All start commands in an `autorun.inf` are checked, not only the first one.
+
 ## [0.6.3] - 2026-12-26
 
 ### Added
