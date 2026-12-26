@@ -232,7 +232,16 @@ pub fn summarize(p: &Project) -> Summary {
 }
 
 pub fn load_summary(home: &Home) -> Vec<Summary> {
-    util::read_json(&summary_path(home)).unwrap_or_default()
+    let mut list: Vec<Summary> = util::read_json(&summary_path(home)).unwrap_or_default();
+    let mut drives = HashMap::new();
+    list.retain(|s| !deleted(Path::new(&s.root), &mut drives));
+    list
+}
+
+fn deleted(root: &Path, drives: &mut HashMap<PathBuf, bool>) -> bool {
+    let Some(drive) = root.ancestors().last() else { return false };
+    let connected = *drives.entry(drive.to_path_buf()).or_insert_with(|| drive.try_exists().unwrap_or(false));
+    connected && matches!(root.try_exists(), Ok(false))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -540,12 +549,37 @@ mod tests {
         let bp = back.projects.values().next().unwrap();
         assert_eq!(bp.files["src/a.js"], Entry(5, 9, 2));
         assert_eq!(bp.findings[0].file, "src/a.js");
-        assert_eq!(load_summary(&home)[0].critical, 1);
+        assert_eq!(summarize(bp).critical, 1);
         assert_eq!(back.project_of(Path::new(r"c:\CODE\app\src\a.js")).as_deref(), Some(r"c:\code\app"));
         assert!(back.project_of(Path::new(r"c:\code\application\x.js")).is_none());
         let mut back = back;
         assert_eq!(back.forget(Path::new(r"C:\code")), 1);
         assert!(back.projects.is_empty());
+    }
+
+    #[test]
+    fn the_list_leaves_out_deleted_folders_but_keeps_unplugged_drives() {
+        let d = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(d.path().join("home"))).unwrap();
+        let (kept, gone) = (d.path().join("kept"), d.path().join("gone"));
+        let mut roots = vec![kept.clone(), gone.clone()];
+        for r in &roots {
+            std::fs::create_dir_all(r).unwrap();
+        }
+        let unplugged = ('D'..='Z').rev().map(|c| PathBuf::from(format!("{c}:\\"))).find(|p| !p.exists());
+        let away = unplugged.filter(|_| cfg!(windows)).map(|p| p.join("code").join("app"));
+        roots.extend(away.clone());
+        let mut idx = Index::default();
+        for r in &roots {
+            idx.projects.insert(key(r), Project::new(r));
+        }
+        idx.save(&home).unwrap();
+        let listed = || -> HashSet<String> { load_summary(&home).iter().map(|s| key(Path::new(&s.root))).collect() };
+        assert_eq!(listed(), roots.iter().map(|r| key(r)).collect());
+        std::fs::remove_dir_all(&gone).unwrap();
+        let left: HashSet<String> = [Some(kept), away].iter().flatten().map(|r| key(r)).collect();
+        assert_eq!(listed(), left);
+        assert_eq!(Index::load(&home).projects.len(), roots.len());
     }
 
     #[test]
