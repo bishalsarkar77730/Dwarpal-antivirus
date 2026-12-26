@@ -7,6 +7,9 @@ pub const MANIFESTS: &[&str] = &[
     "package.json",
     "pyproject.toml",
     "setup.py",
+    "requirements.txt",
+    "Pipfile",
+    "manage.py",
     "Cargo.toml",
     "go.mod",
     "pom.xml",
@@ -242,6 +245,22 @@ mod tests {
         fs::write(dotnet.join("Api.csproj"), "<Project/>").unwrap();
         assert!(same_dir(&find_root(&dotnet, &stops).unwrap(), &dotnet));
         assert!(find_root(Path::new("C:\\"), &stops).is_none());
+    }
+
+    #[test]
+    fn python_folders_are_projects_with_any_one_of_their_files() {
+        for name in ["requirements.txt", "Pipfile", "manage.py"] {
+            let d = tempfile::tempdir().unwrap();
+            let home = d.path().join("home");
+            let app = home.join("app");
+            let inner = app.join("jobs");
+            fs::create_dir_all(&inner).unwrap();
+            let stops = vec![home.clone()];
+            assert!(find_root(&inner, &stops).is_none(), "{name}");
+            fs::write(app.join(name), "").unwrap();
+            assert!(same_dir(&find_root(&inner, &stops).unwrap(), &app), "{name}");
+            assert!(same_dir(&find_root(&app, &stops).unwrap(), &app), "{name}");
+        }
     }
 
     #[test]
