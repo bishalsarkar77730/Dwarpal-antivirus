@@ -1331,8 +1331,12 @@ mod tests {
             noise(24, 52, ALNUM)
         );
         assert!(hits("slack-webhook", "notify.py", &format!("url = \"{slack}\"\n")));
-        let discord =
-            format!("https://discord.com/api/webhooks/{}/{}", noise(18, 53, "0123456789"), noise(68, 54, URLSAFE));
+        let discord = format!(
+            "https://{}/api/webhooks/{}/{}",
+            "discord.com",
+            noise(18, 53, "0123456789"),
+            noise(68, 54, URLSAFE)
+        );
         assert!(hits("discord-webhook", "notify.py", &format!("url = \"{discord}\"\n")));
     }
 

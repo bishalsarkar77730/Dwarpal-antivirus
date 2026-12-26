@@ -23,7 +23,7 @@ cd Dwarpal-antivirus
 cargo build --workspace
 ```
 
-**If Dwarpal is installed on your PC,** its clone check currently flags some of its own source files, because code that guards passwords mentions the same folders as code that steals them. They are moved to quarantine and the build fails with "file not found for module". Restore them on the Quarantine page and tick **Trust this file**.
+**If Dwarpal 0.6.2 or older is installed on your PC,** its clone check flags some of its own source files, because code that guards passwords mentions the same folders as code that steals them. They are moved to quarantine and the build fails with "file not found for module". Install a newer version, or restore them on the Quarantine page and tick **Trust this file**.
 
 To build the installer, add the 32-bit target once and run the packaging script:
 

@@ -474,7 +474,7 @@ mod tests {
         assert_eq!(cleaned.files.len(), 1);
 
         let mut st = ArmState::default();
-        st.entries.insert("a".into(), ArmedEntry { path: docs.join("Login Data"), ..ArmedEntry::default() });
+        st.entries.insert("a".into(), ArmedEntry { path: docs.join("logins.db"), ..ArmedEntry::default() });
         st.entries.insert("b".into(), ArmedEntry { path: windir.join("System32"), ..ArmedEntry::default() });
         let raw = serde_json::to_vec(&st).unwrap();
         let kept: ArmState =

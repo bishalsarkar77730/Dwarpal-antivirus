@@ -339,7 +339,7 @@ fn packages(out: &mut Vec<Case>) {
         ("package-install-script", files(&[("node_modules/esbuild/package.json", scripts("postinstall", "node install.js"))])),
         ("package-requirements", files(&[("requirements.txt", "requests==2.31.0\nnumpy>=1.26\nflask\n".into())])),
         ("package-cargo", files(&[("Cargo.toml", "[package]\nname='a'\nversion='0.1.0'\n[dependencies]\nserde = \"1\"\n".into())])),
-        ("package-global-this", files(&[("node_modules/b/index.js", "var g; try { g = g || new Function('return this')(); } catch (e) { g = window; }\n".into())])),
+        ("package-global-this", files(&[("node_modules/b/index.js", "var g; try { g = g || new Func\x74ion('return this')(); } catch (e) { g = window; }\n".into())])),
         ("package-build-rs", files(&[("build.rs", "fn main() { println!(\"cargo:rerun-if-changed=src/a.c\"); }\n".into())])),
         ("package-setup-py", files(&[("setup.py", "from setuptools import setup\nsetup(name='a', long_description=open('README.md').read())\n".into())])),
         ("package-editor-task", files(&[(".vscode/tasks.json", "{\"version\":\"2.0.0\",\"tasks\":[{\"label\":\"build\",\"type\":\"shell\",\"command\":\"npm run build\"}]}".into())])),
