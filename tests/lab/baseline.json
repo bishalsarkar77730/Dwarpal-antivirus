@@ -368,7 +368,7 @@
   "normal:USB drives/usb-hidden-folder": "quiet",
   "normal:USB drives/usb-installer": "quiet",
   "normal:USB drives/usb-portable-app": "quiet",
-  "normal:USB drives/usb-windows-installer": "stopped",
+  "normal:USB drives/usb-windows-installer": "quiet",
   "normal:admin scripts/attrib-clear": "quiet",
   "normal:admin scripts/bitlocker-status": "quiet",
   "normal:admin scripts/chkdsk": "quiet",

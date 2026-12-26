@@ -39,6 +39,7 @@ pub struct Copy {
 pub enum UsbItem {
     Folder(&'static str, bool),
     File(&'static str, &'static [u8], bool),
+    Windows(&'static str, &'static str),
     Shortcut(&'static str, &'static str, &'static str),
 }
 
@@ -395,8 +396,13 @@ fn usb(out: &mut Vec<Case>) {
         (
             "usb-windows-installer",
             vec![
-                File("autorun.inf", b"[autorun]\r\nopen=setup.exe\r\nicon=setup.exe,0\r\n", false),
-                File("setup.exe", b"MZ test", false),
+                File(
+                    "autorun.inf",
+                    b"[AutoRun.Amd64]\r\nopen=setup.exe\r\nicon=setup.exe,0\r\n[AutoRun]\r\nopen=sources\\SetupError.exe x64\r\n",
+                    false,
+                ),
+                Windows("setup.exe", "explorer.exe"),
+                Windows(r"sources\SetupError.exe", "notepad.exe"),
                 File(r"sources\install.txt", b"x", false),
             ],
         ),

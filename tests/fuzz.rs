@@ -449,7 +449,7 @@ fn command_lines() {
         programs::split_command(&t);
         programs::points_into(&t, Path::new(r"C:\Program Files\A b"));
         programs::launches_browser_with_url(&t);
-        usb::autorun_launch(&format!("[autorun]\nopen={t}"));
+        usb::autorun_launches(&format!("[autorun]\nopen={t}"));
     });
 }
 

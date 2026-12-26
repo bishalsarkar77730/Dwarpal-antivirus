@@ -295,6 +295,10 @@ impl Lab {
                         hide(&p);
                     }
                 }
+                UsbItem::Windows(rel, source) => {
+                    let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+                    fs::copy(windows.join(source), at(rel)).unwrap();
+                }
                 UsbItem::Shortcut(rel, target, args) => {
                     let target = target.replace("{root}", &root.to_string_lossy());
                     fs::write(at(rel), lnk::build::shortcut(&target, args)).unwrap();

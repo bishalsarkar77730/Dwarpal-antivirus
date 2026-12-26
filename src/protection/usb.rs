@@ -6,6 +6,7 @@ use crate::config::{Config, Home};
 use crate::detection::scanner::{Scanner, Verdict};
 use crate::platform::perf::GameDetector;
 use crate::protection::persistence::cmdline::split_args;
+use crate::protection::persistence::trust::{self, Signature};
 use crate::protection::quarantine::Quarantine;
 use crate::util::{read_json, write_json_atomic};
 use anyhow::Result;
@@ -78,6 +79,19 @@ const LAUNCHERS: &[&str] = &[
     "conhost.exe",
     "msiexec.exe",
 ];
+const WINDOWS_MEDIA: &[&str] = &[
+    r"setup.exe",
+    r"sources\setup.exe",
+    r"sources\setuperror.exe",
+    r"x64\setup.exe",
+    r"x64\sources\setup.exe",
+    r"x64\sources\setuperror.exe",
+    r"x86\setup.exe",
+    r"x86\sources\setup.exe",
+    r"x86\sources\setuperror.exe",
+];
+const MAX_LAUNCHES: usize = 16;
+const WINDOWS_MEDIA_ARGS: &[&str] = &["x64", "x86", "amd64", "arm64"];
 const SYSTEM_DIRS: &[&str] =
     &["system volume information", "$recycle.bin", ".trashes", ".spotlight-v100", ".fseventsd", ".temporaryitems"];
 
@@ -372,12 +386,14 @@ pub fn shortcut_threat(shortcut: &lnk::Shortcut, root: &Path, link: &Path) -> Op
         .then(|| format!("shortcut runs a hidden program stored on the drive ({target})"))
 }
 
-pub fn autorun_launch(text: &str) -> Option<String> {
+pub fn autorun_launches(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
     let mut in_section = false;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
-            in_section = line.eq_ignore_ascii_case("[autorun]");
+            let name = line.to_ascii_lowercase();
+            in_section = name.starts_with("[autorun]") || name.starts_with("[autorun.");
             continue;
         }
         if !in_section {
@@ -388,11 +404,11 @@ pub fn autorun_launch(text: &str) -> Option<String> {
         let value = value.trim();
         let launches =
             key == "open" || key == "shellexecute" || (key.starts_with("shell\\") && key.ends_with("\\command"));
-        if launches && !value.is_empty() {
-            return Some(value.to_string());
+        if launches && !value.is_empty() && !out.iter().any(|v| v == value) {
+            out.push(value.to_string());
         }
     }
-    None
+    out
 }
 
 fn read_text(path: &Path, cap: u64) -> String {
@@ -413,6 +429,7 @@ struct Plan {
     findings: Vec<Finding>,
     seen: HashSet<PathBuf>,
     victims: HashSet<String>,
+    notes: Vec<(PathBuf, String)>,
 }
 
 impl Plan {
@@ -423,19 +440,100 @@ impl Plan {
     }
 }
 
-fn windows_setup(root: &Path, cmd: &str) -> bool {
-    let setup = root.join("setup.exe");
-    let name = cmd.trim().trim_matches('"').trim_start_matches(".\\").to_lowercase();
-    name == "setup.exe"
-        && drives::attributes(&setup) & HIDDEN == 0
-        && matches!(
-            crate::protection::persistence::trust::verify(&setup),
-            crate::protection::persistence::trust::Signature::Signed { signer, .. }
-                if signer.to_lowercase().starts_with("microsoft ")
-        )
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Launch {
+    WindowsSetup,
+    MissingSetup,
+    Signed(String),
+    Threat,
 }
 
-fn inspect_root(root: &Path, plan: &mut Plan) {
+fn has_neighbour(dir: &Path, wanted: &dyn Fn(&Path) -> bool) -> bool {
+    fs::read_dir(dir).is_ok_and(|rd| rd.flatten().any(|e| wanted(&e.path())))
+}
+
+fn names_a_file(arg: &str, places: [&Path; 2]) -> bool {
+    let bare = arg.trim_start_matches(['/', '-', '@']);
+    let value = bare.split_once(['=', ':']).map_or(bare, |(_, v)| v);
+    [arg, bare, value]
+        .iter()
+        .map(|t| clean_token(t))
+        .any(|t| !t.is_empty() && places.iter().any(|p| p.join(&t).is_file()))
+}
+
+fn judge_launch(root: &Path, cmd: &str, verify: &dyn Fn(&Path) -> Signature) -> Launch {
+    let args = split_args(cmd);
+    let Some((first, rest)) = args.split_first() else { return Launch::Threat };
+    let rel = first.replace('/', "\\").to_lowercase();
+    let rel = rel.trim_start_matches(".\\").trim_start_matches('\\');
+    let odd = rel.contains([':', '%', '*', '?']) || rel.split('\\').any(|p| p.is_empty() || p == "..");
+    if odd || !rel.ends_with(".exe") {
+        return Launch::Threat;
+    }
+    let program = rel.split('\\').fold(root.to_path_buf(), |p, part| p.join(part));
+    let media = WINDOWS_MEDIA.contains(&rel)
+        && rest.iter().all(|a| WINDOWS_MEDIA_ARGS.contains(&a.to_ascii_lowercase().as_str()));
+    if !program.is_file() {
+        return if media { Launch::MissingSetup } else { Launch::Threat };
+    }
+    let dir = program.parent().unwrap_or(root);
+    if hidden_on_drive(&program, root)
+        || has_neighbour(dir, &|p| is_program(p) && drives::attributes(p) & HIDDEN != 0)
+        || rest.iter().any(|a| names_a_file(a, [root, dir]))
+    {
+        return Launch::Threat;
+    }
+    let Signature::Signed { signer, .. } = verify(&program) else { return Launch::Threat };
+    let microsoft = signer.to_lowercase().starts_with("microsoft ");
+    match (microsoft, media) {
+        (true, true) if dir == root && has_neighbour(root, &|p| ext_of(p) == "dll") => Launch::Signed(signer),
+        (true, true) => Launch::WindowsSetup,
+        (true, false) => Launch::Threat,
+        (false, _) if signer.trim().is_empty() => Launch::Threat,
+        (false, _) => Launch::Signed(signer),
+    }
+}
+
+fn inspect_autorun(root: &Path, path: &Path, plan: &mut Plan, verify: &dyn Fn(&Path) -> Signature) {
+    let launches = autorun_launches(&read_text(path, 64 * 1024));
+    let too_many = launches.len() > MAX_LAUNCHES;
+    let judged: Vec<(String, Launch)> = launches
+        .into_iter()
+        .take(MAX_LAUNCHES)
+        .map(|cmd| {
+            let verdict = if too_many { Launch::Threat } else { judge_launch(root, &cmd, verify) };
+            (cmd, verdict)
+        })
+        .collect();
+    let windows = judged.iter().any(|(_, l)| *l == Launch::WindowsSetup);
+    for (cmd, verdict) in &judged {
+        let bad = *verdict == Launch::Threat || (*verdict == Launch::MissingSetup && !windows);
+        if !bad {
+            continue;
+        }
+        plan.add(path.to_path_buf(), Kind::Autorun, format!("autorun.inf launches {cmd}"));
+        for c in split_args(cmd) {
+            let c = clean_token(&c);
+            if c.is_empty() || c.contains(':') {
+                continue;
+            }
+            let p = root.join(&c);
+            if p.is_file() {
+                plan.add(p, Kind::Payload, "program started by autorun.inf".into());
+            }
+        }
+    }
+    if let Some((cmd, signer)) = judged.iter().find_map(|(cmd, l)| match l {
+        Launch::Signed(signer) => Some((cmd, signer)),
+        _ => None,
+    }) {
+        let note =
+            format!("autorun.inf starts {cmd}, a program signed by {signer}; open it only if you trust this drive");
+        plan.notes.push((path.to_path_buf(), note));
+    }
+}
+
+fn inspect_root(root: &Path, plan: &mut Plan, verify: &dyn Fn(&Path) -> Signature) {
     let Ok(rd) = fs::read_dir(root) else { return };
     for e in rd.flatten() {
         let path = e.path();
@@ -445,22 +543,7 @@ fn inspect_root(root: &Path, plan: &mut Plan) {
             continue;
         }
         if name == "autorun.inf" {
-            if let Some(cmd) = autorun_launch(&read_text(&path, 64 * 1024)) {
-                if windows_setup(root, &cmd) {
-                    continue;
-                }
-                plan.add(path.clone(), Kind::Autorun, format!("autorun.inf launches {cmd}"));
-                for c in split_args(&cmd) {
-                    let c = clean_token(&c);
-                    if c.is_empty() || c.contains(':') {
-                        continue;
-                    }
-                    let p = root.join(&c);
-                    if p.is_file() {
-                        plan.add(p, Kind::Payload, "program started by autorun.inf".into());
-                    }
-                }
-            }
+            inspect_autorun(root, &path, plan, verify);
             continue;
         }
         if ext_of(&path) == "lnk" {
@@ -530,7 +613,7 @@ pub fn scan(
     let scanner = Scanner::new(home, cfg)?;
     let mut report = Report { root: root.to_path_buf(), name: display_name(root), ..Default::default() };
     let mut plan = Plan::default();
-    inspect_root(root, &mut plan);
+    inspect_root(root, &mut plan, &trust::verify);
     report.shortcut_virus = plan.findings.iter().any(|f| f.kind == Kind::Shortcut);
 
     let max_bytes = cfg.usb.max_total_mb.saturating_mul(1024 * 1024);
@@ -576,6 +659,10 @@ pub fn scan(
             Ok(Verdict::Clean) => {}
             Err(e) => debug!("usb: could not scan {}: {e:#}", path.display()),
         }
+    }
+
+    for (path, note) in std::mem::take(&mut plan.notes) {
+        plan.add(path, Kind::Suspicious, note);
     }
 
     let folders = if report.shortcut_virus { hidden_folders(root, &plan.victims) } else { vec![] };
@@ -915,14 +1002,92 @@ mod tests {
 
     #[test]
     fn autorun_parsing_and_disguise_rules() {
-        assert_eq!(autorun_launch("[autorun]\nshell\\open\\command=x.exe\n").as_deref(), Some("x.exe"));
-        assert_eq!(autorun_launch("[autorun]\nicon=a.ico\nlabel=My Drive\n"), None);
-        assert_eq!(autorun_launch("[other]\nopen=x.exe\n"), None);
+        assert_eq!(autorun_launches("[autorun]\nshell\\open\\command=x.exe\n"), ["x.exe"]);
+        assert!(autorun_launches("[autorun]\nicon=a.ico\nlabel=My Drive\n").is_empty());
+        assert!(autorun_launches("[other]\nopen=x.exe\n").is_empty());
+        assert!(autorun_launches("[autorunner]\nopen=x.exe\n").is_empty());
+        let both = "[AutoRun.Amd64]\nopen=setup.exe\nicon=setup.exe,0\n[AutoRun]\nopen=sources\\SetupError.exe x64\n";
+        assert_eq!(autorun_launches(both), ["setup.exe", r"sources\SetupError.exe x64"]);
         assert!(disguised(Path::new(r"X:\invoice.pdf .exe")).is_some());
         assert!(disguised(Path::new(r"X:\New Folder.exe")).is_some());
         assert!(disguised(Path::new(r"X:\setup.exe")).is_none());
         assert!(disguised(Path::new(r"X:\notes.txt")).is_none());
         assert_eq!(display_name(Path::new(r"E:\")), "USB drive E:");
+    }
+
+    fn by(signer: &str) -> impl Fn(&Path) -> Signature + '_ {
+        move |p| match p.is_file() {
+            true => Signature::Signed { signer: signer.into(), catalog: false },
+            false => Signature::Missing,
+        }
+    }
+
+    fn judged(root: &Path, verify: &dyn Fn(&Path) -> Signature) -> Vec<(Kind, String)> {
+        let mut plan = Plan::default();
+        inspect_root(root, &mut plan, verify);
+        let mut out: Vec<_> = plan.findings.iter().map(|f| (f.kind, lower_name(&f.path))).collect();
+        out.extend(plan.notes.iter().map(|(p, _)| (Kind::Suspicious, lower_name(p))));
+        out
+    }
+
+    const WINDOWS_AUTORUN: &str =
+        "[AutoRun.Amd64]\r\nopen=setup.exe\r\nicon=setup.exe,0\r\n\r\n[AutoRun]\r\nopen=sources\\SetupError.exe x64\r\nicon=sources\\SetupError.exe,0\r\n";
+    const MICROSOFT: &str = "Microsoft Corporation";
+
+    #[test]
+    fn windows_installation_media_is_left_alone() {
+        let (_dir, _home, root) = layout();
+        fs::create_dir_all(root.join("sources")).unwrap();
+        fs::write(root.join("autorun.inf"), WINDOWS_AUTORUN).unwrap();
+        fs::write(root.join("setup.exe"), b"MZ setup").unwrap();
+        assert!(judged(&root, &by(MICROSOFT)).is_empty(), "the second program is not on every drive");
+        fs::write(root.join("sources").join("SetupError.exe"), b"MZ error").unwrap();
+        fs::write(root.join("sources").join("setupcore.dll"), b"MZ library").unwrap();
+        assert!(judged(&root, &by(MICROSOFT)).is_empty());
+        assert!(judged(&root, &|_| Signature::Unsigned).contains(&(Kind::Autorun, "autorun.inf".into())));
+        assert!(judged(&root, &|_| Signature::Invalid("changed".into())).contains(&(Kind::Payload, "setup.exe".into())));
+        fs::write(root.join("version.dll"), b"MZ library").unwrap();
+        assert_eq!(judged(&root, &by(MICROSOFT)), [(Kind::Suspicious, "autorun.inf".into())]);
+        fs::remove_file(root.join("setup.exe")).unwrap();
+        fs::remove_file(root.join("sources").join("SetupError.exe")).unwrap();
+        assert!(judged(&root, &by(MICROSOFT)).contains(&(Kind::Autorun, "autorun.inf".into())));
+    }
+
+    #[test]
+    fn signed_programs_on_a_drive_are_mentioned_but_not_removed() {
+        let (_dir, _home, root) = layout();
+        fs::write(root.join("Launch.exe"), b"MZ vendor").unwrap();
+        fs::write(root.join("data.bin"), b"data").unwrap();
+        let with = |text: &str| fs::write(root.join("autorun.inf"), format!("[autorun]\r\n{text}\r\n")).unwrap();
+        let mention = [(Kind::Suspicious, "autorun.inf".to_string())];
+        let vendor = by("Example Storage Ltd");
+        for open in ["open=Launch.exe", "open=.\\Launch.exe /auto", "shell\\run\\command=\"Launch.exe\" -quiet"] {
+            with(open);
+            assert_eq!(judged(&root, &vendor), mention, "{open}");
+        }
+        for open in [
+            "open=Launch.exe data.bin",
+            "open=Launch.exe /load:data.bin",
+            "open=Launch.exe -f=data.bin",
+            "open=missing.exe",
+            "open=..\\Launch.exe",
+            "open=C:\\Launch.exe",
+            "open=run.cmd",
+            "open=Launch.exe\r\nshellexecute=run.cmd",
+        ] {
+            with(open);
+            assert!(judged(&root, &vendor).contains(&(Kind::Autorun, "autorun.inf".into())), "{open}");
+        }
+        let many: Vec<String> = (0..40).map(|i| format!("open=Launch.exe /n{i}")).collect();
+        with(&many.join("\r\n"));
+        assert!(judged(&root, &vendor).contains(&(Kind::Autorun, "autorun.inf".into())));
+        with("open=Launch.exe");
+        assert!(judged(&root, &by(MICROSOFT)).contains(&(Kind::Payload, "launch.exe".into())));
+        assert!(judged(&root, &by("")).contains(&(Kind::Autorun, "autorun.inf".into())));
+        let helper = root.join("helper.dll");
+        fs::write(&helper, b"MZ hidden").unwrap();
+        hide(&helper);
+        assert!(judged(&root, &vendor).contains(&(Kind::Autorun, "autorun.inf".into())));
     }
 
     #[test]
