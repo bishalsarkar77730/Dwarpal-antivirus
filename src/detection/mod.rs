@@ -3,6 +3,7 @@ pub mod defender;
 pub mod feeds;
 pub mod hashdb;
 pub mod inspect;
+pub mod knowngood;
 pub mod location;
 pub mod md5list;
 pub mod offline;

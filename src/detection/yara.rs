@@ -31,6 +31,11 @@ fn only_trims_a_path(data: &[u8]) -> bool {
         && cuts.iter().all(|cut| DRIVE_OR_SLASH.iter().any(|known| cut.starts_with(known)))
 }
 
+fn skipped<'a>(path: &Path, data: &'a [u8]) -> impl Fn(&str) -> bool + 'a {
+    let source = is_script_source(path);
+    move |rule| (source && rule.starts_with(WEB_PAGE_RULES)) || (rule == BATCH_START_RULE && only_trims_a_path(data))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
     pub threat: String,
@@ -116,10 +121,7 @@ impl YaraRules {
     }
 
     pub fn examine(&self, path: &Path, data: &[u8]) -> (Option<Match>, bool) {
-        let source = is_script_source(path);
-        self.examine_except(data, &|rule| {
-            (source && rule.starts_with(WEB_PAGE_RULES)) || (rule == BATCH_START_RULE && only_trims_a_path(data))
-        })
+        self.examine_except(data, &skipped(path, data))
     }
 
     fn examine_except(&self, data: &[u8], skip: &dyn Fn(&str) -> bool) -> (Option<Match>, bool) {
@@ -135,6 +137,20 @@ impl YaraRules {
                 (self.first_threat(partial, skip), true)
             }
         }
+    }
+
+    pub fn sure_rules(&self, path: &Path, data: &[u8]) -> Vec<String> {
+        if data.len() as u64 > self.max_bytes || data.is_empty() {
+            return Vec::new();
+        }
+        let skip = skipped(path, data);
+        let safe = crate::detection::petame::tame(data);
+        let result = match self.scanner.scan_mem(&safe) {
+            Ok(r) => r,
+            Err((_, partial)) => partial,
+        };
+        let sure = result.rules.into_iter().filter(|r| r.matched && !skip(r.name) && self.is_sure(r.metadatas));
+        sure.map(|r| r.name.to_string()).collect()
     }
 
     fn is_sure(&self, metadatas: &[boreal::Metadata]) -> bool {

@@ -1,6 +1,7 @@
 use crate::config::{Config, Home};
 use crate::detection::bazaar;
 use crate::detection::hashdb::{self, Entry, HashDb};
+use crate::detection::knowngood::{self, Sample};
 use crate::detection::location::{self, dir_size, NEEDED_BYTES};
 use crate::detection::md5list::{self, Md5List};
 use crate::detection::sandbox::{self, Content};
@@ -359,6 +360,10 @@ fn file_intact(dir: &Path, rec: &FileRecord, name: &str) -> bool {
     let path = dir.join(name);
     fs::metadata(&path).is_ok_and(|m| m.len() == rec.size)
         && sha256_file(&path).is_ok_and(|s| s.eq_ignore_ascii_case(&rec.sha256))
+}
+
+fn file_on_record(dir: &Path, manifest: &DbManifest, name: &str) -> bool {
+    manifest.files.get(name).is_some_and(|rec| file_intact(dir, rec, name))
 }
 
 #[derive(Debug, Clone)]
@@ -780,10 +785,11 @@ fn update_hashes(
     dir: &Path,
     cfg: &DetectionConfig,
     manifest: &mut DbManifest,
+    good: &[Sample],
     progress: &mut dyn FnMut(&str),
 ) -> Result<Option<HashOutcome>> {
     let key = cfg.abuse_ch_auth_key.trim();
-    let existing: Option<Vec<Entry>> =
+    let mut existing: Option<Vec<Entry>> =
         verified_read(dir, manifest, HASHES_FILE).and_then(|d| hashdb::decode_entries(&d).ok());
     let had = existing.as_ref().map_or(0, Vec::len);
     let now = unix_now();
@@ -871,6 +877,10 @@ fn update_hashes(
         return Ok(None);
     }
     let advisory_changed = more_from_abuse_ch(dir, cfg, key, manifest, &mut sources, &mut fresh, progress);
+    if let Some(note) = knowngood::vet_hashes(&mut fresh, existing.as_mut(), good)? {
+        log::warn!("detection update: {note}");
+        sources.push(note);
+    }
     let mut merged = if full { Vec::new() } else { existing.unwrap_or_default() };
     let before = merged.len();
     merged.extend(fresh);
@@ -913,6 +923,7 @@ struct YaraOutcome {
     release: Option<String>,
     changed: bool,
     repos: Vec<RepoInfo>,
+    note: Option<String>,
 }
 
 fn extract_rules(zip_bytes: &[u8]) -> Result<String> {
@@ -932,6 +943,7 @@ fn update_yara(
     dir: &Path,
     cfg: &DetectionConfig,
     manifest: &mut DbManifest,
+    good_files: &[Sample],
     progress: &mut dyn FnMut(&str),
 ) -> Result<YaraOutcome> {
     meter_step("rules");
@@ -954,8 +966,14 @@ fn update_yara(
     ));
     let (good, rejected) = yara::validate(&pack.imports, &pack.rules);
     let chosen: Vec<&yarapack::RuleChunk> = good.iter().map(|i| &pack.rules[*i]).collect();
+    let compiled = YaraRules::compile(&yarapack::render(&pack.imports, &chosen))?;
+    progress(&format!("  testing the new rules on {} normal Windows programs", good_files.len()));
+    let have_old = file_on_record(dir, manifest, RULES_FILE);
+    let (compiled, chosen, note) = knowngood::vet_rules(compiled, &pack.imports, chosen, good_files, have_old)?;
+    if let Some(note) = &note {
+        log::warn!("detection update: {note}");
+    }
     let text = yarapack::render(&pack.imports, &chosen);
-    let compiled = YaraRules::compile(&text)?;
     let count = compiled.count();
     if count == 0 {
         bail!("no YARA rules compiled");
@@ -966,7 +984,7 @@ fn update_yara(
         changed |= manifest.files.remove(*name).is_some();
         let _ = fs::remove_file(dir.join(name));
     }
-    Ok(YaraOutcome { rules: count, rejected, release, changed, repos: pack.repos })
+    Ok(YaraOutcome { rules: count, rejected, release, changed, repos: pack.repos, note })
 }
 
 fn require_db_write(home: &Home, dir: &Path) -> Result<()> {
@@ -1005,8 +1023,9 @@ pub fn update(home: &Home, cfg: &DetectionConfig, progress: &mut dyn FnMut(&str)
     let mut report = UpdateReport::default();
     let mut errors = Vec::new();
     let mut succeeded = false;
+    let good = knowngood::samples();
     if cfg.hashes {
-        match update_hashes(&dir, cfg, &mut manifest, progress) {
+        match update_hashes(&dir, cfg, &mut manifest, &good, progress) {
             Ok(Some(o)) => {
                 report.hashes = o.count;
                 report.hashes_added = o.added;
@@ -1028,7 +1047,7 @@ pub fn update(home: &Home, cfg: &DetectionConfig, progress: &mut dyn FnMut(&str)
         }
     }
     if cfg.yara {
-        match update_yara(&dir, cfg, &mut manifest, progress) {
+        match update_yara(&dir, cfg, &mut manifest, &good, progress) {
             Ok(o) => {
                 report.yara_rules = o.rules;
                 report.yara_rejected = o.rejected;
@@ -1039,6 +1058,7 @@ pub fn update(home: &Home, cfg: &DetectionConfig, progress: &mut dyn FnMut(&str)
                 manifest.yara_release = o.release;
                 manifest.yara_repos = o.repos;
                 manifest.yara_unix = unix_now();
+                report.notes.extend(o.note);
             }
             Err(e) => {
                 report.yara_rules = manifest.yara_rules;
