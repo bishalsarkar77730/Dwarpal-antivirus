@@ -290,6 +290,7 @@ pub fn allowed_uri(uri: &str) -> bool {
         "https://cybercrime.gov.in/",
         "https://virusshare.com/hashes",
         "https://sourceforge.net/projects/mantarayforensics/",
+        "https://github.com/bishalsarkar77730/dwarpal-antivirus/issues/new",
     ];
     !lower.contains(['"', ' ', '\n', '\r'])
         && (schemes.iter().any(|s| lower.starts_with(s)) || sites.iter().any(|s| lower.starts_with(s)))
@@ -325,4 +326,20 @@ pub fn launch_as_user(exe: &Path) -> Result<()> {
 pub fn sibling(name: &str) -> Option<PathBuf> {
     let p = std::env::current_exe().ok()?.parent()?.join(name);
     p.is_file().then_some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_known_pages_open_in_the_browser() {
+        let forms = [dwarpal::report::FALSE_ALARM_FORM, dwarpal::report::PROBLEM_FORM];
+        for form in forms {
+            assert!(allowed_uri(&format!("{}{form}", dwarpal::report::NEW_ISSUE)), "{form}");
+        }
+        for uri in ["https://github.com/other/issues/new", "https://example.com/", "file:///C:/a.exe", "C:\\a.exe"] {
+            assert!(!allowed_uri(uri), "{uri}");
+        }
+    }
 }

@@ -4,6 +4,7 @@
 
 pub mod alerts;
 pub mod config;
+pub mod crash;
 pub mod detection;
 pub mod devguard;
 pub mod dns;
@@ -12,6 +13,7 @@ pub mod logging;
 pub mod migrate;
 pub mod platform;
 pub mod protection;
+pub mod report;
 pub mod runtime;
 pub mod util;
 pub mod web;

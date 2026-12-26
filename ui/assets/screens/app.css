@@ -343,6 +343,8 @@ textarea.field { display: block; width: 100%; height: auto; min-height: 92px; pa
 .modal[hidden] { display: none; }
 .dialog { width: min(440px, calc(100vw - 40px)); border-radius: var(--r-lg); background: var(--surface); border: 1px solid var(--stroke-2); box-shadow: 0 24px 60px var(--shadow); animation: pop .18s var(--ease) both; overflow: hidden; }
 .dialog > h2, .dialog > p, .dialog > .check { margin-left: 24px; margin-right: 24px; }
+.dialog.wide { width: min(600px, calc(100vw - 40px)); }
+.dialog .report { width: calc(100% - 48px); height: min(290px, 38vh); min-height: 96px; margin: 14px 24px 10px; resize: none; font: 12px/18px "Cascadia Mono", Consolas, monospace; }
 .dialog > h2 { font: 600 20px/28px "Segoe UI Variable Display", "Segoe UI", sans-serif; margin-top: 22px; margin-bottom: 10px; }
 .dialog > p { color: var(--ink-2); }
 .dialog > .fields { display: grid; gap: 12px; margin: 14px 24px 0; }

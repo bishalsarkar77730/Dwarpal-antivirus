@@ -41,18 +41,22 @@ pub fn run(cli: Cli) -> Result<i32> {
     match command {
         Command::Engine { supervised } => {
             logging::init(&home, "engine", !supervised);
+            dwarpal::crash::watch(&home, "engine");
             stop_on_ctrl_c(&home);
             engine::run(&home, supervised)?;
             Ok(EXIT_OK)
         }
         Command::Guardian { adopt } => {
             logging::init(&home, "guardian", false);
+            dwarpal::crash::watch(&home, "guardian");
             guardian::run(&home, adopt)?;
             Ok(EXIT_OK)
         }
         Command::Start { background } => start(&home, background),
         command => {
             logging::init(&home, "cli", true);
+            let service = matches!(command, Command::Service(super::service::ServiceCmd::Run));
+            dwarpal::crash::watch(&home, if service { "service" } else { "cli" });
             match command {
                 Command::Init => init(&home),
                 Command::Scan { at_restart: true, yes, .. } => scan_at_restart(&home, yes),
@@ -81,6 +85,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                 Command::IdleScan(cmd) => idlescan::run(&home, cmd),
                 Command::Lock(cmd) => super::lock::run(&home, cmd),
                 Command::Password(cmd) => super::password::run(cmd),
+                Command::Report => {
+                    println!("{}", dwarpal::report::problem(&home));
+                    show_where_to_post(dwarpal::report::PROBLEM_FORM);
+                    Ok(EXIT_OK)
+                }
                 Command::Weekly { json } => super::weekly::run(&home, json),
                 Command::Pup(cmd) => pup::run(&home, cmd),
                 Command::Remote(cmd) => remote::run(&home, cmd),
@@ -269,6 +278,13 @@ fn heal(home: &Home) -> Result<i32> {
     Ok(if rep.failed.is_empty() { EXIT_OK } else { EXIT_FAILURE })
 }
 
+fn show_where_to_post(form: &str) {
+    eprintln!(
+        "Nothing was sent. To report it, check the text above and post it at {}{form}",
+        dwarpal::report::NEW_ISSUE
+    );
+}
+
 fn quarantine(home: &Home, cmd: QuarantineCmd) -> Result<i32> {
     let q = Quarantine::new(home);
     match cmd {
@@ -302,6 +318,10 @@ fn quarantine(home: &Home, cmd: QuarantineCmd) -> Result<i32> {
                     e.store.label()
                 );
             }
+        }
+        QuarantineCmd::Report { id } => {
+            println!("{}", dwarpal::report::false_alarm(home, &q.get(&id)?));
+            show_where_to_post(dwarpal::report::FALSE_ALARM_FORM);
         }
         QuarantineCmd::Restore { id, force, trust } => {
             if trust {

@@ -139,6 +139,8 @@ pub enum Command {
     Lock(super::lock::LockCmd),
     #[command(subcommand, about = "Check whether a password has appeared in a known data leak")]
     Password(super::password::PasswordCmd),
+    #[command(about = "Write a problem report with the last crashes; it is only shown, never sent")]
+    Report,
     #[command(about = "Show what Dwarpal did in the last seven days")]
     Weekly {
         #[arg(long, help = "Print the summary as JSON")]
@@ -205,6 +207,8 @@ pub enum QuarantineCmd {
         #[arg(long, help = "Trust this file so it is never detected again")]
         trust: bool,
     },
+    #[command(about = "Write a false alarm report for a quarantined file; it is only shown, never sent")]
+    Report { id: String },
     #[command(about = "Permanently delete a quarantined file")]
     Delete { id: String },
 }

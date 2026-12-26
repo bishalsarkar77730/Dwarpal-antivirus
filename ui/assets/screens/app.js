@@ -36,6 +36,7 @@ const T = {
     "time.today": "Today {time}",
     "time.yesterday": "Yesterday {time}",
     "common.cancel": "Cancel",
+    "common.close": "Close",
     "common.ok": "OK",
     "common.on": "On",
     "common.off": "Off",
@@ -467,6 +468,21 @@ const T = {
     "q.trust": "Trust this file",
     "q.trust.hint": "Without this, Dwarpal will quarantine it again as soon as it's back.",
     "q.restored": "Restored to {path}",
+    "q.report": "Report false alarm",
+
+    "rp.false.title": "Report a false alarm",
+    "rp.false.body": "If this file is safe, this report helps fix the detection for everyone. It has the detection name and the file's fingerprint, but not the file, its name or yours.",
+    "rp.problem": "Report a problem",
+    "rp.problem.sub": "Write a short report with your Windows and Dwarpal versions and the last crashes.",
+    "rp.problem.body": "Write what went wrong at the top. File paths, your name and your PC's name are left out of the crash details.",
+    "rp.problem.open": "Write report",
+    "rp.text": "Report text",
+    "rp.note": "Nothing is sent from here. GitHub opens in your browser, and you paste and post the report yourself. Everyone can read it there, so check the text first.",
+    "rp.copy": "Copy",
+    "rp.post": "Copy and open GitHub",
+    "rp.copied": "Report copied.",
+    "rp.copied.paste": "Report copied. Paste it on the GitHub page.",
+    "rp.copy.failed": "Could not copy. Select the text and press Ctrl+C.",
     "q.secure": "Kept in the protected store",
 
     "pr.realtime": "Real-time protection",
@@ -1247,6 +1263,44 @@ function dialog({ title, body, confirm = t("common.ok"), danger = false, check =
     };
     setTimeout(() => $('[data-dlg="yes"]', m)?.focus(), 30);
   });
+}
+
+async function copyText(area) {
+  try {
+    await navigator.clipboard.writeText(area.value);
+    return true;
+  } catch (_) {
+    area.focus();
+    area.select();
+    return document.execCommand("copy");
+  }
+}
+
+function reportDialog({ title, body, text, kind }) {
+  const m = $("#modal");
+  m.innerHTML = html`<div class="dialog wide" role="dialog" aria-modal="true">
+    <h2>${title}</h2><p>${body}</p>
+    <textarea class="field area report" spellcheck="false" autocomplete="off" aria-label="${t("rp.text")}">${text}</textarea>
+    <p class="faint small">${t("rp.note")}</p>
+    <div class="actions">
+      <button class="btn ghost" data-dlg="no">${t("common.close")}</button>
+      <button class="btn" data-dlg="copy">${icon("copy")}${t("rp.copy")}</button>
+      <button class="btn primary" data-dlg="post">${t("rp.post")}</button>
+    </div></div>`.s;
+  m.hidden = false;
+  const area = $("textarea", m);
+  const close = () => { m.hidden = true; m.innerHTML = ""; };
+  m.onclick = async (e) => {
+    const b = e.target.closest("[data-dlg]");
+    if (!b) return;
+    if (b.dataset.dlg === "no") { close(); return; }
+    const post = b.dataset.dlg === "post";
+    if (!(await copyText(area))) { toast(t("rp.copy.failed"), false, true); return; }
+    toast(t(post ? "rp.copied.paste" : "rp.copied"), true);
+    if (!post) return;
+    try { await call("report.open", { kind }); close(); } catch (err) { toast(err.message || String(err), false, true); }
+  };
+  setTimeout(() => { area.focus(); area.setSelectionRange(0, 0); area.scrollTop = 0; }, 30);
 }
 
 function askHidden({ title, body, note = "", fields, confirm, admin = false, problem = null }) {
@@ -2319,6 +2373,7 @@ const PAGES = {
             <div class="sub" title="${e.original_path}">${shortPath(e.original_path, 84)}</div>
             <div class="sub num">${bytes(e.size)} · ${when(e.quarantined_at)}${secure ? " · " + t("q.secure") : ""}</div></div>
           <div class="actions">
+            <button class="btn sm ghost" data-act="q-report" data-id="${e.id}">${icon("flag")}${t("q.report")}</button>
             <button class="btn sm ghost" data-act="q-restore" data-id="${e.id}" data-name="${baseName(e.original_path)}" data-secure="${secure ? "1" : ""}">${secure ? adminIcon(true) : icon("undo")}${t("q.restore")}</button>
             <button class="btn sm danger" data-act="q-delete" data-id="${e.id}">${icon("trash")}${t("q.delete")}</button>
           </div></div>`;
@@ -2564,7 +2619,8 @@ const PAGES = {
         <div class="list">${st.trusted.map(h => html`<div class="item"><div class="badge-ic">${icon("check")}</div><div class="body"><div class="mono">${h.slice(0, 16)}...${h.slice(-8)}</div></div>
         <button class="btn sm ghost" data-act="untrust" data-sha="${h}">${t("set.untrust")}</button></div>`)}</div></div>` : ""}
       <div class="glass card">${row({ ic: "folder", title: t("set.data"), sub: t("set.data.sub"), line: html`<span class="path">${shortPath(st.home, 80)}</span>`,
-        control: html`<button class="btn sm" data-act="reveal" data-path="${st.home}">${t("set.open")}</button>` })}</div>`;
+        control: html`<button class="btn sm" data-act="reveal" data-path="${st.home}">${t("set.open")}</button>` })}
+        ${row({ ic: "flag", title: t("rp.problem"), sub: t("rp.problem.sub"), control: html`<button class="btn sm" data-act="report-problem">${t("rp.problem.open")}</button>` })}</div>`;
   },
 };
 
@@ -3041,6 +3097,14 @@ const ACTIONS = {
     const c = S.checkup && S.checkup.checks.find(x => x.id === b.dataset.id);
     const r = await act(b, () => call("checkup.ignore", { id: b.dataset.id, on }), t(on ? "ck.ignored.done" : "ck.unignored.done", { name: c ? c.title : b.dataset.id }));
     if (r !== undefined) runCheckup();
+  },
+  "q-report": async (b) => {
+    const text = await act(b, () => call("report.falseAlarm", { id: b.dataset.id }));
+    if (text) reportDialog({ title: t("rp.false.title"), body: t("rp.false.body"), text, kind: "false-alarm" });
+  },
+  "report-problem": async (b) => {
+    const text = await act(b, () => call("report.problem"));
+    if (text) reportDialog({ title: t("rp.problem"), body: t("rp.problem.body"), text, kind: "problem" });
   },
   "q-delete": async (b) => {
     const ok = await dialog({ title: t("q.delete.title"), body: t("q.delete.body"), confirm: t("q.delete"), danger: true });

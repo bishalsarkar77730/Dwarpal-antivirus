@@ -353,6 +353,7 @@ fn start_session_guards(home: &Home) {
 pub fn run(tray_only: bool, route: Option<String>) -> Result<()> {
     let home = Home::resolve(None)?;
     ensure_initialized(&home);
+    dwarpal::crash::watch(&home, "app");
     win::dark_menus();
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();

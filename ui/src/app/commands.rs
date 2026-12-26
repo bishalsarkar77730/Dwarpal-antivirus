@@ -12,6 +12,7 @@ use dwarpal::platform::{autostart, browsers, process_alive, service, stop_proces
 use dwarpal::protection::lock;
 use dwarpal::protection::quarantine::Quarantine;
 use dwarpal::protection::vault::Vault;
+use dwarpal::report;
 use dwarpal::util::{normalize, read_pid};
 use dwarpal::web::WebState;
 use dwarpal_ui::text::{t, tf};
@@ -110,6 +111,24 @@ pub fn handle(shared: &Arc<Shared>, cmd: &str, args: &Value) -> Result<Value> {
             Ok(json!(ids.len()))
         }
         "quarantine.restore" => restore(shared, str_arg(args, "id")?, args["trust"].as_bool().unwrap_or(false)),
+        "report.falseAlarm" => {
+            let id = str_arg(args, "id")?;
+            let entry = Quarantine::new(home)
+                .list()?
+                .into_iter()
+                .find(|e| e.id == id)
+                .with_context(|| t("quarantine.gone").to_string())?;
+            Ok(json!(report::false_alarm(home, &entry)))
+        }
+        "report.problem" => Ok(json!(report::problem(home))),
+        "report.open" => {
+            let form = match str_arg(args, "kind")? {
+                "false-alarm" => report::FALSE_ALARM_FORM,
+                _ => report::PROBLEM_FORM,
+            };
+            dwarpal_ui::win::open_uri(&format!("{}{form}", report::NEW_ISSUE))?;
+            Ok(Value::Null)
+        }
         "trusted.remove" => {
             let sha = str_arg(args, "sha")?;
             let mut cfg = home.load_config()?;
