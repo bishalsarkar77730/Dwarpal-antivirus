@@ -96,8 +96,7 @@ impl Guardrails {
     }
 
     pub fn excluded(&self, path: &str) -> bool {
-        let p = path.to_lowercase();
-        !p.is_empty() && self.exclude.iter().any(|e| p.contains(e.as_str()))
+        !path.is_empty() && crate::exclusion::applies(path, &self.exclude)
     }
 
     fn signed(env: &mut dyn Env, path: &str) -> bool {
@@ -106,7 +105,8 @@ impl Guardrails {
 
     fn game(&self, image: &str, env: &mut dyn Env) -> bool {
         is_game(&stem(image))
-            && (self.excluded(image) || (Self::signed(env, image) && !super::rules::in_risky_dir(image)))
+            && (crate::exclusion::hit(image, &self.exclude) == crate::exclusion::Hit::Place
+                || (Self::signed(env, image) && !super::rules::in_risky_dir(image)))
     }
 
     pub fn critical(&self, p: &Proc) -> bool {

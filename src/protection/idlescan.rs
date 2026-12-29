@@ -327,7 +327,7 @@ fn skip_file(meta: &fs::Metadata, path: &Path, max_bytes: u64, media_limit: u64)
         return Skip::CloudOnly;
     }
     let len = meta.len();
-    if len > max_bytes {
+    if len > max_bytes && !crate::detection::scanner::runnable_name(path) {
         return Skip::TooBig;
     }
     if len > media_limit && is_media(path) {

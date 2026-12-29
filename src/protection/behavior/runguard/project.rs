@@ -141,8 +141,7 @@ pub fn system_dirs() -> Vec<PathBuf> {
 
 pub fn ignored(root: &Path, dirs: &[PathBuf], exclude: &[String]) -> bool {
     let lower = root.to_string_lossy().to_lowercase();
-    dirs.iter().any(|d| under(root, d))
-        || exclude.iter().any(|e| !e.trim().is_empty() && lower.contains(&e.trim().to_lowercase()))
+    dirs.iter().any(|d| under(root, d)) || crate::exclusion::applies(&lower, exclude)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,7 +197,7 @@ pub fn walk(root: &Path, scope: Scope, extra: &[String], exclude: &[String]) -> 
         }
         exclude.is_empty() || {
             let p = e.path().to_string_lossy().to_lowercase();
-            !exclude.iter().any(|x| p.contains(x.as_str()))
+            !crate::exclusion::applies(&p, &exclude)
         }
     });
     for e in it.flatten() {

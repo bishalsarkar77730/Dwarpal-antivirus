@@ -8,7 +8,9 @@ use crate::detection::inspect::{extension, FileChecksConfig, Source};
 use crate::detection::md5list::{self, Md5List};
 use crate::detection::sandbox::{Check, Content, Unread};
 use crate::detection::signatures::{SignatureDb, SignatureFile};
+use crate::exclusion::{self, Hit};
 use crate::platform::safepath;
+use crate::protection::behavior::rules::in_risky_dir;
 use crate::util::{sha256_bytes, sha256_file};
 use crate::web::links::LinkCheckConfig;
 use anyhow::Result;
@@ -111,6 +113,7 @@ const DOCUMENT_EXT: &[&str] = &[
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "jpg", "jpeg", "png", "gif", "mp3", "mp4", "zip", "rar",
 ];
 
+const BIG_START: u64 = 16 * 1024 * 1024;
 const RUNNABLE_EXT: &[&str] = &[
     "exe", "dll", "scr", "com", "pif", "cpl", "sys", "msi", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf",
     "wsh", "hta", "lnk", "jar",
@@ -212,19 +215,23 @@ impl Scanner {
             return true;
         }
         if path.starts_with(&self.home_root) {
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-            return !(RUNNABLE_EXT.contains(&ext.as_str()) || path.is_dir());
+            return !(runnable_name(path) || path.is_dir());
         }
         if self.exclude.is_empty() {
             return false;
         }
-        let s = path.to_string_lossy().to_lowercase();
-        self.exclude.iter().any(|e| s.contains(e.as_str()))
+        let text = path.to_string_lossy();
+        match exclusion::hit(&text, &self.exclude) {
+            Hit::No => false,
+            Hit::Place => true,
+            Hit::Name if in_risky_dir(&text) => false,
+            Hit::Name if runnable_name(path) => is_signed(path),
+            Hit::Name => !path.is_dir(),
+        }
     }
 
     pub fn is_user_excluded(&self, path: &Path) -> bool {
-        let s = path.to_string_lossy().to_lowercase();
-        self.is_own(path) || self.exclude.iter().any(|e| s.contains(e.as_str()))
+        self.is_own(path) || exclusion::applies(&path.to_string_lossy(), &self.exclude)
     }
 
     pub fn scan_file(&self, path: &Path) -> Result<Verdict> {
@@ -246,6 +253,9 @@ impl Scanner {
             if let Some(threat) = self.hash_threat(&sha, path) {
                 return Ok(Checked::full(Verdict::Malicious { threat }));
             }
+            if let Some(found) = self.start_of_big_program(path)? {
+                return Ok(Checked::full(found));
+            }
             let listed = self.listed(&sha, meta.len(), || md5).filter(|_| !is_signed(path));
             if listed.is_none() && self.checks.android && is_app(path) {
                 let mut unchecked = None;
@@ -261,6 +271,20 @@ impl Scanner {
             checked.verdict = Verdict::Clean;
         }
         Ok(checked)
+    }
+
+    fn start_of_big_program(&self, path: &Path) -> Result<Option<Verdict>> {
+        use std::io::Read;
+        let mut start = Vec::new();
+        File::open(path)?.take(BIG_START.min(self.max_bytes)).read_to_end(&mut start)?;
+        if !(runnable_name(path) || start.starts_with(b"MZ")) {
+            return Ok(None);
+        }
+        Ok(match self.examine(path, &start, &Check::Skipped, false).verdict {
+            Verdict::Clean => None,
+            Verdict::Suspicious { .. } if is_signed(path) => None,
+            found => Some(found),
+        })
     }
 
     pub fn scan_bytes(&self, path: &Path, data: &[u8]) -> Verdict {
@@ -401,6 +425,11 @@ fn is_app(path: &Path) -> bool {
     path.file_name().is_some_and(|n| apk::EXTENSIONS.contains(&extension(&n.to_string_lossy()).as_str()))
 }
 
+pub fn runnable_name(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    RUNNABLE_EXT.contains(&ext.as_str())
+}
+
 fn made_by_windows(path: &Path) -> bool {
     use crate::protection::persistence::trust::{verify, Signature};
     path.is_file()
@@ -533,6 +562,51 @@ mod tests {
         fs::write(&fake, &changed).unwrap();
         assert!(matches!(s2.scan_file(&fake).unwrap(), Verdict::Malicious { .. }));
         drop(dir);
+    }
+
+    #[test]
+    fn a_padded_program_is_still_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("home"))).unwrap();
+        let mut cfg = home.load_config().unwrap();
+        cfg.detection.sandbox = false;
+        cfg.max_scan_bytes = 4096;
+        let s = Scanner::new(&home, &cfg).unwrap();
+        let file = SignatureFile::builtin();
+        let mark = hex::decode(&file.patterns.iter().find(|p| p.name.starts_with("Dwarpal")).unwrap().hex).unwrap();
+        let padded = [b"MZ".as_slice(), &mark, &vec![0u8; 20_000]].concat();
+        let scan = |name: &str, data: &[u8]| {
+            let path = dir.path().join(name);
+            fs::write(&path, data).unwrap();
+            s.scan_file(&path).unwrap()
+        };
+        assert!(matches!(scan("setup.exe", &padded), Verdict::Malicious { .. }));
+        assert!(matches!(scan("noext", &padded), Verdict::Malicious { .. }));
+        assert!(matches!(scan("run.ps1", &padded[2..]), Verdict::Malicious { .. }));
+        assert!(matches!(scan("movie.mkv", &padded[2..]), Verdict::Clean));
+        assert!(matches!(scan("clean.exe", &[b"MZ".as_slice(), &vec![0u8; 20_000]].concat()), Verdict::Clean));
+    }
+
+    #[test]
+    fn a_folder_named_like_an_exclusion_does_not_hide_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("home"))).unwrap();
+        let mut cfg = home.load_config().unwrap();
+        cfg.detection.sandbox = false;
+        let mine = dir.path().join("mine");
+        cfg.exclude = vec!["riot games".into(), mine.to_string_lossy().into_owned()];
+        let s = Scanner::new(&home, &cfg).unwrap();
+        let games = dir.path().join("Riot Games");
+        fs::create_dir_all(&games).unwrap();
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(games.join("tool.exe"), b"MZ unsigned").unwrap();
+        fs::write(mine.join("tool.exe"), b"MZ unsigned").unwrap();
+        assert!(!s.is_excluded(&games));
+        assert!(!s.is_excluded(&games.join("tool.exe")));
+        let landing = in_risky_dir(&games.to_string_lossy());
+        assert_eq!(s.is_excluded(&games.join("data.pak")), !landing);
+        assert!(s.is_excluded(&mine) && s.is_excluded(&mine.join("tool.exe")));
+        assert!(!s.is_excluded(Path::new(r"C:\Users\a\Downloads\Riot Games\data.pak")));
     }
 
     #[test]

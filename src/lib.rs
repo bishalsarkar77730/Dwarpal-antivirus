@@ -8,6 +8,7 @@ pub mod crash;
 pub mod detection;
 pub mod devguard;
 pub mod dns;
+pub mod exclusion;
 pub mod firewall;
 pub mod logging;
 pub mod migrate;

@@ -279,7 +279,7 @@ impl Recent {
 
 pub(super) fn ignored(path: &Path, ignore_dirs: &[String], exclude: &[String]) -> bool {
     let lower = path.to_string_lossy().to_lowercase();
-    if exclude.iter().any(|e| !e.is_empty() && lower.contains(e.as_str())) {
+    if crate::exclusion::applies(&lower, exclude) {
         return true;
     }
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();

@@ -18,6 +18,8 @@
 - A program named like an anti-cheat program is left alone only if its file has a valid signature.
 - A program in Downloads, Temp or the desktop no longer counts as a game because of its name or folder name, so the internet watch and the behaviour monitor see it.
 - Scripts stored in Dwarpal's data folder are checked like scripts anywhere else.
+- An exclusion written as a name (like the built-in `riot games`) no longer hides a folder of that name in Downloads, Temp or the desktop. Elsewhere it hides a program only if the program has a valid signature. An exclusion written as a full path works as before.
+- A program bigger than the scan size limit is no longer skipped: its first 16 MB are checked. Before, making a harmful program very big was enough to get it past the scan.
 
 ## [0.6.4] - 2026-12-26
 
