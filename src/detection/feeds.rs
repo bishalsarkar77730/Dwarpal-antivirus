@@ -362,6 +362,25 @@ fn file_intact(dir: &Path, rec: &FileRecord, name: &str) -> bool {
         && sha256_file(&path).is_ok_and(|s| s.eq_ignore_ascii_case(&rec.sha256))
 }
 
+pub fn own_paths(home: &Home, cfg: &DetectionConfig) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let dir = db_dir(home, cfg);
+    let names = KNOWN_FILES.iter().chain(LEGACY_FILES).chain([&PART_FILE]);
+    let files = names.map(|n| dir.join(n)).collect();
+    (vec![dir.join("extensions")], files)
+}
+
+pub fn is_own_file(home: &Home, path: &Path) -> bool {
+    let Ok(cfg) = home.load_config() else { return false };
+    let (dirs, files) = own_paths(home, &cfg.detection);
+    let path = crate::platform::safepath::key(path);
+    let under = |d: &PathBuf| path.starts_with(&format!("{}\\", crate::platform::safepath::key(d)));
+    files.iter().any(|f| crate::platform::safepath::key(f) == path) || dirs.iter().any(under)
+}
+
+fn lost_files(dir: &Path, manifest: &DbManifest) -> bool {
+    [RULES_FILE, HASHES_FILE].iter().any(|n| manifest.files.contains_key(*n) && !dir.join(n).is_file())
+}
+
 fn file_on_record(dir: &Path, manifest: &DbManifest, name: &str) -> bool {
     manifest.files.get(name).is_some_and(|rec| file_intact(dir, rec, name))
 }
@@ -1534,7 +1553,12 @@ pub fn guard(home: Home) {
         if !d.location_confirmed || (!d.hashes && !d.yara) {
             continue;
         }
-        if !due(&DbManifest::load(&home), d, unix_now()) {
+        let manifest = DbManifest::load(&home);
+        let now = unix_now();
+        let lost = lost_files(&db_dir(&home, d), &manifest) && now.saturating_sub(manifest.last_attempt_unix) >= 3600;
+        if lost {
+            log::warn!("a detection database file is missing; downloading it again");
+        } else if !due(&manifest, d, now) {
             continue;
         }
         if crate::platform::perf::GameDetector::new(&cfg.performance).active() {
@@ -1835,6 +1859,18 @@ mod tests {
         assert!(!second.changed);
         assert_eq!(version(&home), v);
         assert!(DbManifest::load(&home).updated.is_some());
+    }
+
+    #[test]
+    fn a_lost_database_file_is_noticed() {
+        let (t, _home) = home();
+        let record = FileRecord { sha256: String::new(), size: 1 };
+        let mut m = DbManifest::default();
+        assert!(!lost_files(t.path(), &m));
+        m.files.insert(RULES_FILE.into(), record);
+        assert!(lost_files(t.path(), &m));
+        fs::write(t.path().join(RULES_FILE), "x").unwrap();
+        assert!(!lost_files(t.path(), &m));
     }
 
     fn listed_reason(v: crate::detection::Verdict) -> String {

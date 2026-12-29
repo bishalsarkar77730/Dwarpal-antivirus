@@ -181,6 +181,16 @@ pub const PUBLISHERS: &[(&str, &str)] = &[
     ("vivaldi.exe", "Vivaldi Technologies"),
 ];
 
+const BROWSER_HOMES: &[(&str, &str, &str)] = &[
+    ("Edge ", r"\microsoft\edge\application\", "Microsoft Corporation"),
+    ("Edge ", r"\microsoft\edgewebview\application\", "Microsoft Corporation"),
+    ("Edge ", r"\microsoft\edgecore\", "Microsoft Corporation"),
+    ("Edge ", r"\microsoft\edgeupdate\", "Microsoft Corporation"),
+    ("Chrome ", r"\google\chrome\application\", "Google LLC"),
+    ("Brave ", r"\bravesoftware\brave-browser\application\", "Brave Software"),
+    ("Firefox ", r"\mozilla firefox\", "Mozilla Corporation"),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case", tag = "class")]
 pub enum Class {
@@ -269,6 +279,13 @@ impl Policy {
         }
         if script_host {
             return Class::Hostile { spoof: false, script_host: true };
+        }
+        if rule.category == Category::Browser && location.protected() {
+            let home =
+                BROWSER_HOMES.iter().find(|(browser, dir, _)| rule.name.starts_with(browser) && key.contains(dir));
+            if home.is_some_and(|(_, _, maker)| get(&mut cached).signed_by(maker)) {
+                return Class::Allowed { reason: "part of the browser".into() };
+            }
         }
         let s = get(&mut cached);
         match (s.signed, location) {
@@ -464,6 +481,20 @@ mod tests {
         let updater = r"C:\Program Files (x86)\Google\GoogleUpdater\updater.exe";
         assert!(classify(updater, "Chrome encryption key", signed("Google LLC")).allowed());
         assert!(!classify(updater, "Firefox saved passwords", signed("Google LLC")).allowed());
+    }
+
+    #[test]
+    fn programs_that_ship_inside_the_browser_are_allowed() {
+        let helper = r"C:\Program Files (x86)\Microsoft\Edge\Application\PlatformExperiencesHelper\platform_experiences_helper.exe";
+        let maker = || signed("Microsoft Corporation");
+        assert!(classify(helper, "Edge encryption key", maker()).allowed());
+        assert_eq!(classify(helper, "Edge encryption key", Sig::default()), Class::Unknown);
+        assert_eq!(classify(helper, "Edge encryption key", signed("Some Vendor")), Class::Unknown);
+        assert!(!classify(helper, "Chrome encryption key", maker()).allowed());
+        let copy = r"C:\Users\tester\AppData\Local\Microsoft\Edge\Application\platform_experiences_helper.exe";
+        assert!(!classify(copy, "Edge encryption key", maker()).allowed());
+        let other = r"C:\Program Files\Microsoft\Tool\reader.exe";
+        assert!(!classify(other, "Edge encryption key", maker()).allowed());
     }
 
     #[test]

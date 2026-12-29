@@ -45,6 +45,7 @@ pub struct QEntry {
 
 #[derive(Debug)]
 pub struct Quarantine {
+    home: Home,
     main: PathBuf,
     main_store: Store,
     user: Option<PathBuf>,
@@ -72,9 +73,14 @@ pub fn is_signed_system_file(path: &Path) -> bool {
 impl Quarantine {
     pub fn new(home: &Home) -> Self {
         if home.is_hardened() {
-            Self { main: home.quarantine_dir(), main_store: Store::Protected, user: Some(home.user_quarantine_dir()) }
+            Self {
+                home: home.clone(),
+                main: home.quarantine_dir(),
+                main_store: Store::Protected,
+                user: Some(home.user_quarantine_dir()),
+            }
         } else {
-            Self { main: home.quarantine_dir(), main_store: Store::User, user: None }
+            Self { home: home.clone(), main: home.quarantine_dir(), main_store: Store::User, user: None }
         }
     }
 
@@ -161,6 +167,9 @@ impl Quarantine {
     pub fn isolate(&self, path: &Path, threat: &str) -> Result<QEntry> {
         if is_signed_system_file(path) {
             return Err(anyhow::Error::new(SignedSystemFile(path.to_path_buf())));
+        }
+        if crate::detection::feeds::is_own_file(&self.home, path) {
+            bail!("{} belongs to Dwarpal's detection database and is never quarantined", path.display());
         }
         let data = safepath::read_no_follow(path)?;
         let entry = self.isolate_bytes(path, data, threat)?;

@@ -300,6 +300,43 @@ fn unescape(s: &str) -> String {
     s.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
+pub const COM_HANDLER: &str = "COM handler ";
+
+pub fn handler_id(command: &str) -> Option<&str> {
+    let id = command.strip_prefix(COM_HANDLER)?.trim();
+    let inner = id.strip_prefix('{')?.strip_suffix('}')?;
+    let parts: Vec<&str> = inner.split('-').collect();
+    let sizes = [8, 4, 4, 4, 12];
+    let fits = parts.len() == sizes.len()
+        && parts.iter().zip(sizes).all(|(p, n)| p.len() == n && p.bytes().all(|b| b.is_ascii_hexdigit()));
+    fits.then_some(id)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Handler {
+    pub user: Option<String>,
+    pub machine: Option<String>,
+}
+
+#[cfg(windows)]
+pub fn handler(id: &str) -> Handler {
+    use super::reg;
+    use windows_sys::Win32::System::Registry::KEY_READ;
+    let read = |classes: &str| {
+        ["InprocServer32", "LocalServer32"].iter().find_map(|kind| {
+            let key = reg::open(&format!(r"{classes}\CLSID\{id}\{kind}"), KEY_READ)?;
+            key.value("")?.text().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string)
+        })
+    };
+    let user = user_scopes().iter().find_map(|s| read(&format!(r"{}\Software\Classes", s.hive)));
+    Handler { user, machine: read(r"HKLM\SOFTWARE\Classes") }
+}
+
+#[cfg(not(windows))]
+pub fn handler(_id: &str) -> Handler {
+    Handler::default()
+}
+
 pub fn task_actions(xml: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = xml;
@@ -320,7 +357,7 @@ pub fn task_actions(xml: &str) -> Vec<String> {
     }
     if out.is_empty() {
         if let Some(clsid) = tag(xml, "ClassId") {
-            out.push(format!("COM handler {}", clsid.trim()));
+            out.push(format!("{COM_HANDLER}{}", clsid.trim()));
         }
     }
     out
@@ -433,6 +470,19 @@ mod tests {
         assert_eq!(actions, vec![r#""C:\Program Files\App\up date.exe" /c "x""#, r#""C:\Tools\b.exe""#]);
         let com = r#"<Task><Actions><ComHandler><ClassId>{ABC}</ClassId></ComHandler></Actions></Task>"#;
         assert_eq!(task_actions(com), vec!["COM handler {ABC}"]);
+        assert_eq!(handler_id("COM handler {ABC}"), None);
+        let id = "{13709620-C279-11CE-A49E-444553540000}";
+        assert_eq!(handler_id(&format!("COM handler {id}")), Some(id));
+        for bad in [r"COM handler {13709620-C279-11CE-A49E-44455354\..\}", "COM handler 13709620", r"C:\a.exe {x}"] {
+            assert_eq!(handler_id(bad), None, "{bad}");
+        }
+        #[cfg(windows)]
+        {
+            let found = handler(id);
+            assert!(found.machine.is_some_and(|m| m.to_lowercase().ends_with("shell32.dll")));
+            assert_eq!(found.user, None);
+            assert_eq!(handler("{00000000-1111-2222-3333-444444444444}"), Handler::default());
+        }
     }
 
     #[test]

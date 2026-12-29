@@ -33,6 +33,9 @@ pub struct SignatureFile {
     pub packages: Vec<crate::devguard::intel::PackageSig>,
 }
 
+pub const TEST_FILE: &str = "EICAR-Test-File";
+const TEST_FILE_MAX: usize = 128;
+
 impl SignatureFile {
     pub fn builtin() -> Self {
         let pat = |name: &str, hex: &str| PatternSig { name: name.into(), hex: hex.into() };
@@ -41,7 +44,7 @@ impl SignatureFile {
             version: 1,
             hashes: vec![],
             patterns: vec![
-                pat("EICAR-Test-File", "45494341522d5354414e444152442d414e544956495255532d544553542d46494c45"),
+                pat(TEST_FILE, "45494341522d5354414e444152442d414e544956495255532d544553542d46494c45"),
                 pat("Dwarpal.SelfTest", "4457415250414c2d53454c46544553542d4d414c574152452d5349474e4154555245"),
             ],
             heuristics: vec![
@@ -120,7 +123,9 @@ impl SignatureDb {
 
     pub fn find_pattern(&self, data: &[u8]) -> Option<&str> {
         let ac = self.patterns.as_ref()?;
-        ac.find(data).map(|m| self.pattern_names[m.pattern().as_usize()].as_str())
+        ac.find_iter(data)
+            .map(|m| self.pattern_names[m.pattern().as_usize()].as_str())
+            .find(|name| *name != TEST_FILE || data.len() <= TEST_FILE_MAX)
     }
 
     pub fn heuristic_hits(&self, data: &[u8]) -> Vec<(&str, u32)> {
@@ -140,6 +145,19 @@ impl SignatureDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_test_file_counts_only_as_a_file_of_its_own() {
+        let db = SignatureDb::new(&SignatureFile::builtin()).unwrap();
+        let file = SignatureFile::builtin();
+        let mark = hex::decode(&file.patterns.iter().find(|p| p.name == TEST_FILE).unwrap().hex).unwrap();
+        let own = [b"X5O!".as_slice(), &mark, b"!$H+H*\r\n"].concat();
+        assert_eq!(db.find_pattern(&own), Some(TEST_FILE));
+        let code = [b"const sample = '".as_slice(), &mark, b"';\n", " ".repeat(200).as_bytes()].concat();
+        assert_eq!(db.find_pattern(&code), None);
+        let selftest = hex::decode(&file.patterns.iter().find(|p| p.name != TEST_FILE).unwrap().hex).unwrap();
+        assert!(db.find_pattern(&[code, selftest].concat()).is_some_and(|n| n != TEST_FILE));
+    }
 
     #[test]
     fn rule_names_never_contain_what_they_look_for() {

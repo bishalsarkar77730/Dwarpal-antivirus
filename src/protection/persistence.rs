@@ -225,11 +225,25 @@ fn in_system_root(path: &Path) -> bool {
     lower(path).starts_with(&format!(r"{system}\"))
 }
 
-pub fn is_own(home: &Home, path: &Path) -> bool {
-    let p = lower(path);
-    if path.starts_with(&home.root) || p.starts_with(&lower(&home.root)) {
-        return true;
+fn own_programs(home: &Home) -> Vec<String> {
+    let mut known = Vec::new();
+    let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    for e in dir.and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if name.starts_with("dwarpal") && name.ends_with(".exe") {
+            known.extend(crate::util::sha256_file(&e.path()).ok());
+        }
     }
+    let record: Option<serde_json::Value> = read_json(&home.self_record()).ok();
+    known.extend(record.and_then(|r| r["sha256"].as_str().map(str::to_lowercase)));
+    known
+}
+
+pub fn is_own(home: &Home, path: &Path) -> bool {
+    is_own_among(home, path, &|| own_programs(home))
+}
+
+fn is_own_among(home: &Home, path: &Path, programs: &dyn Fn() -> Vec<String>) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     if !name.starts_with("dwarpal") {
         return false;
@@ -238,7 +252,12 @@ pub fn is_own(home: &Home, path: &Path) -> bool {
         .ok()
         .and_then(|e| e.parent().map(lower))
         .is_some_and(|d| path.parent().map(lower).is_some_and(|pd| pd == d));
-    same_dir || path.components().rev().skip(1).any(|c| c.as_os_str().eq_ignore_ascii_case("dwarpal"))
+    if same_dir {
+        return true;
+    }
+    let claims = lower(path).starts_with(&lower(&home.root))
+        || path.components().rev().skip(1).any(|c| c.as_os_str().eq_ignore_ascii_case("dwarpal"));
+    claims && crate::util::sha256_file(path).is_ok_and(|sha| programs().iter().any(|k| k.eq_ignore_ascii_case(&sha)))
 }
 
 pub fn allowed(cfg: &Config, entry: &Entry, target: Option<&Path>) -> Option<String> {
@@ -279,8 +298,21 @@ fn default_winlogon(name: &str) -> Option<String> {
     }
 }
 
+fn windows_handler(target: &Path, signature: &Signature) -> bool {
+    in_system_root(target)
+        && !user_writable(target)
+        && matches!(signature, Signature::Signed { signer, catalog }
+            if *catalog || signer.to_lowercase().starts_with("microsoft "))
+}
+
 fn handle(home: &Home, cfg: &Config, scanner: &mut Option<Scanner>, entry: &Entry) -> Outcome {
-    let targets = targets(entry);
+    let mut targets = targets(entry);
+    let handler = sources::handler_id(&entry.command).filter(|_| targets.is_empty()).map(sources::handler);
+    let mut redirected = None;
+    if let Some(h) = &handler {
+        redirected = h.user.clone().filter(|u| h.machine.as_ref().is_none_or(|m| !m.eq_ignore_ascii_case(u)));
+        targets.extend(h.user.as_ref().or(h.machine.as_ref()).and_then(|s| cmdline::resolve(s)));
+    }
     let primary = targets
         .iter()
         .find(|t| !(entry.category == Category::Winlogon && default_winlogon_matches(&entry.name, t)))
@@ -352,6 +384,17 @@ fn handle(home: &Home, cfg: &Config, scanner: &mut Option<Scanner>, entry: &Entr
     }
     let signature = outcome.target.as_deref().map(trust::verify);
     outcome.signature = signature.clone();
+    if let Some(to) = redirected {
+        outcome.notes.push(format!(
+            "higher risk: this task's handler is redirected in the user's own registry to {to}, a known way to hijack Windows tasks"
+        ));
+    } else if handler.is_some() && outcome.threat.is_none() && outcome.notes.is_empty() {
+        let windows = outcome.target.as_deref().zip(signature.as_ref()).is_some_and(|(t, s)| windows_handler(t, s));
+        if windows {
+            outcome.action = Action::Ignored("a task of Windows itself".into());
+            return outcome;
+        }
+    }
     if let Some(threat) = outcome.threat.clone() {
         respond_malicious(home, cfg, &mut outcome, &threat, threat_file.as_deref());
         return outcome;
@@ -664,11 +707,28 @@ mod tests {
         assert!(!user_writable(&Path::new(&system).join(r"System32\svchost.exe")));
         assert!(user_writable(&Path::new(&system).join(r"Temp\x.exe")));
         assert!(user_writable(&dirs::data_dir().unwrap().join("x.exe")));
-        let home = Home { root: PathBuf::from(r"C:\Users\u\AppData\Local\Dwarpal") };
-        assert!(is_own(&home, Path::new(r"C:\Program Files\Dwarpal\dwarpal.exe")));
-        assert!(is_own(&home, Path::new(r"C:\Users\u\AppData\Local\Dwarpal\bin\dwarpal.exe")));
-        assert!(!is_own(&home, Path::new(r"C:\Users\u\AppData\Roaming\dwarpal.exe")));
-        assert!(!is_own(&home, Path::new(r"C:\Program Files\Dwarpal\evil.exe")));
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home { root: dir.path().join("Dwarpal") };
+        let bin = home.root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let real = b"the real program".to_vec();
+        let known = || vec![crate::util::sha256_bytes(b"the real program").to_uppercase()];
+        let put = |name: &str, data: &[u8]| {
+            let path = bin.join(name);
+            fs::write(&path, data).unwrap();
+            path
+        };
+        assert!(is_own_among(&home, &put("dwarpal.exe", &real), &known));
+        assert!(!is_own_among(&home, &put("dwarpal-helper.exe", b"a stranger"), &known));
+        assert!(!is_own_among(&home, &put("evil.exe", &real), &known));
+        assert!(!is_own_among(&home, &bin.join("dwarpal-missing.exe"), &known));
+        let elsewhere = dir.path().join("Roaming");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("dwarpal.exe"), &real).unwrap();
+        assert!(!is_own_among(&home, &elsewhere.join("dwarpal.exe"), &known));
+        let beside = std::env::current_exe().unwrap().with_file_name("dwarpal-ui.exe");
+        assert!(is_own_among(&home, &beside, &Vec::new));
+        assert!(!is_own_among(&home, &beside.with_file_name("evil.exe"), &Vec::new));
     }
 
     #[test]

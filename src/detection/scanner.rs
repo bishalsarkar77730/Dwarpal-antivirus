@@ -8,6 +8,7 @@ use crate::detection::inspect::{extension, FileChecksConfig, Source};
 use crate::detection::md5list::{self, Md5List};
 use crate::detection::sandbox::{Check, Content, Unread};
 use crate::detection::signatures::{SignatureDb, SignatureFile};
+use crate::platform::safepath;
 use crate::util::{sha256_bytes, sha256_file};
 use crate::web::links::LinkCheckConfig;
 use anyhow::Result;
@@ -91,6 +92,8 @@ pub struct Scanner {
     threshold: u32,
     max_bytes: u64,
     home_root: PathBuf,
+    own_dirs: Vec<String>,
+    own_files: Vec<String>,
     exclude: Vec<String>,
     trusted: HashSet<String>,
     feed_hashes: Option<Arc<HashDb>>,
@@ -108,6 +111,32 @@ const DOCUMENT_EXT: &[&str] = &[
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "jpg", "jpeg", "png", "gif", "mp3", "mp4", "zip", "rar",
 ];
 
+const RUNNABLE_EXT: &[&str] = &[
+    "exe", "dll", "scr", "com", "pif", "cpl", "sys", "msi", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf",
+    "wsh", "hta", "lnk", "jar",
+];
+const DATA_EXT: &[&str] = &["pb", "dat", "db", "idx", "cache", "log", "map", "lock"];
+const OPENABLE_START: &[&[u8]] = &[
+    b"MZ",
+    b"PK",
+    b"\x7fELF",
+    b"%PDF",
+    b"\xd0\xcf\x11\xe0",
+    b"Rar!",
+    b"7z\xbc\xaf",
+    b"MSCF",
+    b"{\\rtf",
+    b"#!",
+    b"<",
+    b"\x1f\x8b",
+    b"L\0\0\0",
+    b"\xca\xfe\xba\xbe",
+    b"dex\n",
+    b"@",
+    b"\xef\xbb\xbf",
+    b"\xff\xfe",
+];
+
 const BUILD_OUTPUT: &[(&[u8], &[&str])] =
     &[(b"rust\0\0\0", &["rmeta"]), (b"!<arch>\n", &["rlib", "lib", "a"]), (b"Microsoft C/C++ MSF 7.00\r\n", &["pdb"])];
 
@@ -115,7 +144,13 @@ impl Scanner {
     pub fn new(home: &Home, cfg: &Config) -> Result<Self> {
         let sigs = SignatureFile::load_or_builtin(&home.signatures_path())?;
         let loaded = feeds::load(home, &cfg.detection);
+        let (mut dirs, files) = feeds::own_paths(home, &cfg.detection);
+        if home.is_hardened() {
+            dirs.push(home.secure_root());
+        }
         Ok(Self {
+            own_dirs: dirs.iter().map(|d| format!("{}\\", safepath::key(d))).collect(),
+            own_files: files.iter().map(|f| safepath::key(f)).collect(),
             db: SignatureDb::new(&sigs)?,
             threshold: cfg.heuristic_threshold,
             max_bytes: cfg.max_scan_bytes,
@@ -144,11 +179,16 @@ impl Scanner {
         &self.content
     }
 
-    fn hash_threat(&self, sha: &str) -> Option<String> {
+    fn hash_threat(&self, sha: &str, path: &Path) -> Option<String> {
         if let Some(t) = self.db.lookup_hash(sha) {
             return Some(t.to_string());
         }
-        self.feed_hashes.as_ref().and_then(|h| h.lookup(sha))
+        self.feed_hashes.as_ref().and_then(|h| h.lookup(sha)).filter(|_| !made_by_windows(path))
+    }
+
+    fn is_own(&self, path: &Path) -> bool {
+        let key = safepath::key(path);
+        self.own_files.contains(&key) || self.own_dirs.iter().any(|d| key.starts_with(d.as_str()))
     }
 
     fn listed(&self, sha: &str, len: u64, md5: impl FnOnce() -> [u8; 16]) -> Option<Verdict> {
@@ -168,8 +208,12 @@ impl Scanner {
     }
 
     pub fn is_excluded(&self, path: &Path) -> bool {
-        if path.starts_with(&self.home_root) {
+        if self.is_own(path) {
             return true;
+        }
+        if path.starts_with(&self.home_root) {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+            return !(RUNNABLE_EXT.contains(&ext.as_str()) || path.is_dir());
         }
         if self.exclude.is_empty() {
             return false;
@@ -184,7 +228,7 @@ impl Scanner {
 
     pub fn scan_file_checked(&self, path: &Path) -> Result<Checked> {
         let meta = fs::metadata(path)?;
-        if !meta.is_file() {
+        if !meta.is_file() || self.is_own(path) {
             return Ok(Checked::full(Verdict::Clean));
         }
         crate::weekly::count_file();
@@ -194,7 +238,7 @@ impl Scanner {
             if self.trusted.contains(&sha) {
                 return Ok(Checked::full(Verdict::Clean));
             }
-            if let Some(threat) = self.hash_threat(&sha) {
+            if let Some(threat) = self.hash_threat(&sha, path) {
                 return Ok(Checked::full(Verdict::Malicious { threat }));
             }
             let listed = self.listed(&sha, meta.len(), || md5).filter(|_| !is_signed(path));
@@ -276,7 +320,11 @@ impl Scanner {
         if self.trusted.contains(&sha) {
             return Checked::full(Verdict::Clean);
         }
-        if let Some(threat) = self.hash_threat(&sha) {
+        if let Some(threat) = self.hash_threat(&sha, path) {
+            if self.db.lookup_hash(&sha).is_none() && cannot_run(path, data) {
+                let why = format!("{LISTED}{threat}, but a data file like this cannot run by itself (warning only)");
+                return Checked::full(Verdict::listed(why));
+            }
             return Checked::full(Verdict::Malicious { threat });
         }
         if let Some(t) = self.db.find_pattern(data) {
@@ -348,6 +396,18 @@ fn is_app(path: &Path) -> bool {
     path.file_name().is_some_and(|n| apk::EXTENSIONS.contains(&extension(&n.to_string_lossy()).as_str()))
 }
 
+fn made_by_windows(path: &Path) -> bool {
+    use crate::protection::persistence::trust::{verify, Signature};
+    path.is_file()
+        && matches!(verify(path), Signature::Signed { signer, catalog }
+            if catalog || signer.to_lowercase().starts_with("microsoft "))
+}
+
+fn cannot_run(path: &Path, data: &[u8]) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    DATA_EXT.contains(&ext.as_str()) && !OPENABLE_START.iter().any(|m| data.starts_with(m))
+}
+
 fn is_signed(path: &Path) -> bool {
     crate::protection::persistence::trust::verify(path).is_signed()
 }
@@ -389,6 +449,103 @@ mod tests {
         let file = SignatureFile::builtin();
         let wanted = file.heuristics.iter().filter(|h| h.name.starts_with("Inject.") || h.name == "Persist.RunKey");
         wanted.flat_map(|h| hex::decode(&h.hex).unwrap()).collect()
+    }
+
+    const STRONG: &str = r#"rule Strong { strings: $a = "MARK-STRONG" condition: $a }"#;
+
+    #[test]
+    fn its_own_database_is_never_flagged_or_quarantined() {
+        let (dir, s) = scanner(STRONG);
+        let home = Home::resolve(Some(dir.path().join("home"))).unwrap();
+        let cfg = home.load_config().unwrap();
+        let own = feeds::db_dir(&home, &cfg.detection).join(RULES_FILE);
+        let shouted = PathBuf::from(own.to_string_lossy().to_uppercase());
+        for path in [&own, &shouted] {
+            assert!(matches!(s.scan_file(path).unwrap(), Verdict::Clean), "{}", path.display());
+            assert!(s.is_own(path));
+        }
+        let copy = dir.path().join("copy.yar");
+        fs::write(&copy, STRONG).unwrap();
+        assert!(matches!(s.scan_file(&copy).unwrap(), Verdict::Malicious { .. }));
+        let quarantine = crate::protection::quarantine::Quarantine::new(&home);
+        let refused = quarantine.isolate(&own, "Test").unwrap_err().to_string();
+        assert!(refused.contains("never quarantined"), "{refused}");
+        assert!(own.is_file());
+        assert!(quarantine.isolate(&copy, "Test").is_ok());
+    }
+
+    fn with_listed(samples: &[&[u8]]) -> (tempfile::TempDir, Scanner) {
+        use crate::detection::hashdb::{self, Entry};
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("home"))).unwrap();
+        let mut cfg = home.load_config().unwrap();
+        cfg.detection.sandbox = false;
+        let db = feeds::db_dir(&home, &cfg.detection);
+        fs::create_dir_all(&db).unwrap();
+        let listed = |d: &&[u8]| Entry {
+            sha256: hashdb::parse_sha256(&sha256_bytes(d)).unwrap(),
+            family: "MalwareBazaar.Test".into(),
+        };
+        let bytes = hashdb::encode(samples.iter().map(listed).collect());
+        fs::write(db.join(feeds::HASHES_FILE), &bytes).unwrap();
+        let record = FileRecord { sha256: sha256_bytes(&bytes), size: bytes.len() as u64 };
+        let files = [(feeds::HASHES_FILE.to_string(), record)].into();
+        DbManifest { version: 1, files, ..DbManifest::default() }.save(&home).unwrap();
+        let scanner = Scanner::new(&home, &cfg).unwrap();
+        (dir, scanner)
+    }
+
+    #[test]
+    fn a_listed_data_file_only_warns() {
+        let list = b"\x0a\x10names of websites ".repeat(40);
+        let program = [b"MZ".as_slice(), &list].concat();
+        let (dir, s) = with_listed(&[&list, &program]);
+        let scan = |name: &str, data: &[u8]| {
+            let path = dir.path().join(name);
+            fs::write(&path, data).unwrap();
+            s.scan_file(&path).unwrap()
+        };
+        let warned = scan("typosquatting_list.pb", &list);
+        assert!(warned.listed_only().is_some_and(|r| r.contains("cannot run by itself")), "{warned:?}");
+        for (name, data) in [("list.exe", &list), ("list", &list), ("list.js", &list), ("cache.dat", &program)] {
+            assert!(matches!(scan(name, data), Verdict::Malicious { .. }), "{name}");
+        }
+        assert!(matches!(scan("other.pb", b"something else"), Verdict::Clean));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_listed_windows_program_is_not_a_threat() {
+        let system = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
+        let real = system.join("regsvr32.exe");
+        let data = fs::read(&real).unwrap();
+        let (dir, s) = with_listed(&[&data]);
+        assert!(matches!(s.scan_file(&real).unwrap(), Verdict::Clean));
+        let mut changed = data.clone();
+        changed.extend_from_slice(b"added");
+        let (dir2, s2) = with_listed(&[&changed]);
+        let fake = dir2.path().join("regsvr32.exe");
+        fs::write(&fake, &changed).unwrap();
+        assert!(matches!(s2.scan_file(&fake).unwrap(), Verdict::Malicious { .. }));
+        drop(dir);
+    }
+
+    #[test]
+    fn programs_cannot_hide_in_the_data_folder() {
+        let (dir, s) = scanner(STRONG);
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join("logs")).unwrap();
+        for name in ["logs", r"logs\dwarpal-helper.exe", r"logs\run.ps1", "update.DLL"] {
+            assert!(!s.is_excluded(&home.join(name)), "{name}");
+        }
+        for name in [r"logs\dwarpal.log", "alerts.json", r"quarantine\a.bin", r"vault\objects\ab12"] {
+            assert!(s.is_excluded(&home.join(name)), "{name}");
+        }
+        fs::write(home.join("logs").join("dwarpal-helper.exe"), "MARK-STRONG").unwrap();
+        fs::write(home.join("logs").join("dwarpal.log"), "MARK-STRONG").unwrap();
+        let found = s.files_under(&home);
+        assert!(found.iter().any(|f| f.ends_with("dwarpal-helper.exe")), "{found:?}");
+        assert!(!found.iter().any(|f| f.ends_with("dwarpal.log")));
     }
 
     #[test]

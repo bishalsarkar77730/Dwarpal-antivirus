@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.6.5] - 2026-12-29
+
+### Fixed
+- **Dwarpal no longer quarantines its own rule file.** A full scan could move `rules.yar` from the detection database to quarantine, which switched the YARA rules off. The database files are now never scanned or quarantined, and a missing one is downloaded again within the hour.
+- The EICAR test text inside a bigger file, such as a test in your own code, is no longer a threat. The real test file (up to 128 bytes) is still caught.
+- A Windows program with a valid Microsoft signature is no longer reported when a hash list wrongly contains it.
+- A data file that cannot run by itself (`.pb`, `.dat`, `.db`, `.log` and similar) and is only known from a hash list now gives a warning and is not quarantined.
+- Programs that ship inside the browser's own folder and are signed by its maker, like Edge's `platform_experiences_helper.exe`, no longer give a "read your saved passwords" alert.
+- Scheduled tasks of Windows itself that run through a signed Windows library, like the SoftLanding tasks, no longer give "New startup program" alerts.
+
+### Security
+- Programs and scripts inside Dwarpal's own data folder are now scanned. Before, nothing in that folder was checked, and any program can write there.
+- A startup entry counts as Dwarpal's own only if the file really is a Dwarpal program. A file that is just named like one is checked like any other.
+- A scheduled task whose handler was redirected in the user's registry (a known way to hijack Windows tasks) now gives a warning.
+
 ## [0.6.4] - 2026-12-26
 
 ### Added
