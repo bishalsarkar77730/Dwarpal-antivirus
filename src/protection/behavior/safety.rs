@@ -105,7 +105,8 @@ impl Guardrails {
     }
 
     fn game(&self, image: &str, env: &mut dyn Env) -> bool {
-        is_game(&stem(image)) && (self.excluded(image) || Self::signed(env, image))
+        is_game(&stem(image))
+            && (self.excluded(image) || (Self::signed(env, image) && !super::rules::in_risky_dir(image)))
     }
 
     pub fn critical(&self, p: &Proc) -> bool {

@@ -111,7 +111,7 @@ impl Judge {
     pub fn rule(&self, name: &str, content: &[u8]) -> Ruling {
         let sha = sha256_bytes(content);
         let shipped = shipped_with_windows(name);
-        let excluded = Path::new(name).is_absolute() && self.scanner.is_excluded(Path::new(name));
+        let excluded = Path::new(name).is_absolute() && self.scanner.is_user_excluded(Path::new(name));
         if excluded || self.trusted.contains(&sha) {
             return Ruling::Clean;
         }

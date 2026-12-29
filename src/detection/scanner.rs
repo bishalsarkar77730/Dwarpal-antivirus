@@ -222,6 +222,11 @@ impl Scanner {
         self.exclude.iter().any(|e| s.contains(e.as_str()))
     }
 
+    pub fn is_user_excluded(&self, path: &Path) -> bool {
+        let s = path.to_string_lossy().to_lowercase();
+        self.is_own(path) || self.exclude.iter().any(|e| s.contains(e.as_str()))
+    }
+
     pub fn scan_file(&self, path: &Path) -> Result<Verdict> {
         self.scan_file_checked(path).map(|c| c.verdict)
     }

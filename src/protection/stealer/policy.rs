@@ -143,6 +143,27 @@ pub const TRUSTED_READERS: &[&str] = &[
     "dwarpal-ui.exe",
 ];
 
+const READER_MAKERS: &[&str] = &[
+    "Microsoft",
+    "Dropbox",
+    "Google",
+    "Backblaze",
+    "Macrium",
+    "Paramount Software",
+    "Acronis",
+    "Veeam",
+    "Kaspersky",
+    "Bitdefender",
+    "ESET",
+    "Malwarebytes",
+    "Avast",
+    "AVG",
+    "Gen Digital",
+    "McAfee",
+    "Musarubra",
+    "Sophos",
+];
+
 pub const SCRIPT_HOSTS: &[&str] = &[
     "powershell.exe",
     "powershell_ise.exe",
@@ -269,10 +290,18 @@ impl Policy {
         let owner = rule.owners.iter().any(|o| wild(o, name));
         let trusted = self.trusted_readers.iter().any(|o| wild(o, name));
         if owner || trusted {
-            if self.publisher_for(name).is_some() || location.protected() || get(&mut cached).signed {
-                return Class::Allowed { reason: if owner { "owner".into() } else { "trusted reader".into() } };
+            let reason = if owner { "owner" } else { "trusted reader" };
+            if self.publisher_for(name).is_some() || location.protected() {
+                return Class::Allowed { reason: reason.into() };
             }
-            return Class::Hostile { spoof: true, script_host: false };
+            let s = get(&mut cached);
+            if !s.signed {
+                return Class::Hostile { spoof: true, script_host: false };
+            }
+            let named_by_us = !owner && TRUSTED_READERS.iter().any(|o| wild(o, name));
+            if !named_by_us || READER_MAKERS.iter().any(|m| s.signed_by(m)) {
+                return Class::Allowed { reason: reason.into() };
+            }
         }
         if !rule.vendor.is_empty() && !script_host && get(&mut cached).signed_by(&rule.vendor) {
             return Class::Allowed { reason: format!("signed by {}", rule.vendor) };
@@ -519,6 +548,13 @@ mod tests {
         assert!(classify(defender, "Chrome saved passwords", signed("Microsoft Windows Publisher")).allowed());
         let fake_defender = r"C:\Users\tester\AppData\Roaming\MsMpEng.exe";
         assert!(!classify(fake_defender, "Chrome saved passwords", Sig::default()).allowed());
+        assert_eq!(classify(fake_defender, "Chrome saved passwords", signed("Cheap Cert Ltd")), Class::Risky);
+        let fake_shell = r"C:\Users\tester\Music\explorer.exe";
+        assert_eq!(classify(fake_shell, "Edge saved passwords", signed("Cheap Cert Ltd")), Class::Risky);
+        let onedrive = r"C:\Users\tester\AppData\Local\Microsoft\OneDrive\OneDrive.exe";
+        assert!(classify(onedrive, "Chrome saved passwords", signed("Microsoft Corporation")).allowed());
+        let own_pick = r"D:\Portable\MyBackup.exe";
+        assert!(classify(own_pick, "AWS credentials", signed("Backup Co")).allowed());
         assert!(classify(r"D:\Tools\trusted\reader.exe", "Chrome saved passwords", Sig::default()).allowed());
         assert!(classify(r"C:\Program Files\Backup\MyBackup.exe", "AWS credentials", signed("Backup Co")).allowed());
         let mut p = policy();

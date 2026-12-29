@@ -14,6 +14,10 @@
 - Programs and scripts inside Dwarpal's own data folder are now scanned. Before, nothing in that folder was checked, and any program can write there.
 - A startup entry counts as Dwarpal's own only if the file really is a Dwarpal program. A file that is just named like one is checked like any other.
 - A scheduled task whose handler was redirected in the user's registry (a known way to hijack Windows tasks) now gives a warning.
+- A program that is only named like a trusted one (`explorer.exe`, an antivirus, a backup tool) and sits outside the protected folders may read saved passwords only if its real maker signed it. Any other signature is no longer enough.
+- A program named like an anti-cheat program is left alone only if its file has a valid signature.
+- A program in Downloads, Temp or the desktop no longer counts as a game because of its name or folder name, so the internet watch and the behaviour monitor see it.
+- Scripts stored in Dwarpal's data folder are checked like scripts anywhere else.
 
 ## [0.6.4] - 2026-12-26
 

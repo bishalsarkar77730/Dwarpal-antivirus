@@ -70,8 +70,8 @@ const PROJECT_DEPTH: usize = 6;
 pub fn is_game_path(image: &str, game_processes: &[String]) -> bool {
     let p = plain_path(image);
     let file = p.rsplit(['\\', '/']).next().unwrap_or(&p);
-    is_game(&stem(image))
-        || GAME_DIRS.iter().any(|d| p.contains(d))
+    let placed = !crate::protection::behavior::rules::in_risky_dir(image);
+    (placed && (is_game(&stem(image)) || GAME_DIRS.iter().any(|d| p.contains(d))))
         || game_processes.iter().any(|g| g.to_lowercase() == file)
 }
 

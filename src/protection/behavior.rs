@@ -545,19 +545,38 @@ impl Tracker {
 
 fn reused(pid: u32, known: &Node) -> bool {
     match proc::image_path(pid) {
-        Some(now) if spared(&now, proc::removable_drive) => plain_path(&now) != plain_path(&known.image),
+        Some(now) if spared(&now, proc::removable_drive, signed_file) => plain_path(&now) != plain_path(&known.image),
         _ => proc::created_at(pid).is_some_and(|c| c != known.created),
     }
 }
 
-fn spared(path: &str, removable: impl Fn(char) -> bool) -> bool {
+fn spared(path: &str, removable: impl Fn(char) -> bool, signed: impl Fn(&str) -> bool) -> bool {
     let b = path.as_bytes();
     let drive = (b.len() > 2 && b[1] == b':' && b[0].is_ascii_alphabetic()).then(|| b[0] as char);
-    drive.is_some() && hands_off(path) && !rules::in_risky_dir(path) && !drive.is_some_and(removable)
+    drive.is_some() && hands_off(path) && !rules::in_risky_dir(path) && !drive.is_some_and(removable) && signed(path)
+}
+
+const SIGNED_SLOTS: usize = 64;
+
+fn signed_file(path: &str) -> bool {
+    static KNOWN: Mutex<Vec<(String, Option<SystemTime>, bool)>> = Mutex::new(Vec::new());
+    let key = plain_path(path);
+    let changed = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, signed)) = known.iter().find(|(k, c, _)| *k == key && *c == changed) {
+        return *signed;
+    }
+    let signed = crate::protection::persistence::trust::verify(Path::new(path)).is_signed();
+    known.retain(|(k, _, _)| *k != key);
+    if known.len() >= SIGNED_SLOTS {
+        known.remove(0);
+    }
+    known.push((key, changed, signed));
+    signed
 }
 
 fn untouchable(pid: u32) -> Option<String> {
-    proc::image_path(pid).filter(|p| spared(p, proc::removable_drive))
+    proc::image_path(pid).filter(|p| spared(p, proc::removable_drive, signed_file))
 }
 
 pub fn runs_and_exits(name: &str, cmdline: &str) -> bool {
@@ -1534,15 +1553,17 @@ mod tests {
 
     #[test]
     fn only_genuinely_placed_anti_cheat_is_spared() {
+        let yes = |_: &str| true;
         let fixed = |_: char| false;
-        assert!(spared(r"D:\Riot Games\VALORANT\live\VALORANT.exe", fixed));
-        assert!(spared(r"C:\Program Files\Riot Vanguard\vgc.exe", fixed));
-        assert!(!spared(r"C:\Users\bob\Downloads\vgc.exe", fixed));
-        assert!(!spared(r"C:\Users\bob\AppData\Local\Temp\x\BEService.exe", fixed));
-        assert!(!spared(r"E:\VALORANT.exe", |_| true));
-        assert!(!spared(r"C:\Program Files\Tool\tool.exe", fixed));
-        assert!(!spared("vgc.exe", fixed));
-        assert!(!spared(r"\Device\HarddiskVolume3\vgc.exe", fixed));
+        assert!(spared(r"D:\Riot Games\VALORANT\live\VALORANT.exe", fixed, yes));
+        assert!(spared(r"C:\Program Files\Riot Vanguard\vgc.exe", fixed, yes));
+        assert!(!spared(r"C:\Users\bob\Downloads\vgc.exe", fixed, yes));
+        assert!(!spared(r"C:\Users\bob\AppData\Local\Temp\x\BEService.exe", fixed, yes));
+        assert!(!spared(r"E:\VALORANT.exe", |_| true, yes));
+        assert!(!spared(r"C:\Program Files\Tool\tool.exe", fixed, yes));
+        assert!(!spared("vgc.exe", fixed, yes));
+        assert!(!spared(r"\Device\HarddiskVolume3\vgc.exe", fixed, yes));
+        assert!(!spared(r"C:\ProgramData\x\vgc.exe", fixed, |_| false));
     }
 
     #[test]
