@@ -190,7 +190,7 @@ impl Scanner {
     }
 
     fn is_own(&self, path: &Path) -> bool {
-        let key = safepath::key(path);
+        let key = safepath::key(&long_name(path));
         self.own_files.contains(&key) || self.own_dirs.iter().any(|d| key.starts_with(d.as_str()))
     }
 
@@ -214,7 +214,7 @@ impl Scanner {
         if self.is_own(path) {
             return true;
         }
-        if path.starts_with(&self.home_root) {
+        if safepath::under(&long_name(path), &self.home_root) {
             return !(runnable_name(path) || path.is_dir());
         }
         if self.exclude.is_empty() {
@@ -423,6 +423,18 @@ fn is_build_output(path: &Path, data: &[u8]) -> bool {
 
 fn is_app(path: &Path) -> bool {
     path.file_name().is_some_and(|n| apk::EXTENSIONS.contains(&extension(&n.to_string_lossy()).as_str()))
+}
+
+fn long_name(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if !path.as_os_str().to_string_lossy().contains('~') {
+        return path.into();
+    }
+    for above in path.ancestors() {
+        if let (Ok(real), Ok(rest)) = (dunce::canonicalize(above), path.strip_prefix(above)) {
+            return real.join(rest).into();
+        }
+    }
+    path.into()
 }
 
 pub fn runnable_name(path: &Path) -> bool {

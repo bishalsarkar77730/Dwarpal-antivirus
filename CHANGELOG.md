@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- Dwarpal recognises its own files when Windows gives their path in the short form (like `RUNNER~1`). Before, it could scan its own database or logs through such a path.
+
 ## [0.6.5] - 2026-12-29
 
 ### Fixed
